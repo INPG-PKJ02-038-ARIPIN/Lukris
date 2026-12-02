@@ -138,6 +138,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var videoProxyWorker: VideoProxyWorker
     private lateinit var nativeVideoAnalyzer: NativeVideoAnalyzer
     private lateinit var nativeAudioProcessor: NativeAudioProcessor
+    private lateinit var nativeAudioPlayer: NativeAudioPreviewPlayer
     private lateinit var nativeAiProcessor: NativeAiProcessor
     private var webView: WebView? = null
     private var nativeGpuPreview: NativeGpuPreviewView? = null
@@ -402,6 +403,7 @@ class MainActivity : ComponentActivity() {
         storageHelper = MediaStorageHelper(applicationContext)
         projectFolderSync = ProjectFolderSyncHelper(applicationContext, storageHelper)
         nativeAudioProcessor = NativeAudioProcessor(applicationContext, storageHelper.mediaDir)
+        nativeAudioPlayer = NativeAudioPreviewPlayer(storageHelper.mediaDir)
         nativeAiProcessor = NativeAiProcessor(
             context = applicationContext,
             mediaDir = storageHelper.mediaDir,
@@ -916,6 +918,9 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         NativeRuntimeLogStore.log("lifecycle", "info", "onStop: melepas decoder native preview", "Lifecycle")
+        if (::nativeAudioPlayer.isInitialized) {
+            nativeAudioPlayer.stopAll()
+        }
         nativeGpuPreview?.pauseAndReleaseDecoders()
     }
 
@@ -925,6 +930,9 @@ class MainActivity : ComponentActivity() {
         try { textToSpeech?.stop(); textToSpeech?.shutdown() } catch (_: Exception) {}
         textToSpeech = null
         ioScope.cancel()
+        if (::nativeAudioPlayer.isInitialized) {
+            nativeAudioPlayer.release()
+        }
         if (::videoProxyWorker.isInitialized) {
             videoProxyWorker.release()
         }
@@ -1565,6 +1573,44 @@ class MainActivity : ComponentActivity() {
         }
 
         @JavascriptInterface
+        fun startNativeAudioPreview(specJson: String): Boolean {
+            return try {
+                if (!::nativeAudioPlayer.isInitialized) return false
+                nativeAudioPlayer.startPlayback(specJson)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun syncNativeAudioPreview(currentFrame: Double, updatesJson: String) {
+            try {
+                if (::nativeAudioPlayer.isInitialized) {
+                    nativeAudioPlayer.syncPlayback(updatesJson)
+                }
+            } catch (_: Throwable) {}
+        }
+
+        @JavascriptInterface
+        fun stopNativeAudioPreview() {
+            try {
+                if (::nativeAudioPlayer.isInitialized) {
+                    nativeAudioPlayer.stopAll()
+                }
+            } catch (_: Throwable) {}
+        }
+
+        @JavascriptInterface
+        fun getNativeAudioMetricsJson(): String {
+            return try {
+                if (!::nativeAudioPlayer.isInitialized) "{}"
+                else nativeAudioPlayer.getMetricsJson().toString()
+            } catch (_: Throwable) {
+                "{}"
+            }
+        }
+
+        @JavascriptInterface
         fun detectAudioBeatsNative(
             fileName: String,
             mediaId: String,
@@ -1643,6 +1689,16 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun updateNativePreviewTimes(playing: Boolean, packedTimes: String) {
             nativeGpuPreview?.updateLayerTimes(playing, packedTimes)
+        }
+
+        @JavascriptInterface
+        fun setNativeBakedPlaybackChunk(headerJson: String, packedBase64: String): Boolean {
+            return nativeGpuPreview?.setBakedPlaybackChunk(headerJson, packedBase64) ?: false
+        }
+
+        @JavascriptInterface
+        fun stepNativeBakedFrame(frame: Double, playing: Boolean): Boolean {
+            return nativeGpuPreview?.stepBakedFrame(frame, playing) ?: false
         }
 
         @JavascriptInterface

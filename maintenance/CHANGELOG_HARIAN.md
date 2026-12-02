@@ -4,6 +4,64 @@ File ini mencatat seluruh perubahan tambahan di luar roadmap utama P0–P4 (misa
 
 ---
 
+## Update Sesi — 2026-12-02 14:44 (AI Studio)
+
+### 1. Ringkasan Tugas yang Dikerjakan
+- **Perbaikan Audio Video Preview yang Hening pada `realme RMX3710` (`NativeAudioPreviewPlayer`):**
+  - Menindaklanjuti laporan uji `realme RMX3710` (`video udah jalan, cuma audio tidak ada`, `Active Tracks: 0 (PCM=0, Stream206=0)`): pada Android, `AudioEngine` sebelumnya melempar audio video dan file audio `> 24 MB` ke tag `<audio>` HTTP 206 WebView, yang rentan gagal di kontainer MP4 (`MEDIA_ERR_SRC_NOT_SUPPORTED code=4`), duplikasi listener `loadedmetadata`/`canplay`, dan pooling elemen rusak.
+  - Membuat pemutar audio preview native berlatensi rendah `NativeAudioPreviewPlayer.kt` (`MediaExtractor` + `MediaCodec` → `AudioTrack` `MODE_STREAM`) yang membaca langsung file media di penyimpanan internal, menangani downmix multi-channel, format `PCM_16BIT`/`PCM_FLOAT`, trimming pre-roll pasca-`SEEK_TO_PREVIOUS_SYNC`, kontrol volume & kecepatan real-time, deteksi + auto-resync drift A/V (`> 180 ms` setelah startup grace `400 ms`), serta caching video tanpa audio track (`hasAudio = false`).
+  - Memperkeras fallback `<audio>` HTTP 206 di `audioEngine.js` (eviksi elemen error dari pool, guard `_listenersAttached`, pelaporan error ke runtime log) dan menggabungkan metrik native ke `AudioEngine.getDiagnostics()` & `telemetryMonitor.js`.
+- **Auto-Match FPS Timeline Mengikuti Video Pertama yang Masuk Timeline:**
+  - `MediaStorageHelper.kt` mengekstrak `fps` video (via `MediaExtractor KEY_FRAME_RATE`, fallback `MediaMetadataRetriever`, atau median selisih timestamp frame) serta `hasAudio` saat impor dan menormalkan rate standar (`normalizeVideoFps`, mis. `23.976→24`, `29.97→30`, `59.94→60`, `119.88→120`).
+  - `TimelineEngine` (`normalizeVideoFps`, `shouldAutoMatchFirstVideoFps`, `rescaleProjectFps`, `applyAutoFpsFromVideo`) dan `app.js` / `homeModule.js` kini otomatis menyesuaikan `project.fps` (dan `exportPrefs.fps` jika belum dikunci user) ke FPS video pertama sebelum klip dibuat, sekaligus menskalakan ulang klip/keyframe/marker yang sudah ada dan tetap menghormati pengaturan manual (`fpsLockedByUser` / `exportFpsLockedByUser`).
+
+### 2. File yang Diubah / Ditambah
+- `app/src/main/java/com/example/NativeAudioPreviewPlayer.kt` *(baru)* — Player audio preview native berbasis `MediaExtractor` + `MediaCodec` + `AudioTrack` beserta metrik drift/buffer.
+- `app/src/main/java/com/example/MediaStorageHelper.kt` — Penambahan `normalizeVideoFps()`, `probeVideoFpsAndAudio()`, serta output field `"fps"` & `"hasAudio"` di hasil `importUri()`.
+- `app/src/main/java/com/example/MainActivity.kt` — Inisialisasi/lifecycle `nativeAudioPlayer` dan `@JavascriptInterface` (`startNativeAudioPreview`, `syncNativeAudioPreview`, `stopNativeAudioPreview`, `getNativeAudioMetricsJson`).
+- `app/src/main/assets/www/js/engine/audioEngine.js` — Routing trek audio Android non-reversed ke `AndroidBridge.startNativeAudioPreview`/`syncNativeAudioPreview`/`stopNativeAudioPreview`, perbaikan listener/pool fallback `<audio>`, dan penggabungan metrik native di `getDiagnostics()`.
+- `app/src/main/assets/www/js/engine/timelineEngine.js` — Penambahan `normalizeVideoFps()`, `shouldAutoMatchFirstVideoFps()`, `rescaleProjectFps()`, dan `applyAutoFpsFromVideo()`.
+- `app/src/main/assets/www/js/app.js` — Pemanggilan auto-FPS sebelum pembuatan layer (`addMediaToTimeline`, `onMediaImported`, `replaceSelectedWithMedia`), opsi FPS kustom & `rescaleProjectFps` + `fpsLockedByUser` di `btnProjectSettings`/`btnApplySettings`, flag `exportFpsLockedByUser`, serta tampilan jumlah `Native` di telemetry audio.
+- `app/src/main/assets/www/js/home/homeModule.js` — Deteksi FPS video terimpor saat membuat proyek dari Home (tetap mempertahankan fallback `defaultFps || 60`).
+- `app/src/main/assets/www/js/utils/telemetryMonitor.js` — Penambahan hitungan `Native=${a.nativeTracks ?? 0}` pada teks laporan diagnostik & ringkasan audio.
+- `app/src/test/java/com/example/ExampleUnitTest.kt`, `app/tests/motionflow.test.mjs`, `app/tests/lukrisHome.test.mjs` — Penambahan unit test `mediaStorageHelper_normalizeVideoFps_snapsStandardRatesAndRejectsInvalid`, auto-FPS `TimelineEngine`, dan routing `AudioEngine` ke native preview bridge.
+- `maintenance/CHANGELOG_HARIAN.md`, `maintenance/README.md` — Pencatatan perubahan dan hasil verifikasi terbaru.
+
+### 3. Hasil Verifikasi Build & Pengujian
+- `node --check` (`audioEngine.js`, `timelineEngine.js`, `app.js`, `homeModule.js`, `telemetryMonitor.js`): **SUKSES** (exit `0`).
+- JS Test Suite (`node --test app/tests/motionflow.test.mjs app/tests/lukrisHome.test.mjs`): **149/149 LULUS** (0 gagal).
+- Kotlin JVM Unit Test Terpilih (`gradle :app:testDebugUnitTest --tests "com.example.ExampleUnitTest.nativePlaybackHelpers*" --tests "com.example.ExampleUnitTest.mediaStorageHelper*" --tests "com.example.ExampleUnitTest.addition_isCorrect"`): **BUILD SUCCESSFUL**.
+- Build Gradle (`compile_applet`): **SUKSES** (`Build succeeded - the applet is compiled`).
+- Uji Perangkat Nyata (`realme RMX3710`): **BELUM DIUJI ULANG** (wajib diuji user untuk memastikan audio video terdengar normal serta FPS proyek menyesuaikan FPS video pertama pada 30/60/120 FPS).
+
+---
+
+## Update Sesi — 2026-12-02 06:10 (AI Studio)
+
+### 1. Ringkasan Tugas yang Dikerjakan
+- Mengimplementasikan arsitektur **Pre-sampled / Baked Frame Table + Native 3D Matrix** (atas persetujuan langsung user) untuk mempercepat playback **Video + Kamera 3D + Keyframe + Transisi + Adjustment** di mode Native GPU tanpa menulis ulang 2.100 baris rumus preset/easing `KeyframeEngine` ke Kotlin dan tanpa mengubah pipeline Export / Pause / Scrubbing.
+- Saat playback forward Native Full-Offload memasuki segmen ber-keyframe, 3D, atau transisi, JS (`RendererEngine.buildNativeBakedChunk`) mengompilasi segmen aktif berjangka maks ~3 detik (`30–180` frame, otomatis berhenti sebelum clip masuk/keluar, batas prewarm, `extrudeDepth > 0.5`, atau fitur dinamis) menjadi buffer padat `Float32` Base64 (`26` float/layer/frame: `mvp[16]`, `alpha`, `timeMs`, `timeSec`, `brightness`, `blur`, `wipeType`, `wipeProgress`, `contrast`, `saturation`, `mbStrength`) dan mengirimkannya **sekali** lewat bridge.
+- Selama frame di dalam jendela chunk tersebut, `app.js` hanya memanggil `AndroidBridge.stepNativeBakedFrame(frame, true)` (zero JSON per frame), sedangkan Kotlin (`NativeGpuPreviewView` + `NativePlaybackHelpers`) melakukan lookup/interpolasi linear antar frame serta membangun sub-pass motion blur (`camMotionBlur` 2-pass dan `layerMb` 3/6-pass) langsung di native tanpa JSON serialization per frame.
+
+### 2. File yang Diubah
+- `app/src/main/java/com/example/NativePlaybackHelpers.kt` — Menambahkan konstanta `BAKED_STRIDE = 26`, data class `BakedLayerHeader`/`BakedPlaybackChunk`/`BakedLayerSample`/`BakedSubPass`, `decodeLittleEndianFloat32()`, `sampleBakedLayer()`, `hasBakedMotionVelocity()`, `mvpAlmostEqual()`, serta `buildBakedSubPassSpecs()`.
+- `app/src/main/java/com/example/NativeGpuPreviewView.kt` — Menambahkan `prePassLayers` pada `SceneSpec` untuk komposit motion-blur kamera multi-layer di `drawGlFrame()`, state `bakedChunk` (otomatis di-clear saat `renderScene()`), serta `setBakedPlaybackChunk()` dan `stepBakedFrame()`.
+- `app/src/main/java/com/example/MainActivity.kt` — Menambahkan `@JavascriptInterface fun setNativeBakedPlaybackChunk(...)` dan `stepNativeBakedFrame(...)`.
+- `app/src/main/assets/www/js/engine/rendererEngine.js` — Menambahkan `isNativeStaticSceneActive()`, `invalidateNativeBakedChunk()`, `canStepNativeBakedFrame()`, `_float32ToBase64()`, `buildNativeBakedChunk()` beserta guardrail penuh (`isDirectExport`, `viewport3D.viewMode === 'scene'`, `extrudeDepth > 0.5`, GIF/environment/textAnim/charPreset/stabilizer/`texDimsById`), serta memperbaiki deteksi `orig.transitions` (`inType`/`outType`) pada static scene check.
+- `app/src/main/assets/www/js/app.js` — Menambahkan fast-path `stepNativeBakedFrame()` dan pengiriman awal `setNativeBakedPlaybackChunk()` pada `renderPreview()`, serta invalidasi otomatis pada `onTimelineMutated()`, `pause()`, switch engine, dan saat pause/reverse shuttle.
+- `app/src/test/java/com/example/ExampleUnitTest.kt` — Menambahkan unit test JVM `nativePlaybackHelpers_bakedChunkDecodeInterpolateAndMotionBlur`.
+- `app/tests/motionflow.test.mjs` — Menambahkan unit test `Native Baked Playback: buildNativeBakedChunk matches buildNativeGpuScene for 3D camera + keyframes + transitions`.
+- `maintenance/CHANGELOG_HARIAN.md`, `maintenance/README.md` — Pencatatan perubahan dan hasil verifikasi terbaru.
+
+### 3. Hasil Verifikasi Build & Pengujian
+- `node --check` (`app.js`, `rendererEngine.js`): **SUKSES** (exit `0`).
+- JS Test Suite (`node --test app/tests/motionflow.test.mjs app/tests/lukrisHome.test.mjs`): **146/146 LULUS** (termasuk test baru Native Baked Playback 3D/keyframe/transisi).
+- Kotlin JVM Unit Test Terpilih (`gradle :app:testDebugUnitTest --tests "com.example.ExampleUnitTest.nativePlaybackHelpers*" --tests "com.example.ExampleUnitTest.addition_isCorrect"`): **BUILD SUCCESSFUL**.
+- Build Gradle (`compile_applet`): **SUKSES**.
+- Uji Perangkat Nyata (`realme RMX3710`): **BELUM DIUJI ULANG** (wajib diverifikasi user pada device fisik untuk playback 2D + 3D + keyframe).
+
+---
+
 ## Update Sesi — 2026-12-02 04:48 (AI Studio)
 
 ### 1. Ringkasan Tugas yang Dikerjakan

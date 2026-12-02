@@ -215,7 +215,8 @@ class NativeGpuPreviewView(
         val bgBlurLayer: LayerRenderSpec?,
         val isPlaying: Boolean,
         val layers: List<LayerRenderSpec>,
-        val prewarm: List<PrewarmSpec>
+        val prewarm: List<PrewarmSpec>,
+        val prePassLayers: List<LayerRenderSpec>? = null
     )
 
     private data class ImageTexEntry(
@@ -678,6 +679,7 @@ class NativeGpuPreviewView(
     @Volatile private var preferGpu = true
     @Volatile private var previewQuality: String = "good" // "original" | "good" | "low"
     @Volatile private var currentScene: SceneSpec? = null
+    @Volatile private var bakedChunk: NativePlaybackHelpers.BakedPlaybackChunk? = null
     @Volatile private var surfaceReady = false
     @Volatile private var surfaceW = 0
     @Volatile private var surfaceH = 0
@@ -1318,6 +1320,7 @@ class NativeGpuPreviewView(
         ) {
             return
         }
+        bakedChunk = null
         currentScene = parsed
         lastRenderedSceneJson = if (parsed.isPlaying) null else sceneJson
         lastRenderedSurfaceW = surfaceW
@@ -1386,6 +1389,210 @@ class NativeGpuPreviewView(
             sceneContentDirty.set(true)
             requestRenderOnGlThread()
         }
+    }
+
+    fun setBakedPlaybackChunk(headerJson: String, packedBase64: String): Boolean {
+        if (!engineEnabled || headerJson.isBlank() || packedBase64.isBlank()) {
+            bakedChunk = null
+            return false
+        }
+        return try {
+            val obj = JSONObject(headerJson)
+            val startFrame = obj.optInt("startFrame", -1)
+            val endFrame = obj.optInt("endFrame", -1)
+            val fps = obj.optDouble("fps", 30.0).toFloat().coerceAtLeast(1f)
+            val camMotionBlur = obj.optBoolean("camMotionBlur", false)
+            val chunkPreviewQuality = obj.optString("previewQuality", previewQuality).ifBlank { previewQuality }
+            val bgBlurLayerIndex = obj.optInt("bgBlurLayerIndex", -1)
+            val layersArr = obj.optJSONArray("layers") ?: return false
+            val layerHeaders = ArrayList<NativePlaybackHelpers.BakedLayerHeader>(layersArr.length())
+            for (i in 0 until layersArr.length()) {
+                val lo = layersArr.optJSONObject(i) ?: return false
+                layerHeaders.add(
+                    NativePlaybackHelpers.BakedLayerHeader(
+                        id = lo.optString("id"),
+                        type = lo.optString("type"),
+                        mediaId = lo.optString("mediaId")
+                    )
+                )
+            }
+            val frameCount = endFrame - startFrame + 1
+            if (frameCount <= 0 || layerHeaders.isEmpty()) {
+                bakedChunk = null
+                return false
+            }
+            val rawBytes = Base64.decode(packedBase64, Base64.DEFAULT)
+            val expectedFloats = frameCount * layerHeaders.size * NativePlaybackHelpers.BAKED_STRIDE
+            val floats = NativePlaybackHelpers.decodeLittleEndianFloat32(rawBytes, expectedFloats)
+            if (floats == null) {
+                bakedChunk = null
+                return false
+            }
+            bakedChunk = NativePlaybackHelpers.BakedPlaybackChunk(
+                startFrame = startFrame,
+                endFrame = endFrame,
+                fps = fps,
+                camMotionBlur = camMotionBlur,
+                previewQuality = chunkPreviewQuality,
+                bgBlurLayerIndex = bgBlurLayerIndex,
+                layers = layerHeaders,
+                floats = floats
+            )
+            true
+        } catch (_: Exception) {
+            bakedChunk = null
+            false
+        }
+    }
+
+    fun stepBakedFrame(frame: Double, playing: Boolean): Boolean {
+        if (!engineEnabled) return false
+        val chunk = bakedChunk ?: return false
+        val scene = currentScene ?: return false
+        if (frame < chunk.startFrame.toDouble() - 0.001 || frame > chunk.endFrame.toDouble() + 0.001) {
+            return false
+        }
+
+        val templateById = HashMap<String, LayerRenderSpec>(scene.layers.size)
+        for (l in scene.layers) {
+            templateById[l.id] = l
+        }
+        val templates = ArrayList<LayerRenderSpec>(chunk.layers.size)
+        for (hdr in chunk.layers) {
+            val tmpl = templateById[hdr.id] ?: run {
+                bakedChunk = null
+                return false
+            }
+            templates.add(tmpl)
+        }
+
+        val normQuality = chunk.previewQuality.lowercase()
+        val useCamMb = chunk.camMotionBlur && normQuality != "low" && (frame > chunk.startFrame.toDouble() + 0.01)
+        val mainAlphaMul = if (useCamMb) 0.85f else 1.0f
+
+        var anyVideoTargetSent = false
+        var visualPropsChanged = (scene.isPlaying != playing) || ((scene.prePassLayers != null) != useCamMb)
+        val nextLayers = ArrayList<LayerRenderSpec>(templates.size)
+        var bgTargetMs: Long? = null
+
+        for (i in templates.indices) {
+            val tmpl = templates[i]
+            val sample = NativePlaybackHelpers.sampleBakedLayer(chunk, frame, i) ?: run {
+                bakedChunk = null
+                return false
+            }
+            val resolvedAlpha = (sample.alpha * mainAlphaMul).coerceIn(0f, 1f)
+            val resolvedTimeMs = if (tmpl.type == "video") sample.timeMs else tmpl.timeMs
+            if (i == chunk.bgBlurLayerIndex) {
+                bgTargetMs = sample.timeMs
+            }
+
+            if (tmpl.type == "video" && tmpl.mediaId.isNotBlank()) {
+                videoSlots[tmpl.mediaId]?.requestTarget(resolvedTimeMs, playing, tmpl.reversed)
+                anyVideoTargetSent = true
+            }
+
+            val bakedSubs = if (!useCamMb) {
+                NativePlaybackHelpers.buildBakedSubPassSpecs(chunk, frame, i, sample)?.map { sp ->
+                    MotionSubPassSpec(
+                        mvp = sp.mvp,
+                        alpha = sp.alpha,
+                        timeMs = sp.timeMs,
+                        timeSec = sp.timeSec
+                    )
+                }
+            } else null
+
+            val isNextPlaying = playing && !tmpl.reversed
+            if (!visualPropsChanged) {
+                val hadSubs = (tmpl.subPasses?.size ?: 0) > 1
+                val hasSubs = (bakedSubs?.size ?: 0) > 1
+                if (hadSubs != hasSubs ||
+                    abs(tmpl.alpha - resolvedAlpha) > 0.002f ||
+                    abs(tmpl.brightness - sample.brightness) > 0.002f ||
+                    abs(tmpl.blur - sample.blur) > 0.01f ||
+                    abs(tmpl.wipeType - sample.wipeType) > 0.5f ||
+                    abs(tmpl.wipeProgress - sample.wipeProgress) > 0.002f ||
+                    abs(tmpl.contrast - sample.contrast) > 0.002f ||
+                    abs(tmpl.saturation - sample.saturation) > 0.002f ||
+                    (tmpl.vfxList.isNotEmpty() && abs(tmpl.timeSec - sample.timeSec) > 0.002f) ||
+                    !NativePlaybackHelpers.mvpAlmostEqual(tmpl.mvp, sample.mvp) ||
+                    (tmpl.type != "video" && resolvedTimeMs != tmpl.timeMs)
+                ) {
+                    visualPropsChanged = true
+                }
+            }
+
+            nextLayers.add(
+                tmpl.copy(
+                    timeMs = resolvedTimeMs,
+                    isPlaying = isNextPlaying,
+                    mvp = sample.mvp,
+                    alpha = resolvedAlpha,
+                    brightness = sample.brightness,
+                    contrast = sample.contrast,
+                    saturation = sample.saturation,
+                    blur = sample.blur,
+                    wipeType = sample.wipeType,
+                    wipeProgress = sample.wipeProgress,
+                    timeSec = sample.timeSec,
+                    subPasses = bakedSubs
+                )
+            )
+        }
+
+        val nextPrePass = if (useCamMb) {
+            val preFrame = (frame - 0.325).coerceAtLeast(chunk.startFrame.toDouble())
+            ArrayList<LayerRenderSpec>(templates.size).apply {
+                for (i in templates.indices) {
+                    val tmpl = templates[i]
+                    if (tmpl.type == "adjustment") continue
+                    val preSample = NativePlaybackHelpers.sampleBakedLayer(chunk, preFrame, i) ?: continue
+                    val preAlpha = (preSample.alpha * 0.22f).coerceIn(0f, 1f)
+                    if (preAlpha <= 0.002f) continue
+                    add(
+                        tmpl.copy(
+                            timeMs = if (tmpl.type == "video") preSample.timeMs else tmpl.timeMs,
+                            isPlaying = playing && !tmpl.reversed,
+                            mvp = preSample.mvp,
+                            alpha = preAlpha,
+                            brightness = preSample.brightness,
+                            contrast = preSample.contrast,
+                            saturation = preSample.saturation,
+                            blur = preSample.blur,
+                            wipeType = preSample.wipeType,
+                            wipeProgress = preSample.wipeProgress,
+                            timeSec = preSample.timeSec,
+                            subPasses = null
+                        )
+                    )
+                }
+            }
+        } else null
+
+        val updatedBg = scene.bgBlurLayer?.let { bl ->
+            val nextMs = bgTargetMs ?: bl.timeMs
+            if (nextMs != bl.timeMs || bl.isPlaying != playing) {
+                bl.copy(timeMs = nextMs, timeSec = nextMs / 1000f, isPlaying = playing)
+            } else bl
+        }
+        if (updatedBg != null && updatedBg.type == "video" && updatedBg.mediaId.isNotBlank()) {
+            videoSlots[updatedBg.mediaId]?.requestTarget(updatedBg.timeMs, playing, updatedBg.reversed)
+            anyVideoTargetSent = true
+        }
+
+        currentScene = scene.copy(
+            bgBlurLayer = updatedBg,
+            isPlaying = playing,
+            layers = nextLayers,
+            prePassLayers = nextPrePass
+        )
+        lastRenderedSceneJson = null
+        if (visualPropsChanged || !playing || (!anyVideoTargetSent && nextLayers.isNotEmpty())) {
+            sceneContentDirty.set(true)
+            requestRenderOnGlThread()
+        }
+        return true
     }
 
     fun pauseAndReleaseDecoders() {
@@ -3142,6 +3349,26 @@ class NativeGpuPreviewView(
         }
 
         GLES20.glEnable(GLES20.GL_BLEND)
+        val prePasses = scene.prePassLayers
+        if (prePasses != null) {
+            for (idx in prePasses.indices) {
+                val layer = prePasses[idx]
+                if (layer.type == "adjustment") continue
+                val parts = layer.particles
+                val subs = layer.subPasses
+                if (parts != null && parts.isNotEmpty()) {
+                    drawParticleBatch(layer, curSceneFbo, parts, activeW, activeH)
+                } else if (subs != null && subs.size > 1) {
+                    for (si in subs.indices) {
+                        val sub = subs[si]
+                        if (sub.alpha <= 0.002f) continue
+                        drawSingleLayer(layer, curSceneFbo, blendEnabled = true, overrideMvp = sub.mvp, overrideAlpha = sub.alpha, overrideTimeSec = sub.timeSec, targetW = activeW, targetH = activeH)
+                    }
+                } else if (layer.alpha > 0.002f) {
+                    drawSingleLayer(layer, curSceneFbo, blendEnabled = true, targetW = activeW, targetH = activeH)
+                }
+            }
+        }
         for (idx in scene.layers.indices) {
             val layer = scene.layers[idx]
             if (layer.type == "adjustment") {

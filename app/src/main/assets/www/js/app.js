@@ -952,6 +952,8 @@ class MotionFlowApp {
   }
 
   onTimelineMutated() {
+    this.renderer?.invalidateNativeStaticScene?.();
+    this.renderer?.invalidateNativeBakedChunk?.();
     TimelineEngine.normalizeTrackZOrder(this.project);
     if (this.project?.settings?.rippleMode !== false && this.project?.layers?.some((l) => l.trackRole === 'main')) {
       TimelineEngine.reflowMainTrack(this.project, 0);
@@ -1209,6 +1211,7 @@ class MotionFlowApp {
       this._nativeFullOffload = false;
       this._nativeTexTokens.clear();
       this.renderer?.invalidateNativeStaticScene?.();
+      this.renderer?.invalidateNativeBakedChunk?.();
       this.renderer?.setNativeOffloadState?.(false, new Set(), false);
       this._lastNativeViewportSig = '';
       try { window.AndroidBridge?.pauseNativePreviewDecoders?.(); } catch {}
@@ -2177,6 +2180,34 @@ class MotionFlowApp {
         }
       }
 
+      if (
+        isNativePlaying &&
+        this.shuttleRate > 0 &&
+        this.isNativeGpuPreviewActive &&
+        this._nativeSceneOffloadActive &&
+        this._nativeFullOffload &&
+        window.AndroidBridge?.stepNativeBakedFrame &&
+        this.renderer.canStepNativeBakedFrame?.(activeProject, activeFrame, isFlat2DPreview)
+      ) {
+        let stepped = false;
+        try {
+          stepped = Boolean(window.AndroidBridge.stepNativeBakedFrame(activeFrame, true));
+        } catch {
+          stepped = false;
+        }
+        if (stepped) {
+          if (this.renderer._overlayWasDirty) {
+            this.renderer.drawOverlay(activeProject, activeFrame, this.selectedLayerId);
+          }
+          this._lastPlaybackRenderPerfMs = performance.now();
+          return;
+        }
+        this.renderer.invalidateNativeBakedChunk?.();
+      }
+
+      if (!isNativePlaying || this.shuttleRate <= 0) {
+        this.renderer.invalidateNativeBakedChunk?.();
+      }
       if (this.isNativeGpuPreviewActive && window.AndroidBridge?.renderNativePreviewScene) {
         const canUploadTextures = Boolean(window.AndroidBridge?.uploadNativeTexture);
         const offload = this.renderer.buildNativeGpuScene(
@@ -2231,13 +2262,44 @@ class MotionFlowApp {
           if (isNativePlaying || isTpl || payloadStr !== this._lastNativeSceneJsonSent) {
             this._lastNativeSceneJsonSent = isNativePlaying ? '' : payloadStr;
             window.AndroidBridge.renderNativePreviewScene(payloadStr);
+            if (
+              isNativePlaying &&
+              this.shuttleRate > 0 &&
+              this._nativeFullOffload &&
+              window.AndroidBridge?.setNativeBakedPlaybackChunk &&
+              !this.renderer.isNativeStaticSceneActive?.()
+            ) {
+              try {
+                const texDimsById = new Map();
+                for (const nl of (offload.scenePayload?.layers || [])) {
+                  if (nl?.id && nl.texW > 0 && nl.texH > 0) {
+                    texDimsById.set(nl.id, { texW: nl.texW, texH: nl.texH });
+                  }
+                }
+                const baked = this.renderer.buildNativeBakedChunk?.(
+                  activeProject,
+                  activeFrame,
+                  this.mediaMap,
+                  isFlat2DPreview,
+                  { fullNative: true, maxFrame: this.getPlayheadMaxFrame(), texDimsById }
+                );
+                if (baked && !window.AndroidBridge.setNativeBakedPlaybackChunk(baked.headerJson, baked.packedBase64)) {
+                  this.renderer.invalidateNativeBakedChunk?.();
+                }
+              } catch {
+                this.renderer.invalidateNativeBakedChunk?.();
+              }
+            }
           }
+        } else {
+          this.renderer.invalidateNativeBakedChunk?.();
         }
       } else {
         this._nativeSceneOffloadActive = false;
         this._nativeFullOffload = false;
         this._lastNativeSceneJsonSent = '';
         this.renderer.invalidateNativeStaticScene?.();
+        this.renderer.invalidateNativeBakedChunk?.();
         this.renderer.setNativeOffloadState(false, new Set(), false);
       }
 
@@ -2743,6 +2805,7 @@ class MotionFlowApp {
     if (this.renderer) {
       this.renderer.isPlaybackActive = false;
       this.renderer.invalidateNativeStaticScene?.();
+      this.renderer.invalidateNativeBakedChunk?.();
     }
     if (this.rafId) cancelAnimationFrame(this.rafId);
     this.rafId = null;
@@ -4441,7 +4504,9 @@ class MotionFlowApp {
     if (!layer || !mediaItem) return;
     const existingOthers = this.project.layers.filter((l) => l.id !== layer.id);
     const visualLayers = this.project.layers.filter((l) => l.type === 'video' || l.type === 'image');
+    const videoLayers = this.project.layers.filter((l) => l.type === 'video');
     let ratioMatchedLabel = '';
+    let matchedFpsLabel = '';
     this.mutateProject(() => {
       if (
         visualLayers.length === 1 &&
@@ -4455,6 +4520,18 @@ class MotionFlowApp {
           ratioMatchedLabel = this.project.settings?.autoMatchedRatioLabel || `${this.project.width}x${this.project.height}`;
         }
       }
+      if (
+        (videoLayers.length === 0 || (videoLayers.length === 1 && videoLayers[0].id === layer.id)) &&
+        mediaItem.type === 'video' &&
+        Number(mediaItem.fps) > 0.5 &&
+        this.project.settings?.fpsLockedByUser !== true
+      ) {
+        const fpsRes = TimelineEngine.applyAutoFpsFromVideo(this.project, mediaItem.fps);
+        if (fpsRes.changed) {
+          this.currentFrame = Math.max(0, Math.round(this.currentFrame * (fpsRes.fps / Math.max(1, fpsRes.prevFps))));
+          matchedFpsLabel = `${fpsRes.fps} FPS`;
+        }
+      }
       layer.colorMatch = null;
       TimelineEngine.replaceLayerMedia(this.project, layer.id, mediaItem);
     });
@@ -4463,12 +4540,21 @@ class MotionFlowApp {
       this._lastNativeViewportSig = '';
       this.syncNativePreviewViewport(true);
     }
+    if (matchedFpsLabel) {
+      this.renderer?.invalidateNativeStaticScene?.();
+      this.renderer?.invalidateNativeBakedChunk?.();
+      this.updateExportSpecPill();
+    }
     this.mediaPickerContext = null;
     this.importIntent = 'library';
     this.hideOpenSheets();
+    const matchNotes = [
+      ratioMatchedLabel ? `Rasio ${ratioMatchedLabel}` : '',
+      matchedFpsLabel || ''
+    ].filter(Boolean).join(' · ');
     this.showToast(
-      ratioMatchedLabel
-        ? `Replaced clip · Rasio menyesuaikan (${ratioMatchedLabel})`
+      matchNotes
+        ? `Replaced clip · ${matchNotes}`
         : `Replaced clip with "${mediaItem.name}"`
     );
     if (mediaItem.type === 'video' || mediaItem.type === 'image') {
@@ -6623,11 +6709,13 @@ class MotionFlowApp {
     }
     const existingBefore = [...this.project.layers];
     const shouldAutoMatchRatio = TimelineEngine.shouldAutoMatchFirstMedia(this.project, existingBefore);
+    const shouldAutoMatchFps = TimelineEngine.shouldAutoMatchFirstVideoFps(this.project, existingBefore);
     const asOverlay = Boolean(opts.asOverlay || this.mediaPickerContext === 'overlay');
     this.mediaPickerContext = null;
 
     let createdLayer = null;
     let matchedRatioLabel = '';
+    let matchedFpsLabel = '';
     this.mutateProject(() => {
       if (
         shouldAutoMatchRatio &&
@@ -6637,6 +6725,13 @@ class MotionFlowApp {
       ) {
         TimelineEngine.applyAutoRatioFromMedia(this.project, mediaItem.width, mediaItem.height);
         matchedRatioLabel = this.project.settings?.autoMatchedRatioLabel || `${this.project.width}x${this.project.height}`;
+      }
+      if (shouldAutoMatchFps && mediaItem.type === 'video' && Number(mediaItem.fps) > 0.5) {
+        const fpsRes = TimelineEngine.applyAutoFpsFromVideo(this.project, mediaItem.fps);
+        if (fpsRes.changed) {
+          this.currentFrame = Math.max(0, Math.round(this.currentFrame * (fpsRes.fps / Math.max(1, fpsRes.prevFps))));
+          matchedFpsLabel = `${fpsRes.fps} FPS`;
+        }
       }
       if (mediaItem.type === 'audio' || asOverlay) {
         createdLayer = TimelineEngine.createMediaLayer(this.project, mediaItem, this.currentFrame, {
@@ -6659,11 +6754,20 @@ class MotionFlowApp {
       this._lastNativeViewportSig = '';
       this.syncNativePreviewViewport(true);
     }
+    if (matchedFpsLabel) {
+      this.renderer?.invalidateNativeStaticScene?.();
+      this.renderer?.invalidateNativeBakedChunk?.();
+      this.updateExportSpecPill();
+    }
     this.hideOpenSheets();
     const targetName = asOverlay && mediaItem.type !== 'audio' ? 'Overlay' : 'Main Track';
+    const autoTags = [
+      matchedRatioLabel ? `Rasio ${matchedRatioLabel}` : '',
+      matchedFpsLabel || ''
+    ].filter(Boolean).join(' · ');
     this.showToast(
-      matchedRatioLabel
-        ? `Added "${mediaItem.name}" · Rasio otomatis ${matchedRatioLabel}`
+      autoTags
+        ? `Added "${mediaItem.name}" · ${autoTags}`
         : `Added "${mediaItem.name}" to ${targetName}`
     );
 
@@ -8260,6 +8364,7 @@ class MotionFlowApp {
               await this._yieldUiFrame();
               const existingBeforeImport = [...this.project.layers];
               const shouldAutoMatchRatio = TimelineEngine.shouldAutoMatchFirstMedia(this.project, existingBeforeImport);
+              const shouldAutoMatchFps = TimelineEngine.shouldAutoMatchFirstVideoFps(this.project, existingBeforeImport);
               const createdLayers = [];
               let cursor = intent === 'main_append'
                 ? TimelineEngine.getMainTrackEndFrame(this.project)
@@ -8268,6 +8373,7 @@ class MotionFlowApp {
               let firstCreated = null;
               let lastCreated = null;
               let matchedRatioLabel = '';
+              let matchedFpsLabel = '';
               this.mutateProject(() => {
                 // Automatically match canvas aspect ratio to the first visual media placed on timeline
                 if (shouldAutoMatchRatio && (intent === 'main_append' || intent === 'overlay_at_playhead')) {
@@ -8275,6 +8381,19 @@ class MotionFlowApp {
                   if (firstVis) {
                     TimelineEngine.applyAutoRatioFromMedia(this.project, firstVis.width, firstVis.height);
                     matchedRatioLabel = this.project.settings?.autoMatchedRatioLabel || `${this.project.width}x${this.project.height}`;
+                  }
+                }
+                // Automatically match timeline FPS to the first imported video placed on timeline
+                if (shouldAutoMatchFps && (intent === 'main_append' || intent === 'overlay_at_playhead')) {
+                  const firstVid = imported.find((m) => m?.type === 'video' && Number(m.fps) > 0.5);
+                  if (firstVid) {
+                    const fpsRes = TimelineEngine.applyAutoFpsFromVideo(this.project, firstVid.fps);
+                    if (fpsRes.changed) {
+                      const ratio = fpsRes.fps / Math.max(1, fpsRes.prevFps);
+                      cursor = Math.max(0, Math.round(cursor * ratio));
+                      this.currentFrame = Math.max(0, Math.round(this.currentFrame * ratio));
+                      matchedFpsLabel = `${fpsRes.fps} FPS`;
+                    }
                   }
                 }
                 for (const item of imported) {
@@ -8309,6 +8428,11 @@ class MotionFlowApp {
                 this._lastNativeViewportSig = '';
                 this.syncNativePreviewViewport(true);
               }
+              if (matchedFpsLabel) {
+                this.renderer?.invalidateNativeStaticScene?.();
+                this.renderer?.invalidateNativeBakedChunk?.();
+                this.updateExportSpecPill();
+              }
               this.hideOpenSheets();
               if (firstCreated) {
                 report(78, 'Menyiapkan pratinjau...');
@@ -8340,10 +8464,11 @@ class MotionFlowApp {
               }
               report(100, 'Impor selesai');
               const ratioNote = matchedRatioLabel ? ` · Rasio ${matchedRatioLabel}` : '';
+              const fpsNote = matchedFpsLabel ? ` · ${matchedFpsLabel}` : '';
               this.showToast(
                 matchedAny
-                  ? `Added ${imported.length} clip(s)${ratioNote} · Auto color matched`
-                  : `Added ${imported.length} clip(s) to timeline${ratioNote}`
+                  ? `Added ${imported.length} clip(s)${ratioNote}${fpsNote} · Auto color matched`
+                  : `Added ${imported.length} clip(s) to timeline${ratioNote}${fpsNote}`
               );
             } else {
               this.panels.renderMediaLibrary(this.mediaItems, { force: true });
@@ -9006,7 +9131,7 @@ class MotionFlowApp {
     );
     setTxt(
       'lblMonitorAudioTracks',
-      `${a.activeTracks ?? 0} (${a.pcmTracks ?? 0} PCM / ${a.streamTracks ?? 0} Stream)`
+      `${a.activeTracks ?? 0} (${a.nativeTracks ?? 0} Native / ${a.pcmTracks ?? 0} PCM / ${a.streamTracks ?? 0} Stream)`
     );
     setTxt(
       'lblMonitorAudioHw',
@@ -9605,8 +9730,19 @@ class MotionFlowApp {
         sel.value = resVal;
       }
       const fpsSel = document.getElementById('selProjectFps');
-      if ([...fpsSel.options].some((o) => o.value === String(this.project.fps))) {
-        fpsSel.value = String(this.project.fps);
+      const curFpsStr = String(this.project.fps || 60);
+      if ([...fpsSel.options].some((o) => o.value === curFpsStr)) {
+        fpsSel.value = curFpsStr;
+      } else {
+        let customFpsOpt = fpsSel.querySelector('option[data-custom-fps="1"]');
+        if (!customFpsOpt) {
+          customFpsOpt = document.createElement('option');
+          customFpsOpt.dataset.customFps = '1';
+          fpsSel.appendChild(customFpsOpt);
+        }
+        customFpsOpt.value = curFpsStr;
+        customFpsOpt.textContent = `${curFpsStr} FPS (Auto Media)`;
+        fpsSel.value = curFpsStr;
       }
       document.getElementById('inpProjectBg').value = this.project.backgroundColor || '#05070B';
       const rippleChk = document.getElementById('chkSettingRipple');
@@ -9718,14 +9854,27 @@ class MotionFlowApp {
         this.renderer.seekVideosForFrame(this.project, this.currentFrame, this.mediaMap, false).catch(() => {});
       }
       const ratioManuallyChanged = w !== this.project.width || h !== this.project.height;
+      const prevProjectFps = Math.max(1, Number(this.project.fps) || 60);
+      const fpsManuallyChanged = fps !== prevProjectFps;
       this.mutateProject(() => {
         this.project.name = name;
         this.project.width = w;
         this.project.height = h;
-        this.project.fps = fps;
+        if (fpsManuallyChanged) {
+          TimelineEngine.rescaleProjectFps(this.project, fps);
+          this.currentFrame = Math.max(0, Math.round(this.currentFrame * (fps / prevProjectFps)));
+        } else {
+          this.project.fps = fps;
+        }
         this.project.backgroundColor = bg;
         if (!this.project.settings) this.project.settings = {};
         if (ratioManuallyChanged) this.project.settings.ratioLockedByUser = true;
+        if (fpsManuallyChanged) {
+          this.project.settings.fpsLockedByUser = true;
+          if (this.project.exportPrefs && this.project.settings.exportFpsLockedByUser !== true) {
+            this.project.exportPrefs.fps = fps;
+          }
+        }
         this.project.settings.rippleMode = rippleMode;
         this.project.settings.autoColorMatch = autoColorMatch;
         this.project.settings.motionBlur = motionBlurEnabled;
@@ -9741,6 +9890,11 @@ class MotionFlowApp {
       if (ratioManuallyChanged) {
         this.renderer?.markPreviewLayoutDirty?.();
         this.syncNativePreviewViewport(true);
+      }
+      if (fpsManuallyChanged) {
+        this.renderer?.invalidateNativeStaticScene?.();
+        this.renderer?.invalidateNativeBakedChunk?.();
+        this.updateExportSpecPill();
       }
       if (engineChanged) {
         const qLbl = nextQuality === 'original' ? 'Asli' : nextQuality === 'low' ? 'Rendah' : 'Bagus';
@@ -10797,9 +10951,17 @@ class MotionFlowApp {
       });
     });
 
-    document.getElementById('rngExportFps')?.addEventListener('input', (e) => syncFpsStep(e.target.value));
+    document.getElementById('rngExportFps')?.addEventListener('input', (e) => {
+      if (!this.project.settings) this.project.settings = {};
+      this.project.settings.exportFpsLockedByUser = true;
+      syncFpsStep(e.target.value);
+    });
     document.querySelectorAll('#ticksExportFps .mf-tick-btn').forEach((btn) => {
-      btn.addEventListener('click', () => syncFpsStep(btn.dataset.fpsIdx));
+      btn.addEventListener('click', () => {
+        if (!this.project.settings) this.project.settings = {};
+        this.project.settings.exportFpsLockedByUser = true;
+        syncFpsStep(btn.dataset.fpsIdx);
+      });
     });
 
     document.getElementById('rngExportQuality')?.addEventListener('input', (e) => syncQualityStep(e.target.value));

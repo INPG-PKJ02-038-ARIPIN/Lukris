@@ -943,12 +943,25 @@ export class LukrisHomeApp {
                 projH = toEven(projW / r);
               }
             }
+            const firstVideo = items.find((m) => m?.type === 'video' && Number(m?.fps) > 0.5)
+              || (firstItem?.type === 'video' ? firstItem : null);
+            const normalizeHomeVideoFps = (raw) => {
+              const v = Number(raw);
+              if (!Number.isFinite(v) || v <= 0.5) return 0;
+              const clamped = Math.max(1, Math.min(240, v));
+              const std = [12, 15, 24, 25, 30, 48, 50, 60, 72, 90, 120, 144, 240];
+              for (const s of std) {
+                if (Math.abs(clamped - s) <= 0.45) return s;
+              }
+              return Math.round(clamped);
+            };
+            const matchedHomeFps = firstVideo ? normalizeHomeVideoFps(firstVideo.fps) : 0;
             const created = await this.projectManager.createProject({
               name: baseName,
               projectType: firstItem?.type === 'image' ? 'image' : 'video',
               width: projW,
               height: projH,
-              fps: this.core.settings.general.defaultFps || 60,
+              fps: matchedHomeFps > 0 ? matchedHomeFps : (this.core.settings.general.defaultFps || 60),
               durationSec: Math.max(5, Math.round((firstItem?.durationMs || 15000) / 1000))
             });
             this.core.showToast(`Imported ${items.length} media file(s)`, 'success');

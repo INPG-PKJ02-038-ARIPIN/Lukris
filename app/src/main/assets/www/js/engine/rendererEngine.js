@@ -1410,7 +1410,12 @@ export class RendererEngine {
           break;
         }
         const hasKf = Boolean(orig.keyframes && Object.values(orig.keyframes).some((arr) => Array.isArray(arr) && arr.length > 0));
-        const hasTr = Boolean((orig.transitionIn?.type && orig.transitionIn.type !== 'none') || (orig.transitionOut?.type && orig.transitionOut.type !== 'none'));
+        const hasTr = Boolean(
+          (orig.transitions?.inType && orig.transitions.inType !== 'none') ||
+          (orig.transitions?.outType && orig.transitions.outType !== 'none') ||
+          (orig.transitionIn?.type && orig.transitionIn.type !== 'none') ||
+          (orig.transitionOut?.type && orig.transitionOut.type !== 'none')
+        );
         const hasStab = Boolean(orig.stabilizer?.enabled || orig.stabTrack);
         const hasParentKf = Boolean(
           orig.parentId &&
@@ -1475,6 +1480,27 @@ export class RendererEngine {
     this._nativeStaticScene = null;
   }
 
+  isNativeStaticSceneActive() {
+    return Boolean(this._nativeStaticScene);
+  }
+
+  invalidateNativeBakedChunk() {
+    this._nativeBakedChunkMeta = null;
+  }
+
+  canStepNativeBakedFrame(project, frame, isFlat2DPreview = false) {
+    const meta = this._nativeBakedChunkMeta;
+    if (!meta || meta.projectRef !== project || !project || !Array.isArray(project.layers)) return false;
+    if (this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') return false;
+    if (Boolean(isFlat2DPreview) !== meta.isFlat2DPreview) return false;
+    const f = Number(frame);
+    if (!Number.isFinite(f) || f < meta.startFrame || f > meta.endFrame) return false;
+    const fps = Math.max(1, project.fps || 30);
+    if (fps !== meta.fps || project.width !== meta.width || project.height !== meta.height) return false;
+    if ((project.backgroundMode || 'color') !== meta.bgMode) return false;
+    return true;
+  }
+
   buildNativeTimeDelta(project, frame, mediaMap, isPlaying = true, isFlat2DPreview = true) {
     const snap = this._nativeStaticScene;
     if (!snap || snap.projectRef !== project || !project || !Array.isArray(project.layers)) return null;
@@ -1537,6 +1563,401 @@ export class RendererEngine {
     return {
       packedTimes: pairs.join(';'),
       isPlaying: Boolean(isPlaying)
+    };
+  }
+
+  _float32ToBase64(float32Arr) {
+    if (!float32Arr || float32Arr.length === 0) return '';
+    const bytes = new Uint8Array(float32Arr.buffer, float32Arr.byteOffset, float32Arr.byteLength);
+    if (typeof btoa === 'function') {
+      const chunks = [];
+      const step = 4096;
+      for (let i = 0; i < bytes.length; i += step) {
+        const sub = bytes.subarray(i, Math.min(bytes.length, i + step));
+        let str = '';
+        for (let j = 0; j < sub.length; j++) {
+          str += String.fromCharCode(sub[j]);
+        }
+        chunks.push(str);
+      }
+      return btoa(chunks.join(''));
+    }
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+    }
+    return '';
+  }
+
+  buildNativeBakedChunk(project, startFrame, mediaMap, isFlat2DPreview = false, opts = {}) {
+    const fullNative = Boolean(opts?.fullNative);
+    const isDirectExport = Boolean(opts?.isDirectExport);
+    if (!fullNative || isDirectExport || !project || !Array.isArray(project.layers)) return null;
+    if (this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') return null;
+
+    const f0 = Math.floor(Number(startFrame));
+    if (!Number.isFinite(f0) || f0 < 0) return null;
+    const fps = Math.max(1, project.fps || 30);
+    const maxFrame = Number.isFinite(opts?.maxFrame)
+      ? Math.floor(opts.maxFrame)
+      : Math.max(f0, Math.round(project.durationFrames || 0));
+    if (maxFrame - f0 + 1 < 4) return null;
+
+    const bgMode = project.backgroundMode || 'color';
+    const windowLimit = Math.max(30, Math.min(180, Math.round(fps * 3)));
+    let hardEndFrame = Math.min(maxFrame, f0 + windowLimit - 1);
+
+    const lookaheadFrames = Math.round(fps * 1.5);
+    for (let i = 0; i < project.layers.length; i++) {
+      const l = project.layers[i];
+      if (!l || l.type !== 'video' || !l.visible || !l.mediaId) continue;
+      if (l.startFrame <= f0) continue;
+      if (l.startFrame > f0 + lookaheadFrames) {
+        const triggerFrame = Math.max(f0 + 1, l.startFrame - lookaheadFrames);
+        if (triggerFrame <= hardEndFrame) {
+          hardEndFrame = Math.min(hardEndFrame, triggerFrame - 1);
+        }
+      }
+    }
+    if (hardEndFrame - f0 + 1 < 4) return null;
+
+    const baseFlat2D = Boolean(isFlat2DPreview);
+    const baseCamEnabled = !baseFlat2D && (Boolean(project.camera?.enabled) || Boolean(this.viewport3D?.enabled));
+    const baseCamMotionBlur = baseCamEnabled && this.viewport3D?.viewMode !== 'scene' &&
+      (Boolean(project.camera?.motionBlur) || Boolean(project.settings?.motionBlur));
+    const baseSamples = (baseCamMotionBlur && this.previewQuality !== 'low') ? 2 : 1;
+
+    const baseProxyDec = this.evaluateProjectProxy
+      ? this.evaluateProjectProxy(project, f0, false)
+      : evaluateProxyDecision(project, f0, { proxyMode: this.proxyMode, threshold: this.proxyConcurrentThreshold, isExport: false });
+    const baseProxyUse = Boolean(baseProxyDec.useProxy);
+
+    const layersById = new Map();
+    for (let i = 0; i < project.layers.length; i++) {
+      layersById.set(project.layers[i].id, project.layers[i]);
+    }
+
+    const resolveVisibleSetAt = (frame) => {
+      if (baseSamples === 1) {
+        const plan = computeVisibleLayerPlan(project, frame, {
+          mediaMap,
+          isFlat2D: baseFlat2D && !baseCamEnabled,
+          allowPending: true,
+          skipOffloaded: false,
+          resolveEffectiveTransform: (l, f, ap) => this.resolveEffectiveTransform(l, f, ap),
+          computeTransitionState: (l, f, w, h) => this.computeTransitionState(l, f, w, h)
+        });
+        const list = [];
+        const vis = plan.visibleIndices || [];
+        for (let vi = vis.length - 1; vi >= 0; vi--) {
+          list.push(project.layers[vis[vi]]);
+        }
+        return { list, occludedByTop: Boolean(plan.occludedByTop), topMediaLayer: plan.topMediaLayer || null };
+      }
+      const list = [];
+      let topMediaLayer = null;
+      for (let i = project.layers.length - 1; i >= 0; i--) {
+        const layer = project.layers[i];
+        if (!layer || !layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera') continue;
+        if (frame < layer.startFrame || frame > layer.endFrame) continue;
+        if (layer.parentId) {
+          const p = layersById.get(layer.parentId);
+          if (p && (!p.visible || frame < p.startFrame || frame > p.endFrame)) continue;
+        }
+        list.push(layer);
+      }
+      for (let i = 0; i < project.layers.length; i++) {
+        const layer = project.layers[i];
+        if (layer && layer.visible && (layer.type === 'video' || layer.type === 'image') && frame >= layer.startFrame && frame <= layer.endFrame) {
+          topMediaLayer = layer;
+          break;
+        }
+      }
+      return { list, occludedByTop: false, topMediaLayer };
+    };
+
+    const DYNAMIC_DRAWABLE_KF_PROPS = new Set([
+      'color', 'strokeColor', 'gradientColor2', 'strokeGradientColor2',
+      'textFillOpacity', 'strokeOpacity', 'strokeWidth',
+      'shadowBlur', 'textShadowBlur', 'strokeShadowBlur',
+      'glowIntensity', 'textGlow', 'strokeGlow',
+      'blur', 'textBlur', 'strokeBlur',
+      'fontSize', 'fontWeight', 'letterSpacing', 'wordSpacing', 'lineHeight', 'baselineShift',
+      'fxGlow', 'fxTextGlow', 'fxStrokeGlow',
+      'motionBlur', 'fxTextMotionBlur', 'fxStrokeMotionBlur',
+      'fxRgbSplit', 'fxTextRgbSplit', 'fxStrokeRgbSplit',
+      'fxDisplacement', 'fxTextDisplacement', 'fxStrokeDisplacement',
+      'fxWave', 'fxTextWave', 'fxStrokeWave'
+    ]);
+
+    const isLayerBakeable = (layer) => {
+      if (!layer) return false;
+      if (layer.type === 'environment') return false;
+      const mediaItem = mediaMap?.get?.(layer.mediaId);
+      if (mediaItem?.isGif) return false;
+      if (layer.type !== 'video' && layer.type !== 'image' && layer.type !== 'text' && layer.type !== 'shape' && layer.type !== 'adjustment') {
+        return false;
+      }
+      if (layer.type === 'text' && layer.textAnim?.type && layer.textAnim.type !== 'none') return false;
+      if (layer.type === 'text' && layer.textAnimUnit === 'char' && KeyframeEngine.hasAnyPresetKeyframes(layer)) return false;
+      if ((layer.type === 'text' || layer.type === 'shape') && layer.keyframes) {
+        for (const [k, arr] of Object.entries(layer.keyframes)) {
+          if (Array.isArray(arr) && arr.length > 0 && DYNAMIC_DRAWABLE_KF_PROPS.has(k)) {
+            return false;
+          }
+        }
+      }
+      if (layer.type !== 'text' && layer.type !== 'shape' && (layer.keyframes?.color?.length || 0) > 0) return false;
+      if (layer.stabilizer?.enabled || layer.stabTrack) return false;
+      const vfxList = TimelineEngine.getActiveVfxList(layer);
+      const fx = layer.fx || {};
+      if (layer.type === 'adjustment' && (layer.keyframes?.intensity?.length || 0) > 0) {
+        const hasExtraAdj =
+          vfxList.length > 0 ||
+          Math.abs(Number(fx.temperature) || 0) > 0.001 ||
+          Math.abs(Number(fx.tint) || 0) > 0.001 ||
+          Math.abs(Number(fx.exposure) || 0) > 0.001 ||
+          Math.abs(Number(fx.highlights) || 0) > 0.001 ||
+          Math.abs(Number(fx.shadows) || 0) > 0.001 ||
+          Math.abs(Number(fx.fade) || 0) > 0.001 ||
+          Math.abs(Number(fx.sharpen) || 0) > 0.001 ||
+          Math.abs(Number(fx.superResolution) || 0) > 0.001 ||
+          Math.abs(Number(fx.vignette) || 0) > 0.001 ||
+          Math.abs(Number(fx.grain) || 0) > 0.001 ||
+          Boolean(String(fx.lutKey || layer.lutKey || '').trim() && String(fx.lutKey || layer.lutKey || '').trim() !== 'none') ||
+          (Array.isArray(fx.hsl) && fx.hsl.some((ch) => (ch?.[0] || 0) !== 0 || (ch?.[1] || 0) !== 0 || (ch?.[2] || 0) !== 0));
+        if (hasExtraAdj) return false;
+      }
+      return true;
+    };
+
+    const baseVis = resolveVisibleSetAt(f0);
+    const activeLayers = baseVis.list;
+    if (activeLayers.length === 0) return null;
+    const texDimsById = opts?.texDimsById instanceof Map ? opts.texDimsById : null;
+    for (let i = 0; i < activeLayers.length; i++) {
+      if (!isLayerBakeable(activeLayers[i])) return null;
+      if (texDimsById && !texDimsById.has(activeLayers[i].id)) return null;
+    }
+
+    const baseLayerIds = activeLayers.map((l) => l.id);
+    const baseBgTopMediaId = (bgMode === 'blur' && !baseVis.occludedByTop) ? (baseVis.topMediaLayer?.mediaId || '') : '';
+    let bgBlurLayerIndex = -1;
+    if (baseBgTopMediaId) {
+      bgBlurLayerIndex = activeLayers.findIndex((l) => l.type === 'video' && l.mediaId === baseBgTopMediaId);
+    }
+
+    const STRIDE = 26;
+    const layerCount = activeLayers.length;
+    const maxFrames = hardEndFrame - f0 + 1;
+    const buf = new Float32Array(maxFrames * layerCount * STRIDE);
+
+    const fovRad = (45 * Math.PI) / 180;
+    const aspect = project.width / Math.max(1, project.height);
+    const camDist = (project.height / 2) / Math.tan(fovRad / 2);
+    const nearPlane = Math.max(0.5, Math.min(4, camDist * 0.002));
+
+    const texDims = activeLayers.map((layer) => {
+      const d = texDimsById?.get(layer.id);
+      if (d && d.texW > 0 && d.texH > 0) return d;
+      const mediaItem = mediaMap?.get?.(layer.mediaId);
+      if (layer.type === 'adjustment') {
+        return { texW: Math.max(16, project.width || 1280), texH: Math.max(16, project.height || 720) };
+      }
+      return {
+        texW: Math.max(16, Number(layer.width) || Number(mediaItem?.width) || project.width || 1280),
+        texH: Math.max(16, Number(layer.height) || Number(mediaItem?.height) || project.height || 720)
+      };
+    });
+
+    const prevFrameProxyFlag = this._currentFrameUseProxy;
+    this._currentFrameUseProxy = baseProxyUse;
+    let bakedFrames = 0;
+
+    try {
+      for (let f = f0; f <= hardEndFrame; f++) {
+        const fFlat2D = !this.viewport3D?.enabled && !this.hasAny3DContentAtFrame(project, f, true);
+        if (fFlat2D !== baseFlat2D) break;
+
+        const proxyDec = this.evaluateProjectProxy
+          ? this.evaluateProjectProxy(project, f, false)
+          : evaluateProxyDecision(project, f, { proxyMode: this.proxyMode, threshold: this.proxyConcurrentThreshold, isExport: false });
+        if (Boolean(proxyDec.useProxy) !== baseProxyUse) break;
+
+        let hasExtrude = false;
+        for (let i = 0; i < project.layers.length; i++) {
+          const l = project.layers[i];
+          if (!l || !l.visible || f < l.startFrame || f > l.endFrame) continue;
+          const tf3d = this.resolveEffectiveTransform(l, f, true);
+          if ((tf3d.extrudeDepth || 0) > 0.5) {
+            hasExtrude = true;
+            break;
+          }
+        }
+        if (hasExtrude) break;
+
+        const visAtF = resolveVisibleSetAt(f);
+        if (visAtF.occludedByTop !== baseVis.occludedByTop) break;
+        if (visAtF.list.length !== layerCount) break;
+        let sameOrder = true;
+        for (let i = 0; i < layerCount; i++) {
+          if (visAtF.list[i].id !== baseLayerIds[i]) {
+            sameOrder = false;
+            break;
+          }
+        }
+        if (!sameOrder) break;
+        if (bgMode === 'blur' && !visAtF.occludedByTop && (visAtF.topMediaLayer?.mediaId || '') !== baseBgTopMediaId) {
+          break;
+        }
+
+        const baseCam = baseCamEnabled ? this.resolveEffectiveCamera(project, f, baseFlat2D, true) : null;
+        const effZoom = Math.max(MIN_UNBOUNDED_ZOOM, baseCam?.zoom || 1);
+        const farPlane = Math.max(
+          (camDist * 240) / effZoom,
+          (camDist + Math.abs(baseCam?.z || 0)) * 32 + 240000,
+          1e8
+        );
+        const projMat = baseFlat2D
+          ? Mat4.ortho(-project.width / 2, project.width / 2, -project.height / 2, project.height / 2, -5000, 5000)
+          : Mat4.perspective(fovRad, aspect, nearPlane, farPlane);
+
+        let viewMat = Mat4.identity();
+        if (!baseFlat2D) {
+          viewMat = Mat4.translate(viewMat, 0, 0, -camDist);
+        }
+        if (baseCamEnabled && baseCam) {
+          viewMat = Mat4.scale(viewMat, baseCam.zoom, baseCam.zoom, 1);
+          viewMat = Mat4.rotateZ(viewMat, (-baseCam.rotZ * Math.PI) / 180);
+          viewMat = Mat4.rotateX(viewMat, (baseCam.rotX * Math.PI) / 180);
+          viewMat = Mat4.rotateY(viewMat, (baseCam.rotY * Math.PI) / 180);
+          viewMat = Mat4.translate(viewMat, -baseCam.x, baseCam.y, -baseCam.z);
+        }
+
+        const frameBase = (f - f0) * layerCount * STRIDE;
+        for (let i = 0; i < layerCount; i++) {
+          const layer = activeLayers[i];
+          const isAdjustment = layer.type === 'adjustment';
+          const mediaItem = mediaMap?.get?.(layer.mediaId);
+          const fx = layer.fx || {};
+          const pTf = layer.parentId && layersById.get(layer.parentId)
+            ? this.resolveEffectiveTransform(layersById.get(layer.parentId), f, true)
+            : null;
+          const tf = this.resolveEffectiveTransform(layer, f, true);
+          const trState = this.computeTransitionState(layer, f, project.width, project.height);
+          let alpha = Math.max(0, Math.min(1, tf.opacity)) * trState.alphaMul;
+          if (!isAdjustment && pTf) alpha *= Math.max(0, Math.min(1, pTf.opacity));
+          if (!Number.isFinite(alpha)) alpha = 1;
+          if (isAdjustment) alpha = Math.max(0, Math.min(1, tf.opacity)) * trState.alphaMul;
+
+          let mvp;
+          if (isAdjustment) {
+            mvp = Mat4.scale(Mat4.identity(), 2, 2, 1);
+          } else {
+            let model = Mat4.identity();
+            if (pTf) {
+              model = Mat4.translate(model, pTf.x, -pTf.y, baseFlat2D ? 0 : (pTf.z || 0));
+              model = Mat4.rotateZ(model, (-pTf.rotation * Math.PI) / 180);
+              if (!baseFlat2D) {
+                model = Mat4.rotateX(model, ((pTf.rotX || 0) * Math.PI) / 180);
+                model = Mat4.rotateY(model, ((pTf.rotY || 0) * Math.PI) / 180);
+              }
+              model = Mat4.scale(model, pTf.scaleX, pTf.scaleY, 1);
+            }
+            const flipSX = layer.flipX ? -1 : 1;
+            const flipSY = layer.flipY ? -1 : 1;
+            model = Mat4.translate(model, tf.x + trState.dx, -(tf.y + trState.dy), baseFlat2D ? 0 : (tf.z || 0));
+            model = Mat4.rotateZ(model, (-(tf.rotation + (trState.rotDelta || 0)) * Math.PI) / 180);
+            if (!baseFlat2D) {
+              model = Mat4.rotateX(model, ((tf.rotX || 0) * Math.PI) / 180);
+              model = Mat4.rotateY(model, ((tf.rotY || 0) * Math.PI) / 180);
+            }
+            model = Mat4.scale(model, tf.scaleX * trState.scaleMul * flipSX, tf.scaleY * trState.scaleMul * flipSY, 1);
+            model = Mat4.translate(model, -tf.anchorX, tf.anchorY, 0);
+            model = Mat4.scale(model, texDims[i].texW, texDims[i].texH, 1);
+            mvp = Mat4.multiply(projMat, Mat4.multiply(viewMat, model));
+          }
+
+          const tSecVideo = layer.type === 'video' ? this._computeVideoTargetTime(layer, f, fps, null, mediaItem) : 0;
+          const timeMs = Math.max(0, Math.round(tSecVideo * 1000));
+          const timeSec = (f - layer.startFrame) / fps;
+          const adjScale = isAdjustment ? this.getAdjustmentIntensityScale(layer, f) : 1;
+          const brightness = ((Number(fx.brightness) || 0) * adjScale) + (trState.brightDelta || 0);
+          const blur = ((Number(fx.blur) || 0) * adjScale) + (trState.blurDelta || 0);
+          const contrast = 1 + ((fx.contrast ?? 1) - 1) * adjScale;
+          const saturation = 1 + ((fx.saturation ?? 1) - 1) * adjScale;
+          const wipeType = trState.wipeType || 0;
+          const wipeProgress = trState.wipeProgress ?? 1;
+
+          const layerMb = layer.motionBlur || {};
+          const kfMb = (layer.keyframes?.motionBlur?.length || 0) > 0
+            ? KeyframeEngine.getValueAtFrame(layer, 'motionBlur', f, 0)
+            : 0;
+          const mbEnabled = Boolean(layerMb.enabled) || kfMb > 0.5 || Boolean(project.settings?.motionBlur);
+          const mbStrength = (!isAdjustment && this.previewQuality !== 'low' && mbEnabled)
+            ? (kfMb > 0.5
+                ? Math.max(0.1, Math.min(1.5, kfMb / 100))
+                : Math.max(0.1, Math.min(1.5, Number(layerMb.strength) || 0.7)))
+            : 0;
+
+          const dst = frameBase + i * STRIDE;
+          for (let m = 0; m < 16; m++) {
+            buf[dst + m] = mvp[m];
+          }
+          buf[dst + 16] = alpha;
+          buf[dst + 17] = timeMs;
+          buf[dst + 18] = timeSec;
+          buf[dst + 19] = brightness;
+          buf[dst + 20] = blur;
+          buf[dst + 21] = wipeType;
+          buf[dst + 22] = wipeProgress;
+          buf[dst + 23] = contrast;
+          buf[dst + 24] = saturation;
+          buf[dst + 25] = mbStrength;
+        }
+        bakedFrames++;
+      }
+    } finally {
+      this._currentFrameUseProxy = prevFrameProxyFlag;
+    }
+
+    if (bakedFrames < 4) return null;
+    const endFrame = f0 + bakedFrames - 1;
+    const slice = bakedFrames === maxFrames ? buf : buf.subarray(0, bakedFrames * layerCount * STRIDE);
+    const packedBase64 = this._float32ToBase64(slice);
+    if (!packedBase64) return null;
+
+    const headerObj = {
+      startFrame: f0,
+      endFrame,
+      fps,
+      camMotionBlur: Boolean(baseCamMotionBlur),
+      previewQuality: this.previewQuality || 'good',
+      bgBlurLayerIndex,
+      layers: activeLayers.map((l) => ({
+        id: l.id,
+        type: l.type,
+        mediaId: l.mediaId || ''
+      }))
+    };
+
+    this._nativeBakedChunkMeta = {
+      projectRef: project,
+      startFrame: f0,
+      endFrame,
+      fps,
+      width: project.width,
+      height: project.height,
+      bgMode,
+      isFlat2DPreview: baseFlat2D
+    };
+
+    return {
+      startFrame: f0,
+      endFrame,
+      frameCount: bakedFrames,
+      layerIds: baseLayerIds,
+      headerJson: JSON.stringify(headerObj),
+      packedBase64
     };
   }
 

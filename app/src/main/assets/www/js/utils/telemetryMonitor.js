@@ -273,7 +273,7 @@ export function buildTelemetryDiagnosis(category, m, appState = {}) {
     const a = m?.audio || {};
     const driftMs = toFiniteNumOrNull(a.driftMs);
     const tips = [];
-    tips.push(`Status: ${a.playbackStatus || 'Idle'} · Buffer: ${a.bufferState || 'Idle'} · Track aktif: ${a.activeTracks ?? 0} (PCM ${a.pcmTracks ?? 0}, HTTP 206 Stream ${a.streamTracks ?? 0}).`);
+    tips.push(`Status: ${a.playbackStatus || 'Idle'} · Buffer: ${a.bufferState || 'Idle'} · Track aktif: ${a.activeTracks ?? 0} (Native ${a.nativeTracks ?? 0}, PCM ${a.pcmTracks ?? 0}, HTTP 206 Stream ${a.streamTracks ?? 0}).`);
     if (driftMs !== null) {
       tips.push(`Drift A/V terukur: ${driftMs} ms (${driftMs > 180 ? 'Tinggi — dilakukan resync otomatis' : 'Dalam toleransi preview JS'}).`);
     } else {
@@ -485,7 +485,7 @@ export function buildDiagnosticReportText(m, appState = {}, history = [], merged
   lines.push('------------------------------------------------------------');
   lines.push('[AUDIO DIAGNOSTICS]');
   lines.push(`Playback Status     : ${fmtVal(m?.audio?.playbackStatus)} (AudioContext=${fmtVal(m?.audio?.ctxState)})`);
-  lines.push(`Active Tracks       : ${m?.audio?.activeTracks ?? 0} (PCM=${m?.audio?.pcmTracks ?? 0}, Stream206=${m?.audio?.streamTracks ?? 0})`);
+  lines.push(`Active Tracks       : ${m?.audio?.activeTracks ?? 0} (Native=${m?.audio?.nativeTracks ?? 0}, PCM=${m?.audio?.pcmTracks ?? 0}, Stream206=${m?.audio?.streamTracks ?? 0})`);
   lines.push(`Buffer State        : ${fmtVal(m?.audio?.bufferState)}`);
   lines.push(`A/V Drift           : ${driftNum !== null ? `${driftNum} ms` : 'N/A'}`);
   lines.push(`Dropouts / Stalls   : ${m?.audio?.dropoutCount ?? 0}`);

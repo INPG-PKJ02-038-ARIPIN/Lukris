@@ -888,6 +888,128 @@ export const TimelineEngine = {
     return changed;
   },
 
+  normalizeVideoFps(rawFps) {
+    const num = Number(rawFps);
+    if (!Number.isFinite(num) || num <= 0.5) return 0;
+    const clamped = Math.max(1, Math.min(240, num));
+    const standardRates = [12, 15, 24, 25, 30, 48, 50, 60, 72, 90, 120, 144, 240];
+    for (const s of standardRates) {
+      if (Math.abs(clamped - s) <= 0.45) return s;
+    }
+    return Math.round(clamped);
+  },
+
+  shouldAutoMatchFirstVideoFps(project, existingLayersSnapshot = null) {
+    if (!project) return false;
+    if (project.settings?.fpsLockedByUser === true) return false;
+    const layers = Array.isArray(existingLayersSnapshot) ? existingLayersSnapshot : (project.layers || []);
+    return !layers.some((l) => l && l.type === 'video');
+  },
+
+  rescaleProjectFps(project, nextFps) {
+    if (!project) return false;
+    const targetFps = Math.max(1, Math.min(240, Math.round(Number(nextFps) || 60)));
+    const oldFps = Math.max(1, Number(project.fps) || 60);
+    if (oldFps === targetFps) {
+      project.fps = targetFps;
+      return false;
+    }
+
+    const scale = targetFps / oldFps;
+    const scaleFrame = (f) => Math.max(0, Math.round((Number(f) || 0) * scale));
+    const scaleKeyframeMap = (kfMap) => {
+      if (!kfMap || typeof kfMap !== 'object') return;
+      for (const prop of Object.keys(kfMap)) {
+        const list = kfMap[prop];
+        if (!Array.isArray(list) || list.length === 0) continue;
+        const scaled = list
+          .map((kf) => (kf ? { ...kf, frame: scaleFrame(kf.frame) } : kf))
+          .filter(Boolean)
+          .sort((a, b) => a.frame - b.frame);
+        const deduped = [];
+        for (const kf of scaled) {
+          if (deduped.length > 0 && deduped[deduped.length - 1].frame === kf.frame) {
+            deduped[deduped.length - 1] = kf;
+          } else {
+            deduped.push(kf);
+          }
+        }
+        kfMap[prop] = deduped;
+      }
+    };
+
+    if (Number.isFinite(Number(project.durationFrames))) {
+      project.durationFrames = Math.max(Math.max(15, targetFps), scaleFrame(project.durationFrames));
+    }
+
+    if (Array.isArray(project.layers)) {
+      for (const l of project.layers) {
+        if (!l) continue;
+        const oldStart = Number(l.startFrame) || 0;
+        const oldEnd = Number(l.endFrame) || oldStart;
+        const newStart = scaleFrame(oldStart);
+        const newLen = Math.max(1, Math.round(Math.max(1, oldEnd - oldStart) * scale));
+        l.startFrame = newStart;
+        l.endFrame = newStart + newLen;
+        if (Number.isFinite(Number(l.mediaOffsetFrames))) {
+          l.mediaOffsetFrames = scaleFrame(l.mediaOffsetFrames);
+        }
+        if (l.transitions) {
+          if (Number.isFinite(Number(l.transitions.inFrames))) {
+            l.transitions.inFrames = Math.max(0, Math.round(Number(l.transitions.inFrames) * scale));
+          }
+          if (Number.isFinite(Number(l.transitions.outFrames))) {
+            l.transitions.outFrames = Math.max(0, Math.round(Number(l.transitions.outFrames) * scale));
+          }
+        }
+        if (l.audioProps) {
+          if (Number.isFinite(Number(l.audioProps.fadeInFrames))) {
+            l.audioProps.fadeInFrames = Math.max(0, Math.round(Number(l.audioProps.fadeInFrames) * scale));
+          }
+          if (Number.isFinite(Number(l.audioProps.fadeOutFrames))) {
+            l.audioProps.fadeOutFrames = Math.max(0, Math.round(Number(l.audioProps.fadeOutFrames) * scale));
+          }
+        }
+        scaleKeyframeMap(l.keyframes);
+      }
+    }
+
+    if (project.camera?.keyframes) {
+      scaleKeyframeMap(project.camera.keyframes);
+    }
+
+    if (Array.isArray(project.markers)) {
+      project.markers = project.markers.map((m) =>
+        typeof m === 'number' ? scaleFrame(m) : (m && typeof m === 'object' ? { ...m, frame: scaleFrame(m.frame) } : m)
+      );
+    }
+    if (Array.isArray(project.beatMarkers)) {
+      project.beatMarkers = project.beatMarkers.map((m) => scaleFrame(m));
+    }
+
+    project.fps = targetFps;
+    return true;
+  },
+
+  applyAutoFpsFromVideo(project, mediaFps, force = false) {
+    if (!project) return { changed: false, prevFps: 60, fps: 60 };
+    const prevFps = Math.max(1, Number(project.fps) || 60);
+    if (!force && project.settings?.fpsLockedByUser === true) {
+      return { changed: false, prevFps, fps: prevFps };
+    }
+    const targetFps = this.normalizeVideoFps(mediaFps);
+    if (targetFps <= 0) {
+      return { changed: false, prevFps, fps: prevFps };
+    }
+    const changed = this.rescaleProjectFps(project, targetFps);
+    if (!project.settings) project.settings = {};
+    project.settings.autoMatchedFps = targetFps;
+    if (project.exportPrefs && project.settings.exportFpsLockedByUser !== true) {
+      project.exportPrefs.fps = targetFps;
+    }
+    return { changed, prevFps, fps: targetFps };
+  },
+
   addLayer(project, layer) {
     project.layers.unshift(layer);
     this.ensureProjectDuration(project, layer.endFrame);

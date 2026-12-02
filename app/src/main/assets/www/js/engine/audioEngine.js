@@ -65,6 +65,7 @@ export class AudioEngine {
     this._nativeWaveReqSeq = 0;
     this.activeSources = [];
     this.activeStreams = [];
+    this.nativeTracks = [];
     this._streamElementPool = [];
     this._playToken = 0;
     this._playStartedAtPerfMs = 0;
@@ -457,7 +458,7 @@ export class AudioEngine {
   _acquireStreamElement(mediaItem) {
     const urlStr = String(mediaItem?.url || '');
     if (!urlStr) return null;
-    let el = this._streamElementPool.find((c) => c.dataset.inUse !== '1' && c.dataset.srcUrl === urlStr);
+    let el = this._streamElementPool.find((c) => c.dataset.inUse !== '1' && !c.error && c.dataset.srcUrl === urlStr);
     if (!el) {
       el = this._streamElementPool.find((c) => c.dataset.inUse !== '1');
       if (!el) {
@@ -472,12 +473,18 @@ export class AudioEngine {
           el.setAttribute('webkit-playsinline', '');
         }
       }
-      if (el.dataset.srcUrl !== urlStr) {
-        try { el.pause(); } catch {}
+      if (el.dataset.srcUrl !== urlStr || el.error) {
+        try {
+          el.pause();
+          el.removeAttribute('src');
+          el.load();
+        } catch {}
         el.src = urlStr;
         el.dataset.srcUrl = urlStr;
       }
-      this._streamElementPool.push(el);
+      if (!this._streamElementPool.includes(el)) {
+        this._streamElementPool.push(el);
+      }
     }
     el.dataset.inUse = '1';
     el.dataset.mediaId = String(mediaItem.id || '');
@@ -537,9 +544,9 @@ export class AudioEngine {
 
   _startStreamingTrack(streamEntry) {
     const el = streamEntry.el;
-    if (!el || streamEntry.stopped) return;
+    if (!el || streamEntry.stopped || streamEntry.ended) return;
     const beginPlay = () => {
-      if (streamEntry.stopped || streamEntry.token !== this._playToken) return;
+      if (streamEntry.stopped || streamEntry.ended || streamEntry.token !== this._playToken) return;
       try {
         if (Number.isFinite(el.duration) && streamEntry.lastTargetSrcSec >= el.duration - 0.03) {
           streamEntry.ended = true;
@@ -557,18 +564,21 @@ export class AudioEngine {
           p.catch((err) => {
             if (!streamEntry.stopped && err?.name !== 'AbortError') {
               this._lastAudioError = err?.message || 'Audio stream play rejected';
+              try { window?.__mfPushRuntimeLog?.('audio', 'warn', this._lastAudioError, 'AudioEngine'); } catch {}
             }
           });
         }
         streamEntry.started = true;
       } catch (err) {
         this._lastAudioError = err?.message || 'Audio stream init failed';
+        try { window?.__mfPushRuntimeLog?.('audio', 'error', this._lastAudioError, 'AudioEngine'); } catch {}
       }
     };
 
     if (el.readyState >= 1) {
       beginPlay();
-    } else {
+    } else if (!streamEntry._listenersAttached) {
+      streamEntry._listenersAttached = true;
       const onReady = () => {
         el.removeEventListener('loadedmetadata', onReady);
         el.removeEventListener('canplay', onReady);
@@ -583,6 +593,12 @@ export class AudioEngine {
   stopAll() {
     this._playToken++;
     this._lastMeasuredDriftMs = null;
+    this.nativeTracks = [];
+    try {
+      if (typeof window !== 'undefined') {
+        window.AndroidBridge?.stopNativeAudioPreview?.();
+      }
+    } catch {}
     for (const item of this.activeSources) {
       try {
         item.source.stop();
@@ -876,15 +892,34 @@ export class AudioEngine {
 
     // Capture AudioContext clock once after async decoding so multi-track audio stays sample-locked
     const now = ctx.currentTime;
+    const bridge = typeof window !== 'undefined' ? window.AndroidBridge : null;
+    const hasNativePreviewAudio = typeof bridge?.startNativeAudioPreview === 'function';
+    const nativeTrackEntries = [];
 
     for (let i = 0; i < candidates.length; i++) {
       const { layer, mediaItem } = candidates[i];
       const origBuf = decodedList[i];
       if (!origBuf) {
-        // Streaming HTTP 206 fallback for embedded video audio & >24 MB audio tracks
-        if (layer.reversed || !mediaItem?.url || mediaItem.hasAudio === false) continue;
+        if (layer.reversed || mediaItem.hasAudio === false) continue;
         const params = this._computeStreamClipParams(project, layer, currentFrame, mediaItem);
         if (params.remainingTimelineSec <= 0.02) continue;
+
+        if (hasNativePreviewAudio && (mediaItem.fileName || mediaItem.id)) {
+          nativeTrackEntries.push({
+            layerId: layer.id,
+            mediaId: mediaItem.id || layer.mediaId || '',
+            fileName: mediaItem.fileName || '',
+            targetSrcSec: params.targetSrcSec,
+            speed: params.rate,
+            volume: params.volume,
+            active: currentFrame >= (Number(layer.startFrame) || 0) && currentFrame < (Number(layer.endFrame) || 0),
+            mediaItem
+          });
+          continue;
+        }
+
+        // Streaming HTTP 206 fallback for non-native/web playback
+        if (!mediaItem?.url) continue;
         const el = this._acquireStreamElement(mediaItem);
         if (!el) continue;
 
@@ -898,6 +933,7 @@ export class AudioEngine {
           ended: false,
           stopped: false,
           buffering: false,
+          _listenersAttached: false,
           lastTargetSrcSec: params.targetSrcSec,
           lastRate: params.rate,
           preservePitch: params.preservePitch,
@@ -930,6 +966,7 @@ export class AudioEngine {
           const code = el.error?.code || 0;
           this._lastAudioError = `MediaElement audio error code=${code} (${mediaItem.name || mediaItem.id})`;
           this._audioDropouts++;
+          try { window?.__mfPushRuntimeLog?.('audio', 'error', this._lastAudioError, 'AudioEngine'); } catch {}
         };
         el.addEventListener('waiting', st.onWaiting);
         el.addEventListener('stalled', st.onStalled);
@@ -1014,11 +1051,25 @@ export class AudioEngine {
         ctxStartAt: startAt
       });
     }
+
+    if (nativeTrackEntries.length > 0 && hasNativePreviewAudio && token === this._playToken) {
+      this.nativeTracks = nativeTrackEntries;
+      try {
+        bridge.startNativeAudioPreview(JSON.stringify({
+          fps,
+          currentFrame,
+          tracks: nativeTrackEntries.map(({ mediaItem: _m, ...rest }) => rest)
+        }));
+      } catch (err) {
+        this._lastAudioError = err?.message || 'Native audio preview start failed';
+        try { window?.__mfPushRuntimeLog?.('audio', 'error', this._lastAudioError, 'AudioEngine'); } catch {}
+      }
+    }
   }
 
   syncPlayback(project, currentFrame, mediaMap) {
     if (!project || !Array.isArray(project.layers)) return;
-    if (this.activeSources.length === 0 && this.activeStreams.length === 0) return;
+    if (this.activeSources.length === 0 && this.activeStreams.length === 0 && this.nativeTracks.length === 0) return;
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (nowMs - this._lastStreamSyncMs < 100) return;
     this._lastStreamSyncMs = nowMs;
@@ -1036,6 +1087,39 @@ export class AudioEngine {
         if (Number.isFinite(dMs)) {
           maxDriftMs = maxDriftMs === null ? dMs : Math.max(maxDriftMs, dMs);
         }
+      }
+    }
+
+    if (this.nativeTracks.length > 0) {
+      const bridge = typeof window !== 'undefined' ? window.AndroidBridge : null;
+      if (typeof bridge?.syncNativeAudioPreview === 'function') {
+        const updates = [];
+        for (const nt of this.nativeTracks) {
+          const layer = project.layers.find((l) => l.id === nt.layerId);
+          const active = Boolean(
+            layer &&
+            layer.visible &&
+            !layer.audioProps?.muted &&
+            !layer.reversed &&
+            currentFrame >= (Number(layer.startFrame) || 0) &&
+            currentFrame < (Number(layer.endFrame) || 0)
+          );
+          if (!active) {
+            updates.push({ layerId: nt.layerId, active: false, targetSrcSec: 0, speed: 1, volume: 0 });
+            continue;
+          }
+          const params = this._computeStreamClipParams(project, layer, currentFrame, nt.mediaItem);
+          updates.push({
+            layerId: nt.layerId,
+            active: true,
+            targetSrcSec: params.targetSrcSec,
+            speed: params.rate,
+            volume: params.volume
+          });
+        }
+        try {
+          bridge.syncNativeAudioPreview(Number(currentFrame) || 0, JSON.stringify(updates));
+        } catch {}
       }
     }
 
@@ -1089,20 +1173,31 @@ export class AudioEngine {
     const liveStreams = this.activeStreams.filter((s) => !s.stopped && !s.ended);
     const streamCount = liveStreams.length;
     const bufferingCount = liveStreams.filter((s) => s.buffering).length;
-    const totalTracks = pcmCount + streamCount;
+    let nativeMetrics = null;
+    try {
+      const raw = typeof window !== 'undefined' ? window.AndroidBridge?.getNativeAudioMetricsJson?.() : null;
+      if (raw) nativeMetrics = JSON.parse(raw);
+    } catch {}
+    const nativeCount = Number(nativeMetrics?.activeTracks) || 0;
+    const nativePlaying = Number(nativeMetrics?.playingTracks) || 0;
+    const totalTracks = pcmCount + nativeCount + streamCount;
     const ctxState = this.ctx ? this.ctx.state : 'uninitialized';
 
     let playbackStatus = 'Idle';
     if (isPlaying) {
       if (totalTracks === 0) playbackStatus = 'Idle (No Audio Track)';
       else if (bufferingCount > 0) playbackStatus = 'Buffering';
-      else if (pcmCount > 0 && ctxState === 'suspended') playbackStatus = 'Suspended';
+      else if (pcmCount > 0 && nativeCount === 0 && streamCount === 0 && ctxState === 'suspended') playbackStatus = 'Suspended';
       else playbackStatus = 'Playing';
     }
 
     let bufferState = 'Idle';
     if (bufferingCount > 0) {
       bufferState = `Buffering (${bufferingCount} stream)`;
+    } else if (nativeCount > 0 && pcmCount > 0) {
+      bufferState = `Mixed (${pcmCount} PCM + ${nativePlaying || nativeCount} Native AudioTrack)`;
+    } else if (nativeCount > 0) {
+      bufferState = nativeMetrics?.bufferState || `Native AudioTrack (${nativeCount} track)`;
     } else if (pcmCount > 0 && streamCount > 0) {
       bufferState = `Mixed (${pcmCount} PCM + ${streamCount} HTTP 206)`;
     } else if (streamCount > 0) {
@@ -1113,7 +1208,11 @@ export class AudioEngine {
       bufferState = `Cached (${this.buffers.size} PCM)`;
     }
 
-    const sampleRate = this.ctx?.sampleRate ? Number(this.ctx.sampleRate) : null;
+    const sampleRate = this.ctx?.sampleRate
+      ? Number(this.ctx.sampleRate)
+      : (Number.isFinite(Number(nativeMetrics?.sampleRate)) && Number(nativeMetrics?.sampleRate) > 0
+          ? Number(nativeMetrics.sampleRate)
+          : null);
     let outputLatencyMs = null;
     if (this.ctx) {
       const rawLat = Number(this.ctx.outputLatency || this.ctx.baseLatency || 0);
@@ -1121,20 +1220,25 @@ export class AudioEngine {
         outputLatencyMs = Math.round(rawLat * 1000);
       }
     }
+    const nativeDrift = (nativeMetrics?.driftMs !== null && nativeMetrics?.driftMs !== undefined && Number.isFinite(Number(nativeMetrics.driftMs)))
+      ? Number(nativeMetrics.driftMs)
+      : null;
+    const measuredDrift = this._lastMeasuredDriftMs !== null ? this._lastMeasuredDriftMs : nativeDrift;
 
     return {
       playbackStatus,
       ctxState,
       activeTracks: totalTracks,
       pcmTracks: pcmCount,
+      nativeTracks: nativeCount,
       streamTracks: streamCount,
       cachedBuffers: this.buffers.size,
       bufferState,
-      driftMs: isPlaying && totalTracks > 0 ? this._lastMeasuredDriftMs : null,
-      dropoutCount: this._audioDropouts || 0,
+      driftMs: isPlaying && totalTracks > 0 ? measuredDrift : null,
+      dropoutCount: (this._audioDropouts || 0) + (Number(nativeMetrics?.dropouts) || 0),
       sampleRate,
       outputLatencyMs,
-      lastError: this._lastAudioError || ''
+      lastError: this._lastAudioError || String(nativeMetrics?.lastError || '')
     };
   }
 

@@ -717,5 +717,15 @@ test('External project folder sync restores projects/media/fonts after reinstall
   assert.ok(mainAct.includes('fun requestExternalProjectSync('));
 });
 
+test('Auto-FPS matching preserves defaultFps 60 fallback in homeModule and wires applyAutoFpsFromVideo before clip creation in app.js', () => {
+  const homeModSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/home/homeModule.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/app.js'), 'utf8');
+
+  assert.ok(homeModSrc.includes('matchedHomeFps > 0 ? matchedHomeFps : (this.core.settings.general.defaultFps || 60)'));
+  assert.ok(appSrc.includes('TimelineEngine.shouldAutoMatchFirstVideoFps('));
+  assert.ok(appSrc.includes('TimelineEngine.applyAutoFpsFromVideo('));
+  assert.ok(appSrc.includes('this.project.settings.fpsLockedByUser = true'));
+});
+
 
 

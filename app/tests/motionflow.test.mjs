@@ -6738,6 +6738,257 @@ test('CapCraft optimization: buildNativeTimeDelta packs steady-state frames & in
   assert.equal(clears, 1);
 });
 
+test('Native Baked Playback: buildNativeBakedChunk matches buildNativeGpuScene for 3D camera + keyframes + transitions', () => {
+  const proj = createEmptyProject('Baked3DTest', { width: 1080, height: 1920, fps: 60 });
+  proj.backgroundMode = 'color';
+  proj.camera = {
+    enabled: true,
+    motionBlur: false,
+    motionBlurSamples: 4,
+    x: 0, y: 0, z: 0, rotX: 0, rotY: 0, rotZ: 0, zoom: 1,
+    keyframes: {
+      x: [{ frame: 0, value: 0, easing: 'linear' }, { frame: 30, value: 300, easing: 'linear' }],
+      rotY: [{ frame: 0, value: 0, easing: 'linear' }, { frame: 30, value: 24, easing: 'linear' }]
+    }
+  };
+  proj.settings.motionBlur = false;
+
+  const mediaItem = { id: 'm_3d', type: 'video', fileName: 'clip3d.mp4', width: 1920, height: 1080, durationMs: 4000 };
+  const l1 = TimelineEngine.createMediaLayer(proj, mediaItem, 0);
+  l1.startFrame = 0;
+  l1.endFrame = 30;
+  l1.keyframes = {
+    z: [{ frame: 0, value: 0, easing: 'linear' }, { frame: 30, value: 180, easing: 'linear' }],
+    rotX: [{ frame: 0, value: 0, easing: 'linear' }, { frame: 30, value: 30, easing: 'linear' }],
+    opacity: [{ frame: 0, value: 0.4, easing: 'linear' }, { frame: 30, value: 1.0, easing: 'linear' }]
+  };
+  l1.transitions = { inType: 'fade', inFrames: 10, outType: 'none', outFrames: 10 };
+
+  // Second clip appears at frame 20 -> chunk starting at 0 must stop at frame 19!
+  const l2 = TimelineEngine.createMediaLayer(proj, mediaItem, 20);
+  l2.startFrame = 20;
+  l2.endFrame = 40;
+  TimelineEngine.addLayer(proj, l1);
+  TimelineEngine.addLayer(proj, l2);
+
+  const mediaMap = new Map([[mediaItem.id, mediaItem]]);
+  const fakeCanvas = {
+    width: 540,
+    height: 960,
+    style: {},
+    getContext: () => null,
+    getBoundingClientRect: () => ({ width: 540, height: 960 })
+  };
+  const realRenderer = new RendererEngine(fakeCanvas, fakeCanvas);
+  realRenderer.previewQuality = 'good';
+  realRenderer.evaluateProjectProxy = () => ({ useProxy: false, concurrentItems: 1, threshold: 3 });
+
+  // Export mode must NOT bake
+  assert.equal(
+    realRenderer.buildNativeBakedChunk(proj, 0, mediaMap, false, { fullNative: true, isDirectExport: true }),
+    null
+  );
+
+  const baked = realRenderer.buildNativeBakedChunk(proj, 0, mediaMap, false, { fullNative: true, maxFrame: 40 });
+  assert.ok(baked, '3D camera + keyframes + transition segment should produce baked chunk');
+  assert.equal(baked.startFrame, 0);
+  assert.equal(baked.endFrame, 19, 'Chunk must stop cleanly before l2 enters at frame 20');
+  assert.equal(baked.frameCount, 20);
+  assert.equal(realRenderer.canStepNativeBakedFrame(proj, 15, false), true);
+  assert.equal(realRenderer.canStepNativeBakedFrame(proj, 20, false), false);
+
+  // Decode packed float32 Base64 and verify exact parity with buildNativeGpuScene at frame 15
+  const raw = Buffer.from(baked.packedBase64, 'base64');
+  const floats = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
+  const STRIDE = 26;
+  const f15Base = 15 * STRIDE;
+
+  const scene15 = realRenderer.buildNativeGpuScene(proj, 15, mediaMap, true, false, true, { fullNative: true, uploadedTokens: new Map() });
+  const nl15 = scene15.scenePayload.layers[0];
+  for (let m = 0; m < 16; m++) {
+    assert.ok(Math.abs(floats[f15Base + m] - nl15.mvp[m]) < 1e-4, `MVP[${m}] mismatch at frame 15`);
+  }
+  assert.ok(Math.abs(floats[f15Base + 16] - nl15.alpha) < 1e-4, 'Alpha mismatch at frame 15');
+  assert.equal(Math.round(floats[f15Base + 17]), nl15.timeMs, 'timeMs mismatch at frame 15');
+
+  // If layer has extrudeDepth > 0.5 at frame 5, chunk must stop before frame 5
+  l1.keyframes.extrudeDepth = [{ frame: 0, value: 0, easing: 'hold' }, { frame: 6, value: 12, easing: 'hold' }];
+  const bakedEx = realRenderer.buildNativeBakedChunk(proj, 0, mediaMap, false, { fullNative: true, maxFrame: 40 });
+  assert.ok(bakedEx && bakedEx.endFrame < 6, 'Baked chunk must stop cleanly before extrudeDepth > 0.5 frame');
+
+  realRenderer.invalidateNativeBakedChunk();
+  assert.equal(realRenderer.canStepNativeBakedFrame(proj, 2, false), false);
+});
+
+test('TimelineEngine auto-matches timeline FPS to first imported video, rescales layers/keyframes, and respects user FPS lock', () => {
+  // 1. normalizeVideoFps snaps broadcast fractional rates accurately
+  assert.equal(TimelineEngine.normalizeVideoFps(23.976), 24);
+  assert.equal(TimelineEngine.normalizeVideoFps(29.97), 30);
+  assert.equal(TimelineEngine.normalizeVideoFps(59.94), 60);
+  assert.equal(TimelineEngine.normalizeVideoFps(119.88), 120);
+  assert.equal(TimelineEngine.normalizeVideoFps(0), 0);
+  assert.equal(TimelineEngine.normalizeVideoFps(NaN), 0);
+
+  // 2. Default 60 FPS project with pre-existing non-video layers (e.g. text + marker) adapts to first 120 FPS video
+  const proj = createEmptyProject('AutoFps120Test', { width: 1080, height: 1920, fps: 60, durationSec: 10 });
+  const textLayer = TimelineEngine.createTextLayer(proj, 'Title', 0);
+  textLayer.startFrame = 30; // 0.5s at 60fps
+  textLayer.endFrame = 150;  // 2.5s at 60fps (2.0s duration)
+  KeyframeEngine.setKeyframe(textLayer, 'x', 60, 120, 'linear');
+  TimelineEngine.addLayer(proj, textLayer);
+  proj.markers.push({ id: 'm1', frame: 60, label: 'M1' });
+
+  assert.equal(TimelineEngine.shouldAutoMatchFirstVideoFps(proj), true);
+  const fpsRes = TimelineEngine.applyAutoFpsFromVideo(proj, 119.88);
+  assert.equal(fpsRes.changed, true);
+  assert.equal(fpsRes.prevFps, 60);
+  assert.equal(fpsRes.fps, 120);
+  assert.equal(proj.fps, 120);
+  assert.equal(proj.exportPrefs.fps, 120);
+  assert.equal(proj.settings.autoMatchedFps, 120);
+  assert.equal(textLayer.startFrame, 60);  // 0.5s at 120fps
+  assert.equal(textLayer.endFrame, 300);   // 2.5s at 120fps
+  assert.equal(textLayer.keyframes.x[0].frame, 120);
+  assert.equal(proj.markers[0].frame, 120);
+
+  // Video layer created after matching uses 120 FPS duration
+  const firstVid = { id: 'v120', type: 'video', name: 'Fast120.mp4', width: 1920, height: 1080, durationMs: 3000, fps: 119.88 };
+  const vidLayer = TimelineEngine.createMediaLayer(proj, firstVid, 0, { trackRole: 'main', fillCanvas: true });
+  TimelineEngine.addToMainTrack(proj, vidLayer);
+  assert.equal(vidLayer.endFrame, 360);
+
+  // 3. Second video does NOT trigger auto-FPS override
+  assert.equal(TimelineEngine.shouldAutoMatchFirstVideoFps(proj), false);
+
+  // 4. Downscaling 60 -> 30 FPS works cleanly and preserves user exportFps lock if set
+  const proj30 = createEmptyProject('AutoFps30Test', { width: 1920, height: 1080, fps: 60, durationSec: 10 });
+  proj30.settings.exportFpsLockedByUser = true;
+  proj30.exportPrefs.fps = 60;
+  const res30 = TimelineEngine.applyAutoFpsFromVideo(proj30, 29.97);
+  assert.equal(res30.changed, true);
+  assert.equal(proj30.fps, 30);
+  assert.equal(proj30.exportPrefs.fps, 60, 'User-locked export FPS must not be overwritten');
+
+  // 5. User-locked project FPS is respected
+  proj30.settings.fpsLockedByUser = true;
+  assert.equal(TimelineEngine.shouldAutoMatchFirstVideoFps(proj30), false);
+  const lockedRes = TimelineEngine.applyAutoFpsFromVideo(proj30, 120);
+  assert.equal(lockedRes.changed, false);
+  assert.equal(proj30.fps, 30);
+});
+
+test('AudioEngine routes Android video/large audio tracks to NativeAudioPreviewPlayer bridge and merges diagnostics', async () => {
+  const prevWin = globalThis.window;
+  let startedSpec = null;
+  const syncCalls = [];
+  let stopCount = 0;
+
+  class FakeAudioContext {
+    constructor() {
+      this.state = 'running';
+      this.currentTime = 0.25;
+      this.sampleRate = 48000;
+      this.outputLatency = 0.032;
+    }
+    resume() { return Promise.resolve(); }
+  }
+
+  globalThis.window = {
+    AudioContext: FakeAudioContext,
+    AndroidBridge: {
+      extractAudioWaveformNative: () => '{}',
+      startNativeAudioPreview: (specJson) => { startedSpec = JSON.parse(specJson); },
+      syncNativeAudioPreview: (frame, updatesJson) => {
+        syncCalls.push({ frame, updates: JSON.parse(updatesJson) });
+      },
+      stopNativeAudioPreview: () => { stopCount++; },
+      getNativeAudioMetricsJson: () => JSON.stringify({
+        activeTracks: 1,
+        playingTracks: 1,
+        bufferState: 'Native AudioTrack (1 aktif)',
+        sampleRate: 48000,
+        driftMs: 14,
+        dropouts: 0,
+        lastError: ''
+      })
+    }
+  };
+
+  try {
+    const ae = new AudioEngine();
+    const proj = createEmptyProject('NativeAudioTest', { width: 1920, height: 1080, fps: 30, durationSec: 10 });
+    const vidMedia = {
+      id: 'm_vid_aud',
+      type: 'video',
+      name: 'Sample1080.mp4',
+      fileName: 'media_sample.mp4',
+      url: 'https://appassets.androidplatform.net/media/media_sample.mp4',
+      width: 1920,
+      height: 1080,
+      durationMs: 6000,
+      sizeBytes: 12 * 1024 * 1024,
+      hasAudio: true
+    };
+    const silentMedia = {
+      id: 'm_vid_silent',
+      type: 'video',
+      name: 'Silent.mp4',
+      fileName: 'silent.mp4',
+      url: 'https://appassets.androidplatform.net/media/silent.mp4',
+      width: 1920,
+      height: 1080,
+      durationMs: 4000,
+      sizeBytes: 4 * 1024 * 1024,
+      hasAudio: false
+    };
+    const l1 = TimelineEngine.createMediaLayer(proj, vidMedia, 0, { trackRole: 'main', fillCanvas: true });
+    l1.startFrame = 0;
+    l1.endFrame = 180;
+    l1.speed = 1.25;
+    l1.audioProps.volume = 0.85;
+    const lSilent = TimelineEngine.createMediaLayer(proj, silentMedia, 0, { trackRole: 'overlay' });
+    TimelineEngine.addLayer(proj, l1);
+    TimelineEngine.addLayer(proj, lSilent);
+
+    const mediaMap = new Map([
+      [vidMedia.id, vidMedia],
+      [silentMedia.id, silentMedia]
+    ]);
+
+    await ae.startPlayback(proj, 30, mediaMap);
+    assert.ok(startedSpec, 'Should call AndroidBridge.startNativeAudioPreview for Android video audio');
+    assert.equal(startedSpec.fps, 30);
+    assert.equal(startedSpec.currentFrame, 30);
+    assert.equal(startedSpec.tracks.length, 1, 'Silent video (hasAudio=false) must be skipped');
+    assert.equal(startedSpec.tracks[0].layerId, l1.id);
+    assert.equal(startedSpec.tracks[0].fileName, 'media_sample.mp4');
+    assert.ok(Math.abs(startedSpec.tracks[0].targetSrcSec - 1.25) < 0.01);
+    assert.equal(startedSpec.tracks[0].speed, 1.25);
+    assert.ok(Math.abs(startedSpec.tracks[0].volume - 0.85) < 0.01);
+
+    const diag = ae.getDiagnostics(true);
+    assert.equal(diag.playbackStatus, 'Playing');
+    assert.equal(diag.nativeTracks, 1);
+    assert.equal(diag.streamTracks, 0);
+    assert.equal(diag.sampleRate, 48000);
+    assert.equal(diag.driftMs, 14);
+    assert.ok(diag.bufferState.includes('Native AudioTrack'));
+
+    ae._lastStreamSyncMs = 0;
+    ae.syncPlayback(proj, 60, mediaMap);
+    assert.equal(syncCalls.length, 1);
+    assert.equal(syncCalls[0].frame, 60);
+    assert.equal(syncCalls[0].updates[0].active, true);
+
+    ae.stopAll();
+    assert.ok(stopCount >= 1);
+    assert.equal(ae.nativeTracks.length, 0);
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
+
 
 
 

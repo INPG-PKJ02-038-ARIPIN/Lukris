@@ -199,4 +199,174 @@ object NativePlaybackHelpers {
             reason = if (ffmpegLibraryPresent) "Codec non-standar dialihkan ke modul FFmpeg" else "Codec non-standar (FFmpeg modular belum dibundel)"
         )
     }
+
+    const val BAKED_STRIDE = 26
+
+    data class BakedLayerHeader(
+        val id: String,
+        val type: String,
+        val mediaId: String
+    )
+
+    data class BakedPlaybackChunk(
+        val startFrame: Int,
+        val endFrame: Int,
+        val fps: Float,
+        val camMotionBlur: Boolean,
+        val previewQuality: String,
+        val bgBlurLayerIndex: Int,
+        val layers: List<BakedLayerHeader>,
+        val floats: FloatArray
+    ) {
+        val frameCount: Int get() = (endFrame - startFrame + 1).coerceAtLeast(0)
+    }
+
+    data class BakedLayerSample(
+        val mvp: FloatArray,
+        val alpha: Float,
+        val timeMs: Long,
+        val timeSec: Float,
+        val brightness: Float,
+        val blur: Float,
+        val wipeType: Float,
+        val wipeProgress: Float,
+        val contrast: Float,
+        val saturation: Float,
+        val mbStrength: Float
+    )
+
+    data class BakedSubPass(
+        val mvp: FloatArray,
+        val alpha: Float,
+        val timeMs: Long,
+        val timeSec: Float
+    )
+
+    /**
+     * Decodes a packed little-endian IEEE 754 float32 byte array into a FloatArray.
+     */
+    fun decodeLittleEndianFloat32(bytes: ByteArray, expectedFloatCount: Int): FloatArray? {
+        if (expectedFloatCount <= 0) return null
+        if (bytes.size < expectedFloatCount * 4) return null
+        val out = FloatArray(expectedFloatCount)
+        var bi = 0
+        for (i in 0 until expectedFloatCount) {
+            val bits = (bytes[bi].toInt() and 0xFF) or
+                ((bytes[bi + 1].toInt() and 0xFF) shl 8) or
+                ((bytes[bi + 2].toInt() and 0xFF) shl 16) or
+                ((bytes[bi + 3].toInt() and 0xFF) shl 24)
+            out[i] = Float.fromBits(bits)
+            bi += 4
+        }
+        return out
+    }
+
+    /**
+     * Evaluates or linearly interpolates a baked layer sample at exact/fractional [frame].
+     */
+    fun sampleBakedLayer(chunk: BakedPlaybackChunk, frame: Double, layerIndex: Int): BakedLayerSample? {
+        val layerCount = chunk.layers.size
+        val frameCount = chunk.frameCount
+        if (layerIndex < 0 || layerIndex >= layerCount || frameCount <= 0) return null
+        if (chunk.floats.size < frameCount * layerCount * BAKED_STRIDE) return null
+
+        val clamped = frame.coerceIn(chunk.startFrame.toDouble(), chunk.endFrame.toDouble())
+        val rel = clamped - chunk.startFrame.toDouble()
+        val f0 = rel.toInt().coerceIn(0, frameCount - 1)
+        val f1 = (f0 + 1).coerceIn(0, frameCount - 1)
+        val t = (rel - f0).toFloat().coerceIn(0f, 1f)
+
+        val base0 = (f0 * layerCount + layerIndex) * BAKED_STRIDE
+        val base1 = (f1 * layerCount + layerIndex) * BAKED_STRIDE
+        val arr = chunk.floats
+
+        if (f0 == f1 || t < 0.001f) {
+            val mvp = FloatArray(16) { k -> arr[base0 + k] }
+            return BakedLayerSample(
+                mvp = mvp,
+                alpha = arr[base0 + 16].coerceIn(0f, 1f),
+                timeMs = max(0L, arr[base0 + 17].toLong()),
+                timeSec = arr[base0 + 18],
+                brightness = arr[base0 + 19],
+                blur = arr[base0 + 20],
+                wipeType = arr[base0 + 21],
+                wipeProgress = arr[base0 + 22].coerceIn(0f, 1f),
+                contrast = arr[base0 + 23],
+                saturation = arr[base0 + 24],
+                mbStrength = arr[base0 + 25].coerceAtLeast(0f)
+            )
+        }
+
+        val inv = 1f - t
+        val mvp = FloatArray(16) { k -> arr[base0 + k] * inv + arr[base1 + k] * t }
+        val wipeBase = if (t >= 0.5f) base1 else base0
+        return BakedLayerSample(
+            mvp = mvp,
+            alpha = (arr[base0 + 16] * inv + arr[base1 + 16] * t).coerceIn(0f, 1f),
+            timeMs = max(0L, (arr[base0 + 17] * inv + arr[base1 + 17] * t).toLong()),
+            timeSec = arr[base0 + 18] * inv + arr[base1 + 18] * t,
+            brightness = arr[base0 + 19] * inv + arr[base1 + 19] * t,
+            blur = arr[base0 + 20] * inv + arr[base1 + 20] * t,
+            wipeType = arr[wipeBase + 21],
+            wipeProgress = (arr[base0 + 22] * inv + arr[base1 + 22] * t).coerceIn(0f, 1f),
+            contrast = arr[base0 + 23] * inv + arr[base1 + 23] * t,
+            saturation = arr[base0 + 24] * inv + arr[base1 + 24] * t,
+            mbStrength = (arr[base0 + 25] * inv + arr[base1 + 25] * t).coerceAtLeast(0f)
+        )
+    }
+
+    fun hasBakedMotionVelocity(prevMvp: FloatArray, currMvp: FloatArray): Boolean {
+        if (prevMvp.size != 16 || currMvp.size != 16) return false
+        for (i in 12..14) {
+            if (abs(currMvp[i] - prevMvp[i]) > 0.0005f) return true
+        }
+        for (i in 0..11) {
+            if (abs(currMvp[i] - prevMvp[i]) > 0.0018f) return true
+        }
+        return false
+    }
+
+    fun mvpAlmostEqual(a: FloatArray, b: FloatArray): Boolean {
+        if (a.size != 16 || b.size != 16) return false
+        for (i in 0 until 16) {
+            if (abs(a[i] - b[i]) > 1e-5f) return false
+        }
+        return true
+    }
+
+    fun buildBakedSubPassSpecs(
+        chunk: BakedPlaybackChunk,
+        frame: Double,
+        layerIndex: Int,
+        sample: BakedLayerSample
+    ): List<BakedSubPass>? {
+        val normQuality = chunk.previewQuality.lowercase()
+        if (normQuality == "low" || chunk.camMotionBlur || sample.mbStrength <= 0.01f) return null
+        if (frame <= chunk.startFrame.toDouble() + 0.01) return null
+        val prevSample = sampleBakedLayer(chunk, (frame - 1.0).coerceAtLeast(chunk.startFrame.toDouble()), layerIndex)
+            ?: return null
+        if (!hasBakedMotionVelocity(prevSample.mvp, sample.mvp)) return null
+
+        val weights = if (normQuality == "good") {
+            floatArrayOf(0.64f, 0.38f, 0.22f)
+        } else {
+            floatArrayOf(0.64f, 0.45f, 0.34f, 0.26f, 0.20f, 0.15f)
+        }
+        val maxLs = weights.size - 1
+        val out = ArrayList<BakedSubPass>(weights.size)
+        for (ls in maxLs downTo 0) {
+            val effFrame = (frame - (ls.toDouble() / maxLs) * 0.9 * sample.mbStrength)
+                .coerceAtLeast(chunk.startFrame.toDouble())
+            val s = sampleBakedLayer(chunk, effFrame, layerIndex) ?: sample
+            out.add(
+                BakedSubPass(
+                    mvp = s.mvp,
+                    alpha = (s.alpha * weights[ls]).coerceIn(0f, 1f),
+                    timeMs = s.timeMs,
+                    timeSec = s.timeSec
+                )
+            )
+        }
+        return out
+    }
 }

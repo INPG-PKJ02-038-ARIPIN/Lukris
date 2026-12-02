@@ -5,8 +5,11 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import android.webkit.WebResourceRequest
@@ -19,6 +22,8 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class MediaStorageHelper(private val context: Context) {
 
@@ -29,6 +34,19 @@ class MediaStorageHelper(private val context: Context) {
     companion object {
         const val APP_HOST = "appassets.androidplatform.net"
         const val BASE_URL = "https://$APP_HOST/index.html"
+
+        private val STANDARD_FPS = intArrayOf(12, 15, 24, 25, 30, 48, 50, 60, 72, 90, 120, 144, 240)
+
+        fun normalizeVideoFps(rawFps: Double): Int {
+            if (!rawFps.isFinite() || rawFps <= 0.5) return 0
+            val clamped = rawFps.coerceIn(1.0, 240.0)
+            for (std in STANDARD_FPS) {
+                if (abs(clamped - std.toDouble()) <= 0.45) {
+                    return std
+                }
+            }
+            return clamped.roundToInt().coerceIn(1, 240)
+        }
     }
 
     @JvmOverloads
@@ -128,6 +146,8 @@ class MediaStorageHelper(private val context: Context) {
         var height = 0
         var durationMs = 0L
         var thumbUrl = ""
+        var videoFps = 0
+        var hasAudio = mediaCategory == "audio"
 
         if (mediaCategory == "video") {
             val retriever = MediaMetadataRetriever()
@@ -142,6 +162,10 @@ class MediaStorageHelper(private val context: Context) {
                     height = tmp
                 }
                 durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 3000L
+
+                val (probedFps, probedAudio) = probeVideoFpsAndAudio(targetFile, retriever, durationMs)
+                videoFps = probedFps
+                hasAudio = probedAudio
 
                 val frameBitmap = try {
                     retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
@@ -258,7 +282,120 @@ class MediaStorageHelper(private val context: Context) {
             put("durationMs", durationMs)
             put("sizeBytes", fileSize)
             put("isGif", ext == "gif" || rawMime == "image/gif")
+            put("hasAudio", hasAudio)
+            if (mediaCategory == "video" && videoFps > 0) {
+                put("fps", videoFps)
+            }
         }
+    }
+
+    private fun readFormatDouble(fmt: MediaFormat, key: String): Double? {
+        if (!fmt.containsKey(key)) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                return fmt.getNumber(key)?.toDouble()
+            } catch (_: Exception) {}
+        }
+        return try {
+            fmt.getFloat(key).toDouble()
+        } catch (_: ClassCastException) {
+            try {
+                fmt.getInteger(key).toDouble()
+            } catch (_: Exception) {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun probeVideoFpsAndAudio(
+        file: File,
+        retriever: MediaMetadataRetriever,
+        durationMs: Long
+    ): Pair<Int, Boolean> {
+        var detectedAudio = false
+        var rawFps = 0.0
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(file.absolutePath)
+            var videoTrack = -1
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    detectedAudio = true
+                } else if (mime.startsWith("video/") && videoTrack < 0) {
+                    videoTrack = i
+                    val headerFps = readFormatDouble(fmt, MediaFormat.KEY_FRAME_RATE)
+                    if (headerFps != null && headerFps.isFinite() && headerFps > 0.5) {
+                        rawFps = headerFps
+                    }
+                }
+            }
+
+            if (rawFps <= 0.5) {
+                val capFps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                    ?.toDoubleOrNull()
+                if (capFps != null && capFps.isFinite() && capFps > 0.5) {
+                    rawFps = capFps
+                }
+            }
+
+            if (rawFps <= 0.5 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && durationMs > 200L) {
+                val frameCnt = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
+                    ?.toDoubleOrNull()
+                if (frameCnt != null && frameCnt >= 2.0) {
+                    rawFps = frameCnt / (durationMs.toDouble() / 1000.0)
+                }
+            }
+
+            if (rawFps <= 0.5 && videoTrack >= 0) {
+                extractor.selectTrack(videoTrack)
+                val timestamps = ArrayList<Long>(28)
+                for (n in 0 until 28) {
+                    val t = extractor.sampleTime
+                    if (t < 0L) break
+                    timestamps.add(t)
+                    if (!extractor.advance()) break
+                }
+                if (timestamps.size >= 4) {
+                    timestamps.sort()
+                    val deltas = ArrayList<Long>(timestamps.size - 1)
+                    for (k in 1 until timestamps.size) {
+                        val d = timestamps[k] - timestamps[k - 1]
+                        if (d in 2_000L..500_000L) {
+                            deltas.add(d)
+                        }
+                    }
+                    if (deltas.isNotEmpty()) {
+                        deltas.sort()
+                        val medianUs = deltas[deltas.size / 2]
+                        if (medianUs > 0L) {
+                            rawFps = 1_000_000.0 / medianUs.toDouble()
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try {
+                extractor.release()
+            } catch (_: Exception) {}
+        }
+
+        if (!detectedAudio) {
+            val mmrAudio = try {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
+            } catch (_: Exception) {
+                null
+            }
+            if (mmrAudio.equals("yes", ignoreCase = true) || mmrAudio == "1") {
+                detectedAudio = true
+            }
+        }
+
+        return normalizeVideoFps(rawFps) to detectedAudio
     }
 
     private fun saveScaledThumbnail(src: Bitmap, outFile: File) {

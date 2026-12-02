@@ -267,4 +267,95 @@ class ExampleUnitTest {
     assertEquals(NativePlaybackHelpers.VideoDecoderBackendKind.MEDIACODEC_SW, hwPlan.secondary)
     assertFalse(hwPlan.ffmpegAvailable)
   }
+
+  @Test
+  fun nativePlaybackHelpers_bakedChunkDecodeInterpolateAndMotionBlur() {
+    val frameCount = 4
+    val layerCount = 1
+    val totalFloats = frameCount * layerCount * NativePlaybackHelpers.BAKED_STRIDE
+    val srcFloats = FloatArray(totalFloats)
+    for (f in 0 until frameCount) {
+      val base = f * NativePlaybackHelpers.BAKED_STRIDE
+      // Identity MVP with translating X (f * 0.1f)
+      srcFloats[base + 0] = 1f
+      srcFloats[base + 5] = 1f
+      srcFloats[base + 10] = 1f
+      srcFloats[base + 15] = 1f
+      srcFloats[base + 12] = f * 0.1f
+      srcFloats[base + 16] = if (f == 0) 0.5f else 1.0f // alpha
+      srcFloats[base + 17] = (f * 16).toFloat() // timeMs
+      srcFloats[base + 18] = f / 60f // timeSec
+      srcFloats[base + 19] = f * 0.05f // brightness
+      srcFloats[base + 20] = f * 0.5f // blur
+      srcFloats[base + 21] = 2f // wipeType
+      srcFloats[base + 22] = (f / 3f) // wipeProgress
+      srcFloats[base + 23] = 1f // contrast
+      srcFloats[base + 24] = 1f // saturation
+      srcFloats[base + 25] = 0.7f // mbStrength
+    }
+
+    val leBytes = ByteArray(totalFloats * 4)
+    for (i in 0 until totalFloats) {
+      val bits = srcFloats[i].toRawBits()
+      val b = i * 4
+      leBytes[b] = (bits and 0xFF).toByte()
+      leBytes[b + 1] = ((bits ushr 8) and 0xFF).toByte()
+      leBytes[b + 2] = ((bits ushr 16) and 0xFF).toByte()
+      leBytes[b + 3] = ((bits ushr 24) and 0xFF).toByte()
+    }
+
+    val decoded = NativePlaybackHelpers.decodeLittleEndianFloat32(leBytes, totalFloats)
+    assertNotNull(decoded)
+    assertEquals(totalFloats, decoded!!.size)
+    assertEquals(0.2f, decoded[2 * NativePlaybackHelpers.BAKED_STRIDE + 12], 1e-5f)
+
+    val chunk = NativePlaybackHelpers.BakedPlaybackChunk(
+      startFrame = 10,
+      endFrame = 13,
+      fps = 60f,
+      camMotionBlur = false,
+      previewQuality = "good",
+      bgBlurLayerIndex = -1,
+      layers = listOf(NativePlaybackHelpers.BakedLayerHeader("layer_1", "video", "m_1")),
+      floats = decoded
+    )
+
+    // Exact lookup at frame 12 (offset 2)
+    val s12 = NativePlaybackHelpers.sampleBakedLayer(chunk, 12.0, 0)!!
+    assertEquals(0.2f, s12.mvp[12], 1e-5f)
+    assertEquals(32L, s12.timeMs)
+    assertEquals(1.0f, s12.alpha, 1e-5f)
+
+    // Fractional lookup at frame 10.5 (midpoint between f=0 and f=1)
+    val sMid = NativePlaybackHelpers.sampleBakedLayer(chunk, 10.5, 0)!!
+    assertEquals(0.05f, sMid.mvp[12], 1e-4f)
+    assertEquals(0.75f, sMid.alpha, 1e-4f)
+    assertEquals(8L, sMid.timeMs)
+
+    // Motion velocity & subPasses ("good" -> 3 sub-passes)
+    val s11 = NativePlaybackHelpers.sampleBakedLayer(chunk, 11.0, 0)!!
+    assertTrue(NativePlaybackHelpers.hasBakedMotionVelocity(s11.mvp, s12.mvp))
+    val subsGood = NativePlaybackHelpers.buildBakedSubPassSpecs(chunk, 12.0, 0, s12)
+    assertNotNull(subsGood)
+    assertEquals(3, subsGood!!.size)
+
+    // Low quality skips motion blur sub-passes
+    val lowChunk = chunk.copy(previewQuality = "low")
+    assertEquals(null, NativePlaybackHelpers.buildBakedSubPassSpecs(lowChunk, 12.0, 0, s12))
+  }
+
+  @Test
+  fun mediaStorageHelper_normalizeVideoFps_snapsStandardRatesAndRejectsInvalid() {
+    assertEquals(24, MediaStorageHelper.normalizeVideoFps(23.976))
+    assertEquals(30, MediaStorageHelper.normalizeVideoFps(29.97))
+    assertEquals(50, MediaStorageHelper.normalizeVideoFps(50.0))
+    assertEquals(60, MediaStorageHelper.normalizeVideoFps(59.94))
+    assertEquals(90, MediaStorageHelper.normalizeVideoFps(90.1))
+    assertEquals(120, MediaStorageHelper.normalizeVideoFps(119.88))
+    assertEquals(144, MediaStorageHelper.normalizeVideoFps(143.9))
+    assertEquals(240, MediaStorageHelper.normalizeVideoFps(280.0))
+    assertEquals(0, MediaStorageHelper.normalizeVideoFps(0.0))
+    assertEquals(0, MediaStorageHelper.normalizeVideoFps(-30.0))
+    assertEquals(0, MediaStorageHelper.normalizeVideoFps(Double.NaN))
+  }
 }

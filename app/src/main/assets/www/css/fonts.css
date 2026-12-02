@@ -1,0 +1,70 @@
+@font-face { font-family: 'Abril Fatface'; src: url('../assets/fonts/abril_fatface.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Amatic SC'; src: url('../assets/fonts/amatic_sc.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Anton'; src: url('../assets/fonts/anton.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Archivo Black'; src: url('../assets/fonts/archivo_black.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Audiowide'; src: url('../assets/fonts/audiowide.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Bangers'; src: url('../assets/fonts/bangers.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Barlow Condensed'; src: url('../assets/fonts/barlow_condensed.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Bebas Neue'; src: url('../assets/fonts/bebas_neue.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Black Ops One'; src: url('../assets/fonts/black_ops_one.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Bungee'; src: url('../assets/fonts/bungee.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Caveat'; src: url('../assets/fonts/caveat.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Chakra Petch'; src: url('../assets/fonts/chakra_petch.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Cinzel'; src: url('../assets/fonts/cinzel.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Comfortaa'; src: url('../assets/fonts/comfortaa.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Cormorant Garamond'; src: url('../assets/fonts/cormorant_garamond.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Creepster'; src: url('../assets/fonts/creepster.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Dancing Script'; src: url('../assets/fonts/dancing_script.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'DM Serif Display'; src: url('../assets/fonts/dm_serif_display.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Fredoka'; src: url('../assets/fonts/fredoka.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Fugaz One'; src: url('../assets/fonts/fugaz_one.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Great Vibes'; src: url('../assets/fonts/great_vibes.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Indie Flower'; src: url('../assets/fonts/indie_flower.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'JetBrains Mono'; src: url('../assets/fonts/jetbrains_mono.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Kanit'; src: url('../assets/fonts/kanit.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Kaushan Script'; src: url('../assets/fonts/kaushan_script.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Lobster'; src: url('../assets/fonts/lobster.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Merriweather'; src: url('../assets/fonts/merriweather.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Monoton'; src: url('../assets/fonts/monoton.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Montserrat'; src: url('../assets/fonts/montserrat.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Orbitron'; src: url('../assets/fonts/orbitron.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Oswald'; src: url('../assets/fonts/oswald.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Pacifico'; src: url('../assets/fonts/pacifico.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Patua One'; src: url('../assets/fonts/patua_one.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Permanent Marker'; src: url('../assets/fonts/permanent_marker.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Playfair Display'; src: url('../assets/fonts/playfair_display.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Plus Jakarta Sans'; src: url('../assets/fonts/plus_jakarta_sans.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Poppins'; src: url('../assets/fonts/poppins.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Press Start 2P'; src: url('../assets/fonts/press_start_2p.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Raleway'; src: url('../assets/fonts/raleway.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Righteous'; src: url('../assets/fonts/righteous.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Rubik'; src: url('../assets/fonts/rubik.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Russo One'; src: url('../assets/fonts/russo_one.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Sacramento'; src: url('../assets/fonts/sacramento.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Satisfy'; src: url('../assets/fonts/satisfy.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Shadows Into Light'; src: url('../assets/fonts/shadows_into_light.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Silkscreen'; src: url('../assets/fonts/silkscreen.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Space Grotesk'; src: url('../assets/fonts/space_grotesk.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Special Elite'; src: url('../assets/fonts/special_elite.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Syne'; src: url('../assets/fonts/syne.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Titan One'; src: url('../assets/fonts/titan_one.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Inter'; src: url('../assets/fonts/inter.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Roboto'; src: url('../assets/fonts/roboto.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Roboto Mono'; src: url('../assets/fonts/roboto_mono.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Outfit'; src: url('../assets/fonts/outfit.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'DM Sans'; src: url('../assets/fonts/dm_sans.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Sora'; src: url('../assets/fonts/sora.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Fira Code'; src: url('../assets/fonts/fira_code.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Lato'; src: url('../assets/fonts/lato.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Nunito'; src: url('../assets/fonts/nunito.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Quicksand'; src: url('../assets/fonts/quicksand.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Josefin Sans'; src: url('../assets/fonts/josefin_sans.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Archivo'; src: url('../assets/fonts/archivo.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Lilita One'; src: url('../assets/fonts/lilita_one.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Concert One'; src: url('../assets/fonts/concert_one.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Luckiest Guy'; src: url('../assets/fonts/luckiest_guy.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Passion One'; src: url('../assets/fonts/passion_one.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Ultra'; src: url('../assets/fonts/ultra.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Courgette'; src: url('../assets/fonts/courgette.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Yellowtail'; src: url('../assets/fonts/yellowtail.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: 'Marcellus'; src: url('../assets/fonts/marcellus.ttf') format('truetype'); font-weight: 100 900; font-display: swap; }

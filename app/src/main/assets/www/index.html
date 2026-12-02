@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>LUKRIS — Creative Studio Home</title>
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem('lukris_settings_v1');
+        var parsed = raw ? JSON.parse(raw) : null;
+        var mode = localStorage.getItem('mf_theme_mode') || (parsed && parsed.appearance && parsed.appearance.theme) || 'dark';
+        var palette = localStorage.getItem('mf_theme_palette') || (parsed && parsed.appearance && parsed.appearance.accentColor) || 'lime';
+        document.documentElement.setAttribute('data-bs-theme', mode === 'light' ? 'light' : 'dark');
+        if (mode === 'light') document.documentElement.classList.add('lk-theme-light');
+        if (palette) document.documentElement.setAttribute('data-lk-accent', String(palette).trim().toLowerCase());
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="icon" type="image/png" href="./assets/lukris-logo.png" />
+  <link rel="stylesheet" href="./vendor/bootstrap.min.css" />
+  <link rel="stylesheet" href="./vendor/bootstrap-icons.min.css" />
+  <link rel="stylesheet" href="./css/lukris-tokens.css" />
+  <link rel="stylesheet" href="./css/lukris-home.css" />
+  <link rel="modulepreload" href="./js/home/coreEngine.js" />
+  <link rel="modulepreload" href="./js/home/projectManager.js" />
+  <link rel="modulepreload" href="./js/home/assetMetadataManager.js" />
+  <link rel="modulepreload" href="./js/home/homeModule.js" />
+</head>
+<body>
+  <div class="lk-shell">
+    <!-- Left Sidebar (Desktop & Tablet Rail) -->
+    <aside id="lkSidebar" class="lk-sidebar" aria-label="Sidebar Navigation"></aside>
+
+    <!-- Main Workspace Column -->
+    <div class="lk-main-col">
+      <header id="lkTopHeader" class="lk-top-header"></header>
+
+      <main id="lkMainScroll" class="lk-main-scroll">
+        <div id="lkMainContent"></div>
+      </main>
+
+      <nav id="lkMobileBottomNav" class="lk-mobile-bottom-nav" aria-label="Compact Navigation"></nav>
+    </div>
+  </div>
+
+  <!-- Hidden Web Media Picker Fallback -->
+  <input id="inpLkWebImportMedia" type="file" multiple accept="video/*,image/*,audio/*" class="d-none" />
+  <input id="inpLkCoverImageFile" type="file" accept="image/*" class="d-none" />
+  <input id="inpLkCoverVideoFile" type="file" accept="video/*" class="d-none" />
+  <input id="inpLkImportProjectJson" type="file" accept=".json,application/json" class="d-none" />
+
+  <!-- Mobile Slide-Over Navigation Drawer -->
+  <div class="offcanvas offcanvas-start lk-modal-content" tabindex="-1" id="lkMobileDrawer" style="width: 260px;">
+    <div id="lkMobileDrawerBody" class="h-100"></div>
+  </div>
+
+  <!-- New Project Modal -->
+  <div class="modal fade" id="modalLkNewProject" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-content lk-modal-content">
+        <div class="modal-header border-bottom lk-border-hairline">
+          <h6 class="modal-title fw-bold mb-0"><i class="bi bi-plus-circle me-2 text-info"></i>Create New Project</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body">
+          <div class="mb-3">
+            <label class="form-label lk-muted-xs" for="inpLkNewName">Project Name</label>
+            <input id="inpLkNewName" type="text" class="form-control form-control-sm lk-input" placeholder="Untitled Project" />
+          </div>
+          <div class="row g-2 mb-3">
+            <div class="col-6">
+              <label class="form-label lk-muted-xs" for="selLkNewType">Project Type</label>
+              <select id="selLkNewType" class="form-select form-select-sm lk-input">
+                <option value="video">Video Project</option>
+                <option value="image">Image Project</option>
+                <option value="canvas">Motion Canvas</option>
+              </select>
+            </div>
+            <div class="col-6">
+              <label class="form-label lk-muted-xs" for="selLkNewRes">Aspect &amp; Resolution</label>
+              <select id="selLkNewRes" class="form-select form-select-sm lk-input">
+                <option value="1920x1080">16:9 FHD (1920×1080)</option>
+                <option value="1080x1920">9:16 Reels (1080×1920)</option>
+                <option value="1280x720">16:9 HD (1280×720)</option>
+                <option value="1080x1080">1:1 Square (1080×1080)</option>
+                <option value="1080x1350">4:5 Portrait (1080×1350)</option>
+                <option value="1920x816">2.35:1 Cinema (1920×816)</option>
+              </select>
+            </div>
+          </div>
+          <div class="row g-2">
+            <div class="col-6">
+              <label class="form-label lk-muted-xs" for="selLkNewFps">Frame Rate</label>
+              <select id="selLkNewFps" class="form-select form-select-sm lk-input">
+                <option value="24">24 FPS</option>
+                <option value="30">30 FPS</option>
+                <option value="60" selected>60 FPS</option>
+                <option value="120">120 FPS</option>
+              </select>
+            </div>
+            <div class="col-6">
+              <label class="form-label lk-muted-xs" for="inpLkNewFolder">Folder</label>
+              <input id="inpLkNewFolder" type="text" value="My Projects" class="form-control form-control-sm lk-input" />
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer border-top lk-border-hairline">
+          <button type="button" id="btnLkCreateOnly" class="btn btn-sm lk-btn-secondary">Save to Dashboard</button>
+          <button type="button" id="btnLkCreateAndOpen" class="btn btn-sm lk-btn-primary">Create &amp; Open Studio</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rename Modal -->
+  <div class="modal fade" id="modalLkRename" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-sm">
+      <div class="modal-content lk-modal-content">
+        <div class="modal-header border-bottom lk-border-hairline">
+          <h6 class="modal-title fw-bold mb-0">Rename Project</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body">
+          <label class="form-label lk-muted-xs" for="inpLkRenameName">Project Name</label>
+          <input id="inpLkRenameName" type="text" class="form-control form-control-sm lk-input" />
+        </div>
+        <div class="modal-footer border-top lk-border-hairline">
+          <button type="button" class="btn btn-sm lk-btn-secondary" data-bs-dismiss="modal">Cancel</button>
+          <button type="button" id="btnLkSaveRename" class="btn btn-sm lk-btn-primary">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete Confirmation Modal -->
+  <div class="modal fade" id="modalLkConfirmDelete" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-sm">
+      <div class="modal-content lk-modal-content">
+        <div class="modal-header border-bottom lk-border-hairline">
+          <h6 id="lblLkConfirmTitle" class="modal-title fw-bold mb-0">Confirm Delete</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body">
+          <p id="lblLkConfirmMsg" class="small lk-muted-xs mb-0"></p>
+        </div>
+        <div class="modal-footer border-top lk-border-hairline">
+          <button type="button" class="btn btn-sm lk-btn-secondary" data-bs-dismiss="modal">Cancel</button>
+          <button type="button" id="btnLkConfirmDelete" class="btn btn-sm btn-danger">Delete</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Show in Folder Modal -->
+  <div class="modal fade" id="modalLkFolder" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-content lk-modal-content">
+        <div class="modal-header border-bottom lk-border-hairline">
+          <h6 class="modal-title fw-bold mb-0"><i class="bi bi-folder2-open me-2 text-info"></i>Project Location</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body" id="lkFolderModalBody"></div>
+        <div class="modal-footer border-top lk-border-hairline">
+          <button type="button" id="btnLkCopyFolderPath" class="btn btn-sm lk-btn-secondary">Copy Path</button>
+          <button type="button" id="btnLkOpenFromFolder" class="btn btn-sm lk-btn-primary">Open in Studio</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings & Performance Modal -->
+  <div class="modal fade" id="modalLkSettings" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-lg">
+      <div class="modal-content lk-modal-content">
+        <div class="modal-header border-bottom lk-border-hairline">
+          <h6 class="modal-title fw-bold mb-0"><i class="bi bi-gear-fill me-2 text-info"></i>Settings &amp; Performance</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body" id="lkSettingsModalBody"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modular AI Tool Modal -->
+  <div class="modal fade" id="modalLkAiTool" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-content lk-modal-content">
+        <div class="modal-header border-bottom lk-border-hairline">
+          <h6 id="lblLkAiToolTitle" class="modal-title fw-bold mb-0">AI Tool</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body" id="lkAiToolModalBody"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Home Project Thumbnail Picker Modal -->
+  <div class="modal fade" id="modalLkCoverPicker" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-content lk-modal-content">
+        <div class="modal-header border-bottom lk-border-hairline">
+          <h6 class="modal-title fw-bold mb-0"><i class="bi bi-image me-2 text-info"></i>Atur Thumbnail Project</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body" id="lkCoverPickerModalBody"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Help & Support Modal -->
+  <div class="modal fade" id="modalLkHelp" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-content lk-modal-content">
+        <div class="modal-header border-bottom lk-border-hairline">
+          <h6 class="modal-title fw-bold mb-0"><i class="bi bi-question-circle me-2 text-info"></i>Help &amp; Support</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body">
+          <div class="lk-detail-list">
+            <div class="lk-detail-row">
+              <div class="small fw-semibold mb-1">LUKRIS Studio Architecture</div>
+              <div class="lk-muted-xs">This Home Dashboard runs exclusively on Core Engine, Project Manager, and Asset Metadata Manager. Heavy video/audio/rendering engines load only when you open a project.</div>
+            </div>
+            <div class="lk-detail-row">
+              <div class="small fw-semibold mb-2">Quick Shortcuts</div>
+              <div class="d-flex justify-content-between lk-muted-xs mb-1"><span>Focus Search</span><kbd>/</kbd></div>
+              <div class="d-flex justify-content-between lk-muted-xs"><span>New Project</span><kbd>Ctrl / ⌘ + N</kbd></div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer border-top lk-border-hairline">
+          <button type="button" class="btn btn-sm lk-btn-primary" data-bs-dismiss="modal">Got it</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Global Heavy-Action Loading Pill -->
+  <div id="lkHomeLoadingPill" class="lk-home-loading-pill d-none" role="status" aria-live="polite">
+    <span class="spinner-border spinner-border-sm text-info flex-shrink-0" aria-hidden="true"></span>
+    <span id="lkHomeLoadingText" class="text-truncate">Memproses...</span>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container position-fixed bottom-0 end-0 p-3" style="z-index: 2100;">
+    <div id="lukrisToast" class="toast lk-modal-content align-items-center" role="alert">
+      <div class="d-flex align-items-center px-3 py-2">
+        <i id="lukrisToastIcon" class="bi bi-info-circle-fill text-info me-2"></i>
+        <div id="lukrisToastMsg" class="small flex-grow-1"></div>
+        <button type="button" class="btn-close ms-2" data-bs-dismiss="toast" aria-label="Close"></button>
+      </div>
+    </div>
+  </div>
+
+  <script defer src="./vendor/bootstrap.bundle.min.js"></script>
+  <script type="module" src="./js/home/homeModule.js"></script>
+</body>
+</html>

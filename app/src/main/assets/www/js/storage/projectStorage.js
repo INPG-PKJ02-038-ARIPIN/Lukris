@@ -1,0 +1,718 @@
+import { deepClone, uid } from '../utils/math.js';
+import { DEFAULT_THEME_PALETTE, normalizeThemePalette } from '../utils/themePalettes.js';
+
+const DB_NAME = 'MotionFlowDB';
+const DB_VERSION = 2;
+const STORE_PROJECTS = 'projects';
+const STORE_MEDIA = 'media';
+const STORE_FONTS = 'fonts';
+
+let _dbPromise = null;
+
+function openDB() {
+  if (_dbPromise) return _dbPromise;
+  _dbPromise = new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      _dbPromise = null;
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        _dbPromise = null;
+        reject(new Error('IndexedDB open timed out'));
+      }
+    }, 3500);
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(arg);
+    };
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(STORE_PROJECTS)) {
+          db.createObjectStore(STORE_PROJECTS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_MEDIA)) {
+          db.createObjectStore(STORE_MEDIA, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_FONTS)) {
+          db.createObjectStore(STORE_FONTS, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          _dbPromise = null;
+          try { db.close(); } catch {}
+        };
+        db.onclose = () => {
+          _dbPromise = null;
+        };
+        finish(resolve, db);
+      };
+      req.onerror = () => {
+        _dbPromise = null;
+        finish(reject, req.error || new Error('IndexedDB error'));
+      };
+      req.onblocked = () => {
+        _dbPromise = null;
+        finish(reject, new Error('IndexedDB blocked'));
+      };
+    } catch (err) {
+      _dbPromise = null;
+      finish(reject, err);
+    }
+  });
+  return _dbPromise;
+}
+
+function runIdbTxWithTimeout(db, storeName, mode, execFn, timeoutMs = 4500) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`IndexedDB ${storeName} (${mode}) timed out`));
+      }
+    }, timeoutMs);
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
+    try {
+      const tx = db.transaction(storeName, mode);
+      tx.onabort = () => done(reject, tx.error || new Error('IndexedDB transaction aborted'));
+      tx.onerror = () => done(reject, tx.error || new Error('IndexedDB transaction error'));
+      execFn(tx, (val) => done(resolve, val), (err) => done(reject, err));
+    } catch (err) {
+      _dbPromise = null;
+      done(reject, err);
+    }
+  });
+}
+
+export function createEmptyProject(name = 'Untitled Project', options = {}) {
+  const fps = options.fps || 60;
+  const durationSec = options.durationSec || 10;
+  const defaultMotionBlur = options.motionBlur !== undefined ? Boolean(options.motionBlur) : true;
+  return {
+    schemaVersion: 1,
+    id: uid('proj'),
+    name,
+    width: options.width || 1280,
+    height: options.height || 720,
+    fps,
+    durationFrames: fps * durationSec,
+    backgroundColor: options.backgroundColor || '#05070B',
+    backgroundMode: options.backgroundMode || 'color', // 'color' | 'gradient' | 'blur'
+    backgroundGradient: options.backgroundGradient || ['#0F172A', '#1E1B4B'],
+    backgroundBlurLevel: options.backgroundBlurLevel ?? 2,
+    camera: {
+      enabled: false,
+      motionBlur: defaultMotionBlur,
+      motionBlurSamples: 4,
+      x: 0,
+      y: 0,
+      z: 0,
+      rotX: 0,
+      rotY: 0,
+      rotZ: 0,
+      zoom: 1,
+      keyframes: {
+        x: [],
+        y: [],
+        z: [],
+        rotX: [],
+        rotY: [],
+        rotZ: [],
+        zoom: []
+      }
+    },
+    mediaRefs: [],
+    markers: [],
+    beatMarkers: [],
+    layers: [],
+    exportPrefs: {
+      resPreset: options.resPreset || '1080p',
+      fps: options.fps || fps,
+      quality: options.quality || 'high',
+      includeAudio: true
+    },
+    settings: {
+      snapToTimeline: true,
+      showGrid: false,
+      rippleMode: true,
+      autoColorMatch: true,
+      motionBlur: defaultMotionBlur,
+      mainTrackCompact: false,
+      zoneOrder: ['overlay', 'main', 'audio'],
+      themeMode: options.themeMode === 'light' ? 'light' : 'dark',
+      themePalette: normalizeThemePalette(options.themePalette, DEFAULT_THEME_PALETTE)
+    },
+    coverDataUrl: options.coverDataUrl || null,
+    projectType: options.projectType || 'video',
+    favorite: Boolean(options.favorite),
+    deletedAt: options.deletedAt || null,
+    folder: options.folder || 'My Projects',
+    createdAt: Date.now(),
+    updatedAt: Date.now()
+  };
+}
+
+export function serializeProject(project) {
+  return JSON.stringify(project, null, 2);
+}
+
+export function deserializeProject(jsonString) {
+  const rawObj = typeof jsonString === 'string' ? JSON.parse(jsonString) : jsonString;
+  if (!rawObj || typeof rawObj !== 'object' || !Array.isArray(rawObj.layers)) {
+    throw new Error('Invalid MotionFlow project JSON');
+  }
+  const { _externalMediaManifest: _omitMedia, _externalFontManifest: _omitFonts, ...raw } = rawObj;
+  const base = createEmptyProject(raw.name || 'Imported Project', {
+    width: Number(raw.width) || 1280,
+    height: Number(raw.height) || 720,
+    fps: Number(raw.fps) || 60
+  });
+  return {
+    ...base,
+    ...raw,
+    id: raw.id || uid('proj'),
+    camera: {
+      ...base.camera,
+      ...(raw.camera || {}),
+      keyframes: { ...base.camera.keyframes, ...(raw.camera?.keyframes || {}) }
+    },
+    settings: {
+      ...base.settings,
+      ...(raw.settings || {}),
+      rippleMode: raw.settings?.rippleMode ?? true,
+      autoColorMatch: raw.settings?.autoColorMatch ?? true,
+      mainTrackCompact: Boolean(raw.settings?.mainTrackCompact),
+      zoneOrder: (() => {
+        const def = ['overlay', 'main', 'audio'];
+        const rawZones = Array.isArray(raw.settings?.zoneOrder) ? raw.settings.zoneOrder : def;
+        const next = [];
+        for (const z of rawZones) {
+          if (def.includes(z) && !next.includes(z)) next.push(z);
+        }
+        for (const z of def) {
+          if (!next.includes(z)) next.push(z);
+        }
+        return next;
+      })(),
+      themeMode: raw.settings?.themeMode === 'light' ? 'light' : 'dark',
+      themePalette: normalizeThemePalette(raw.settings?.themePalette, DEFAULT_THEME_PALETTE)
+    },
+    exportPrefs: { ...base.exportPrefs, ...(raw.exportPrefs || {}) },
+    backgroundMode: raw.backgroundMode || base.backgroundMode,
+    backgroundGradient: Array.isArray(raw.backgroundGradient) ? raw.backgroundGradient : base.backgroundGradient,
+    backgroundBlurLevel: raw.backgroundBlurLevel ?? base.backgroundBlurLevel,
+    markers: Array.isArray(raw.markers)
+      ? raw.markers
+          .map((m, idx) => {
+            if (typeof m === 'number' && Number.isFinite(m)) {
+              return { id: `mkr_${idx}`, frame: Math.max(0, Math.round(m)), label: 'Marker', color: '#34d399' };
+            }
+            if (m && typeof m === 'object' && Number.isFinite(Number(m.frame))) {
+              return {
+                id: m.id || `mkr_${idx}`,
+                frame: Math.max(0, Math.round(Number(m.frame))),
+                label: String(m.label || 'Marker'),
+                color: String(m.color || '#34d399')
+              };
+            }
+            return null;
+          })
+          .filter(Boolean)
+          .sort((a, b) => a.frame - b.frame)
+      : [],
+    beatMarkers: Array.isArray(raw.beatMarkers) ? raw.beatMarkers : [],
+    mediaRefs: Array.isArray(raw.mediaRefs) ? raw.mediaRefs : [],
+    layers: raw.layers,
+    projectType: raw.projectType || 'video',
+    favorite: Boolean(raw.favorite),
+    deletedAt: raw.deletedAt || null,
+    folder: raw.folder || 'My Projects',
+    updatedAt: Date.now()
+  };
+}
+
+const META_STORAGE_KEY = 'lukris_projects_meta_v1';
+
+function extractProjectMeta(project) {
+  if (!project || !project.id) return null;
+  const fps = Math.max(1, Number(project.fps) || 60);
+  const maxLayerEnd = Array.isArray(project.layers)
+    ? project.layers.reduce((m, l) => Math.max(m, Number(l?.endFrame) || 0), 0)
+    : 0;
+  const effectiveFrames = maxLayerEnd > 0 ? maxLayerEnd : 0;
+  return {
+    id: project.id,
+    name: project.name || 'Untitled Project',
+    projectType: project.projectType || 'video',
+    width: Number(project.width) || 1280,
+    height: Number(project.height) || 720,
+    fps,
+    durationFrames: effectiveFrames,
+    durationSec: effectiveFrames > 0 ? Math.max(1, Math.round(effectiveFrames / fps)) : 0,
+    layerCount: Array.isArray(project.layers) ? project.layers.length : 0,
+    favorite: Boolean(project.favorite),
+    deletedAt: project.deletedAt || null,
+    folder: project.folder || 'My Projects',
+    coverDataUrl: project.coverDataUrl || null,
+    backgroundColor: project.backgroundColor || '#05070B',
+    externalFolderUri: project.externalFolderUri || null,
+    createdAt: project.createdAt || Date.now(),
+    updatedAt: project.updatedAt || Date.now()
+  };
+}
+
+function syncMetaToLocalStorage(project, deletedId = null) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(META_STORAGE_KEY);
+    let list = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(list)) list = [];
+    if (deletedId) {
+      list = list.filter((p) => p && p.id !== deletedId);
+    } else if (project) {
+      const meta = extractProjectMeta(project);
+      if (meta) {
+        const idx = list.findIndex((p) => p && p.id === meta.id);
+        if (idx >= 0) list[idx] = { ...list[idx], ...meta };
+        else list.unshift(meta);
+      }
+    }
+    localStorage.setItem(META_STORAGE_KEY, JSON.stringify(list));
+  } catch {}
+}
+
+const _memProjects = new Map();
+const _memMedia = new Map();
+const _memFonts = new Map();
+
+function logStorageEvent(level, message) {
+  try {
+    if (typeof window !== 'undefined' && typeof window.__mfPushRuntimeLog === 'function') {
+      window.__mfPushRuntimeLog('storage', level, message, 'ProjectStorage');
+    }
+  } catch {}
+}
+
+export const ProjectStorage = {
+  async buildExternalSyncPayload(project) {
+    const payload = typeof structuredClone === 'function' ? structuredClone(project) : deepClone(project);
+    if (!payload || typeof payload !== 'object') return payload;
+    try {
+      const refMediaIds = new Set();
+      const refFileNames = new Set();
+      if (Array.isArray(payload.layers)) {
+        for (const l of payload.layers) {
+          if (l?.mediaId) refMediaIds.add(l.mediaId);
+          if (l?.fileName) refFileNames.add(String(l.fileName));
+        }
+      }
+      if (Array.isArray(payload.mediaRefs)) {
+        for (const r of payload.mediaRefs) {
+          if (typeof r === 'string') refMediaIds.add(r);
+          else if (r?.id) refMediaIds.add(r.id);
+          if (r?.fileName) refFileNames.add(String(r.fileName));
+        }
+      }
+
+      const [mediaItems, fontItems] = await Promise.all([
+        this.listMediaItems().catch(() => []),
+        this.listFontItems().catch(() => [])
+      ]);
+      const matchedMedia = mediaItems.filter((m) =>
+        m && (refMediaIds.has(m.id) || (m.fileName && refFileNames.has(String(m.fileName))))
+      );
+      if (matchedMedia.length > 0) {
+        payload._externalMediaManifest = matchedMedia.map((m) => ({ ...m }));
+      }
+      if (Array.isArray(fontItems) && fontItems.length > 0) {
+        payload._externalFontManifest = fontItems.map((f) => ({ ...f }));
+      }
+    } catch {}
+    return payload;
+  },
+
+  async saveProjectLocalOnly(project) {
+    if (!project) return project;
+    if (!project.updatedAt) project.updatedAt = Date.now();
+    const payload = typeof structuredClone === 'function' ? structuredClone(project) : deepClone(project);
+    if (payload?.id) _memProjects.set(payload.id, payload);
+    syncMetaToLocalStorage(project, null);
+    try {
+      const db = await openDB();
+      await runIdbTxWithTimeout(db, STORE_PROJECTS, 'readwrite', (tx, done, fail) => {
+        tx.objectStore(STORE_PROJECTS).put(payload);
+        tx.oncomplete = () => done(project);
+        tx.onerror = () => fail(tx.error || new Error('saveProjectLocalOnly failed'));
+      }, 4500);
+    } catch (err) {
+      logStorageEvent('warn', `saveProjectLocalOnly fallback mem: ${err?.message || err}`);
+    }
+    return project;
+  },
+
+  async saveProject(project) {
+    project.updatedAt = Date.now();
+    await this.saveProjectLocalOnly(project);
+    if (typeof window !== 'undefined' && window.AndroidBridge?.syncProjectToExternal) {
+      try {
+        const extPayload = await this.buildExternalSyncPayload(project);
+        window.AndroidBridge.syncProjectToExternal(JSON.stringify(extPayload), false);
+      } catch (err) {
+        logStorageEvent('warn', `syncProjectToExternal skipped: ${err?.message || err}`);
+      }
+    }
+    return project;
+  },
+
+  async getProject(id) {
+    try {
+      const db = await openDB();
+      const res = await runIdbTxWithTimeout(db, STORE_PROJECTS, 'readonly', (tx, done, fail) => {
+        const req = tx.objectStore(STORE_PROJECTS).get(id);
+        req.onsuccess = () => done(req.result || null);
+        req.onerror = () => fail(req.error || new Error('getProject failed'));
+      }, 4000);
+      if (res) {
+        _memProjects.set(res.id, res);
+        return res;
+      }
+    } catch (err) {
+      logStorageEvent('warn', `getProject fallback mem: ${err?.message || err}`);
+    }
+    return _memProjects.get(id) || null;
+  },
+
+  async listProjects() {
+    try {
+      const db = await openDB();
+      const res = await runIdbTxWithTimeout(db, STORE_PROJECTS, 'readonly', (tx, done, fail) => {
+        const req = tx.objectStore(STORE_PROJECTS).getAll();
+        req.onsuccess = () => done((req.result || []).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)));
+        req.onerror = () => fail(req.error || new Error('listProjects failed'));
+      }, 4500);
+      for (const p of res) {
+        if (p?.id) _memProjects.set(p.id, p);
+      }
+      return res;
+    } catch (err) {
+      logStorageEvent('warn', `listProjects fallback mem: ${err?.message || err}`);
+      return Array.from(_memProjects.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    }
+  },
+
+  async deleteProjectLocalOnly(id) {
+    _memProjects.delete(id);
+    syncMetaToLocalStorage(null, id);
+    try {
+      const db = await openDB();
+      await runIdbTxWithTimeout(db, STORE_PROJECTS, 'readwrite', (tx, done, fail) => {
+        tx.objectStore(STORE_PROJECTS).delete(id);
+        tx.oncomplete = () => done();
+        tx.onerror = () => fail(tx.error || new Error('deleteProjectLocalOnly failed'));
+      }, 4000);
+    } catch (err) {
+      logStorageEvent('warn', `deleteProjectLocalOnly fallback: ${err?.message || err}`);
+    }
+  },
+
+  async deleteProject(id) {
+    await this.deleteProjectLocalOnly(id);
+    if (typeof window !== 'undefined' && window.AndroidBridge?.deleteExternalProject) {
+      try {
+        window.AndroidBridge.deleteExternalProject(String(id));
+      } catch {}
+    }
+  },
+
+  async saveMediaItem(item) {
+    if (item?.id) _memMedia.set(item.id, item);
+    if (typeof indexedDB === 'undefined') return item;
+    try {
+      const db = await openDB();
+      await runIdbTxWithTimeout(db, STORE_MEDIA, 'readwrite', (tx, done, fail) => {
+        tx.objectStore(STORE_MEDIA).put(item);
+        tx.oncomplete = () => done(item);
+        tx.onerror = () => fail(tx.error || new Error('saveMediaItem failed'));
+      }, 4000);
+    } catch (err) {
+      logStorageEvent('warn', `saveMediaItem fallback mem (${item?.name || item?.id || 'media'}): ${err?.message || err}`);
+    }
+    return item;
+  },
+
+  async listMediaItems() {
+    if (typeof indexedDB === 'undefined') {
+      return Array.from(_memMedia.values()).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    }
+    try {
+      const db = await openDB();
+      const rows = await runIdbTxWithTimeout(db, STORE_MEDIA, 'readonly', (tx, done, fail) => {
+        const req = tx.objectStore(STORE_MEDIA).getAll();
+        req.onsuccess = () => done(req.result || []);
+        req.onerror = () => fail(req.error || new Error('listMediaItems failed'));
+      }, 4000);
+      const merged = new Map();
+      for (const r of rows) {
+        if (r?.id) {
+          _memMedia.set(r.id, r);
+          merged.set(r.id, r);
+        }
+      }
+      for (const [k, v] of _memMedia.entries()) {
+        if (!merged.has(k)) merged.set(k, v);
+      }
+      return Array.from(merged.values()).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    } catch (err) {
+      logStorageEvent('warn', `listMediaItems fallback mem: ${err?.message || err}`);
+      return Array.from(_memMedia.values()).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    }
+  },
+
+  async deleteMediaItem(id) {
+    _memMedia.delete(id);
+    if (typeof indexedDB === 'undefined') return;
+    try {
+      const db = await openDB();
+      await runIdbTxWithTimeout(db, STORE_MEDIA, 'readwrite', (tx, done, fail) => {
+        tx.objectStore(STORE_MEDIA).delete(id);
+        tx.oncomplete = () => done();
+        tx.onerror = () => fail(tx.error || new Error('deleteMediaItem failed'));
+      }, 3500);
+    } catch (err) {
+      logStorageEvent('warn', `deleteMediaItem fallback: ${err?.message || err}`);
+    }
+  },
+
+  async saveFontItem(font) {
+    if (font?.id) _memFonts.set(font.id, font);
+    if (typeof indexedDB === 'undefined') return font;
+    try {
+      const db = await openDB();
+      await runIdbTxWithTimeout(db, STORE_FONTS, 'readwrite', (tx, done, fail) => {
+        tx.objectStore(STORE_FONTS).put(font);
+        tx.oncomplete = () => done(font);
+        tx.onerror = () => fail(tx.error || new Error('saveFontItem failed'));
+      }, 4000);
+    } catch (err) {
+      logStorageEvent('warn', `saveFontItem fallback mem: ${err?.message || err}`);
+    }
+    return font;
+  },
+
+  async listFontItems() {
+    if (typeof indexedDB === 'undefined') return Array.from(_memFonts.values());
+    try {
+      const db = await openDB();
+      const rows = await runIdbTxWithTimeout(db, STORE_FONTS, 'readonly', (tx, done, fail) => {
+        const req = tx.objectStore(STORE_FONTS).getAll();
+        req.onsuccess = () => done(req.result || []);
+        req.onerror = () => fail(req.error || new Error('listFontItems failed'));
+      }, 4000);
+      for (const f of rows) {
+        if (f?.id) _memFonts.set(f.id, f);
+      }
+      return rows;
+    } catch (err) {
+      logStorageEvent('warn', `listFontItems fallback mem: ${err?.message || err}`);
+      return Array.from(_memFonts.values());
+    }
+  },
+
+  async collectKeepFileNames(extraProject = null) {
+    if (typeof indexedDB === 'undefined') {
+      return null;
+    }
+    const keepFiles = new Set();
+    const referencedMediaIds = new Set();
+    const scanProject = (proj) => {
+      if (!proj || typeof proj !== 'object') return;
+      if (Array.isArray(proj.layers)) {
+        for (const l of proj.layers) {
+          if (l?.mediaId) referencedMediaIds.add(l.mediaId);
+          if (l?.fileName) keepFiles.add(String(l.fileName));
+        }
+      }
+      if (Array.isArray(proj.mediaRefs)) {
+        for (const r of proj.mediaRefs) {
+          if (typeof r === 'string') referencedMediaIds.add(r);
+          else if (r?.id) referencedMediaIds.add(r.id);
+          if (r?.fileName) keepFiles.add(String(r.fileName));
+        }
+      }
+    };
+
+    try {
+      const projects = await this.listProjects();
+      for (const p of projects) scanProject(p);
+    } catch {
+      return null;
+    }
+    if (extraProject) scanProject(extraProject);
+
+    let mediaItems = [];
+    try {
+      mediaItems = await this.listMediaItems();
+    } catch {
+      return null;
+    }
+
+    const tempUnusedItems = [];
+    const recentGraceMs = 5 * 60 * 1000;
+    const now = Date.now();
+    for (const item of mediaItems) {
+      if (!item) continue;
+      const isReferenced = referencedMediaIds.has(item.id);
+      const isExplicitTemp = Boolean(item.isTemp || item.temporary);
+      const isRecent = (now - (Number(item.addedAt) || 0)) < recentGraceMs;
+      if (isExplicitTemp && !isReferenced && !isRecent) {
+        tempUnusedItems.push(item);
+      } else if (item.fileName) {
+        keepFiles.add(String(item.fileName));
+        if (item.proxyFileName) {
+          keepFiles.add(String(item.proxyFileName));
+        }
+      }
+    }
+
+    return {
+      keepFiles: Array.from(keepFiles),
+      tempUnusedItems,
+      referencedMediaIds
+    };
+  },
+
+  async clearSafeTempCache(extraProject = null) {
+    let deletedCount = 0;
+    let freedBytes = 0;
+    let scan = null;
+    try {
+      scan = await this.collectKeepFileNames(extraProject);
+    } catch {
+      scan = null;
+    }
+
+    if (scan && Array.isArray(scan.tempUnusedItems) && scan.tempUnusedItems.length > 0) {
+      for (const item of scan.tempUnusedItems) {
+        try {
+          await this.deleteMediaItem(item.id);
+          deletedCount++;
+          freedBytes += Number(item.sizeBytes) || 0;
+          if (typeof item.url === 'string' && item.url.startsWith('blob:')) {
+            try { URL.revokeObjectURL(item.url); } catch {}
+          }
+          if (typeof item.thumbUrl === 'string' && item.thumbUrl.startsWith('blob:') && item.thumbUrl !== item.url) {
+            try { URL.revokeObjectURL(item.thumbUrl); } catch {}
+          }
+        } catch {}
+      }
+    }
+
+    // Clear only explicitly temporary localStorage cache keys (never projects, settings, or profile)
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const allKeys = typeof localStorage.key === 'function' && Number.isFinite(localStorage.length)
+          ? Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i))
+          : Object.keys(localStorage);
+        for (const k of allKeys) {
+          if (k && (k.startsWith('lukris_tmp_') || k.startsWith('mf_tmp_') || k.startsWith('lukris_preview_cache_'))) {
+            freedBytes += (localStorage.getItem(k) || '').length * 2;
+            localStorage.removeItem(k);
+            deletedCount++;
+          }
+        }
+      } catch {}
+    }
+
+    const nativeArg = scan ? JSON.stringify(scan.keepFiles) : '__SKIP_MEDIA__';
+    if (typeof window !== 'undefined' && window.AndroidBridge?.clearTempCache) {
+      try {
+        const res = JSON.parse(window.AndroidBridge.clearTempCache(nativeArg) || '{}');
+        deletedCount += Number(res.deletedCount) || 0;
+        freedBytes += Number(res.freedBytes) || 0;
+      } catch {}
+    } else if (scan && typeof window !== 'undefined' && window.AndroidBridge?.cleanupUnusedNativeFiles) {
+      try {
+        const res = JSON.parse(window.AndroidBridge.cleanupUnusedNativeFiles(JSON.stringify(scan.keepFiles)) || '{}');
+        deletedCount += Number(res.deletedCount) || 0;
+        freedBytes += Number(res.freedBytes) || 0;
+      } catch {}
+    }
+
+    return {
+      deletedCount,
+      freedBytes,
+      protectedCount: scan ? scan.keepFiles.length : null
+    };
+  }
+};
+
+export class HistoryManager {
+  constructor(limit = 25) {
+    this.limit = limit;
+    this.undoStack = [];
+    this.redoStack = [];
+  }
+
+  clear() {
+    this.undoStack = [];
+    this.redoStack = [];
+  }
+
+  _serializeLightweight(project) {
+    if (!project || typeof project !== 'object') return JSON.stringify(project);
+    if (!project.coverDataUrl) return JSON.stringify(project);
+    const { coverDataUrl: _omit, ...rest } = project;
+    return JSON.stringify(rest);
+  }
+
+  _restoreSnapshot(rawJson, currentProject) {
+    const restored = JSON.parse(rawJson);
+    if (restored && typeof restored === 'object' && restored.coverDataUrl === undefined && currentProject?.coverDataUrl) {
+      restored.coverDataUrl = currentProject.coverDataUrl;
+    }
+    return restored;
+  }
+
+  pushSnapshot(project) {
+    this.undoStack.push(this._serializeLightweight(project));
+    if (this.undoStack.length > this.limit) {
+      this.undoStack.shift();
+    }
+    this.redoStack = [];
+  }
+
+  canUndo() {
+    return this.undoStack.length > 0;
+  }
+
+  canRedo() {
+    return this.redoStack.length > 0;
+  }
+
+  undo(currentProject) {
+    if (!this.canUndo()) return null;
+    this.redoStack.push(this._serializeLightweight(currentProject));
+    return this._restoreSnapshot(this.undoStack.pop(), currentProject);
+  }
+
+  redo(currentProject) {
+    if (!this.canRedo()) return null;
+    this.undoStack.push(this._serializeLightweight(currentProject));
+    return this._restoreSnapshot(this.redoStack.pop(), currentProject);
+  }
+}

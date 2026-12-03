@@ -134,6 +134,8 @@ class MainActivity : ComponentActivity() {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var storageHelper: MediaStorageHelper
     private lateinit var projectFolderSync: ProjectFolderSyncHelper
+    private lateinit var audioLibraryManager: AudioLibraryManager
+    private lateinit var stickerLibraryManager: StickerLibraryManager
     private lateinit var mp4Exporter: NativeMp4Exporter
     private lateinit var videoProxyWorker: VideoProxyWorker
     private lateinit var nativeVideoAnalyzer: NativeVideoAnalyzer
@@ -400,6 +402,8 @@ class MainActivity : ComponentActivity() {
 
         storageHelper = MediaStorageHelper(applicationContext)
         projectFolderSync = ProjectFolderSyncHelper(applicationContext, storageHelper)
+        audioLibraryManager = AudioLibraryManager(applicationContext, storageHelper)
+        stickerLibraryManager = StickerLibraryManager(applicationContext, storageHelper)
         ioScope.launch(Dispatchers.IO) {
             projectFolderSync.ensureLukrisFolderExists()
         }
@@ -1864,6 +1868,122 @@ class MainActivity : ComponentActivity() {
                     nativeVideoAnalyzer.cancel(jobId)
                 }
             } catch (_: Exception) {}
+        }
+
+        @JavascriptInterface
+        fun searchOpenverseAudioAsync(
+            reqId: String,
+            query: String,
+            category: String,
+            page: Int,
+            licenseFilter: String
+        ) {
+            ioScope.launch {
+                val resJson = withContext(Dispatchers.IO) {
+                    if (!::audioLibraryManager.isInitialized) {
+                        JSONObject().put("ok", false).put("error", "Audio library belum siap")
+                    } else {
+                        audioLibraryManager.searchOpenverseAudio(query, category, page, licenseFilter)
+                    }
+                }
+                val idLit = JSONObject.quote(reqId)
+                val dataLit = resJson.toString()
+                evalJs("window.__mfNative && window.__mfNative.onOpenverseSearchResult && window.__mfNative.onOpenverseSearchResult($idLit, $dataLit);")
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadOpenverseAudioAsync(reqId: String, trackJson: String, category: String) {
+            val ovId = try { JSONObject(trackJson).optString("id", "") } catch (_: Exception) { "" }
+            val reqLit = JSONObject.quote(reqId)
+            val ovLit = JSONObject.quote(ovId)
+            ioScope.launch {
+                val resJson = withContext(Dispatchers.IO) {
+                    if (!::audioLibraryManager.isInitialized) {
+                        JSONObject().put("ok", false).put("error", "Audio library belum siap")
+                    } else {
+                        audioLibraryManager.downloadTrackToCategoryFolder(trackJson, category) { pct ->
+                            evalJs("window.__mfNative && window.__mfNative.onAudioDownloadProgress && window.__mfNative.onAudioDownloadProgress($reqLit, $ovLit, $pct);")
+                        }
+                    }
+                }
+                val dataLit = resJson.toString()
+                evalJs("window.__mfNative && window.__mfNative.onAudioDownloadComplete && window.__mfNative.onAudioDownloadComplete($reqLit, $dataLit);")
+            }
+        }
+
+        @JavascriptInterface
+        fun listDownloadedAudioJson(): String {
+            return try {
+                if (!::audioLibraryManager.isInitialized) {
+                    "{\"ok\":false,\"musik\":[],\"effect\":[]}"
+                } else {
+                    audioLibraryManager.listDownloadedAudioByCategory().toString()
+                }
+            } catch (_: Exception) {
+                "{\"ok\":false,\"musik\":[],\"effect\":[]}"
+            }
+        }
+
+        @JavascriptInterface
+        fun deleteDownloadedAudio(mediaId: String, category: String): String {
+            return try {
+                if (!::audioLibraryManager.isInitialized) {
+                    "{\"ok\":false}"
+                } else {
+                    audioLibraryManager.deleteDownloadedAudio(mediaId, category).toString()
+                }
+            } catch (_: Exception) {
+                "{\"ok\":false}"
+            }
+        }
+
+        @JavascriptInterface
+        fun fetchNotoAnimatedIndexAsync(reqId: String, forceRefresh: Boolean) {
+            ioScope.launch {
+                val resJson = withContext(Dispatchers.IO) {
+                    if (!::stickerLibraryManager.isInitialized) {
+                        JSONObject().put("ok", false).put("error", "Stiker library belum siap")
+                    } else {
+                        stickerLibraryManager.fetchNotoAnimatedIndex(forceRefresh)
+                    }
+                }
+                val idLit = JSONObject.quote(reqId)
+                val dataLit = resJson.toString()
+                evalJs("window.__mfNative && window.__mfNative.onStickerBridgeResult && window.__mfNative.onStickerBridgeResult($idLit, $dataLit);")
+            }
+        }
+
+        @JavascriptInterface
+        fun searchOpenverseGifStickersAsync(reqId: String, query: String, page: Int) {
+            ioScope.launch {
+                val resJson = withContext(Dispatchers.IO) {
+                    if (!::stickerLibraryManager.isInitialized) {
+                        JSONObject().put("ok", false).put("error", "Stiker library belum siap")
+                    } else {
+                        stickerLibraryManager.searchOpenverseGifStickers(query, page)
+                    }
+                }
+                val idLit = JSONObject.quote(reqId)
+                val dataLit = resJson.toString()
+                evalJs("window.__mfNative && window.__mfNative.onStickerBridgeResult && window.__mfNative.onStickerBridgeResult($idLit, $dataLit);")
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadStickerAssetAsync(reqId: String, stickerJson: String) {
+            ioScope.launch {
+                val resJson = withContext(Dispatchers.IO) {
+                    if (!::stickerLibraryManager.isInitialized) {
+                        JSONObject().put("ok", false).put("error", "Stiker library belum siap")
+                    } else {
+                        stickerLibraryManager.downloadStickerAsset(stickerJson)
+                    }
+                }
+                val idLit = JSONObject.quote(reqId)
+                val dataLit = resJson.toString()
+                evalJs("window.__mfNative && window.__mfNative.onStickerBridgeResult && window.__mfNative.onStickerBridgeResult($idLit, $dataLit);")
+            }
         }
 
         @JavascriptInterface

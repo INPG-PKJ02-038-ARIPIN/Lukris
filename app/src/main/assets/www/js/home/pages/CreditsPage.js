@@ -99,6 +99,34 @@ export function renderCreditsPage(container) {
                 </div>
                 <span class="lk-ai-tag">MIT License</span>
               </div>
+              <div class="lk-detail-row d-flex align-items-center justify-content-between gap-2">
+                <div>
+                  <div class="small fw-semibold">Openverse Audio API (WordPress Foundation)</div>
+                  <div class="lk-muted-2xs">Katalog musik bebas royalti &amp; lisensi Creative Commons / CC0</div>
+                </div>
+                <span class="lk-ai-tag">CC / CC0</span>
+              </div>
+              <div class="lk-detail-row d-flex align-items-center justify-content-between gap-2">
+                <div>
+                  <div class="small fw-semibold">Lots of Sounds &amp; Freesound</div>
+                  <div class="lk-muted-2xs">Koleksi Sound Effect gratis untuk penyuntingan audio</div>
+                </div>
+                <span class="lk-ai-tag">CC0 / CC</span>
+              </div>
+              <div class="lk-detail-row d-flex align-items-center justify-content-between gap-2">
+                <div>
+                  <div class="small fw-semibold">Google Noto Emoji Animation</div>
+                  <div class="lk-muted-2xs">Koleksi emoji animasi resolusi tinggi untuk stiker gerak</div>
+                </div>
+                <span class="lk-ai-tag">CC BY 4.0</span>
+              </div>
+              <div class="lk-detail-row d-flex align-items-center justify-content-between gap-2">
+                <div>
+                  <div class="small fw-semibold">Openverse Images API</div>
+                  <div class="lk-muted-2xs">Pencarian stiker GIF animasi bebas royalti</div>
+                </div>
+                <span class="lk-ai-tag">CC / CC0</span>
+              </div>
             </div>
           </div>
         </div>

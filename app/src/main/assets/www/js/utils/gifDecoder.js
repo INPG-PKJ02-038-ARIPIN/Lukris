@@ -1,12 +1,146 @@
 /**
- * Lightweight pure-JS GIF87a/89a frame-by-frame decoder.
- * Produces pre-composited Canvas frames + cumulative timestamps for frame-accurate playback & MP4 export.
+ * Animated WebP + GIF87a/89a frame-by-frame decoder.
+ * Uses hardware-backed WebCodecs ImageDecoder when available (supporting Noto animated WebP & Openverse GIFs),
+ * with pure-JS GIF LZW fallback and static bitmap fallback.
+ * Stamps `_mfVersion` on each frame canvas so Native GPU Preview & GL Export only upload when frames advance.
  */
-export async function decodeAnimatedGif(url) {
-  const resp = await fetch(url);
-  const buf = new Uint8Array(await resp.arrayBuffer());
-  let pos = 0;
 
+export function detectAnimatedImageMime(bytes, url = '') {
+  if (bytes && bytes.length >= 12) {
+    // RIFF....WEBP
+    if (
+      bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+    ) {
+      return 'image/webp';
+    }
+    // GIF87a / GIF89a
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+      return 'image/gif';
+    }
+    // PNG / APNG
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return 'image/png';
+    }
+  }
+  const clean = String(url || '').split('?')[0].split('#')[0].toLowerCase();
+  if (clean.endsWith('.webp')) return 'image/webp';
+  if (clean.endsWith('.gif')) return 'image/gif';
+  if (clean.endsWith('.png')) return 'image/png';
+  return '';
+}
+
+async function decodeViaImageDecoder(buf, mime, verPrefix) {
+  if (typeof ImageDecoder !== 'function' || !mime) return null;
+  const supported = await ImageDecoder.isTypeSupported(mime).catch(() => false);
+  if (!supported) return null;
+
+  const decoder = new ImageDecoder({ data: buf, type: mime });
+  try {
+    await decoder.tracks.ready;
+    const track = decoder.tracks.selectedTrack;
+    const rawCount = Math.max(1, Number(track?.frameCount) || 1);
+    const frameCount = Math.min(240, rawCount);
+    const maxSide = frameCount > 75 ? 320 : 480;
+
+    const frames = [];
+    let targetW = 0;
+    let targetH = 0;
+    let totalMs = 0;
+
+    for (let i = 0; i < frameCount; i++) {
+      const res = await decoder.decode({ frameIndex: i });
+      const vf = res?.image;
+      if (!vf) continue;
+      try {
+        const srcW = Math.max(2, Number(vf.displayWidth || vf.codedWidth) || 512);
+        const srcH = Math.max(2, Number(vf.displayHeight || vf.codedHeight) || 512);
+        if (targetW === 0 || targetH === 0) {
+          const scale = Math.min(1, maxSide / Math.max(srcW, srcH));
+          targetW = Math.max(2, Math.round(srcW * scale));
+          targetH = Math.max(2, Math.round(srcH * scale));
+        }
+        const frameCanvas = document.createElement('canvas');
+        frameCanvas.width = targetW;
+        frameCanvas.height = targetH;
+        const fctx = frameCanvas.getContext('2d');
+        fctx.clearRect(0, 0, targetW, targetH);
+        fctx.drawImage(vf, 0, 0, targetW, targetH);
+        frameCanvas._mfVersion = `${verPrefix}_f${i}`;
+
+        const rawDurUs = Number(vf.duration) || 0;
+        const delayMs = rawDurUs > 0 ? Math.max(20, Math.round(rawDurUs / 1000)) : 40;
+        frames.push({
+          canvas: frameCanvas,
+          startMs: totalMs,
+          endMs: totalMs + delayMs
+        });
+        totalMs += delayMs;
+      } finally {
+        try { vf.close(); } catch {}
+      }
+    }
+
+    if (frames.length === 0) return null;
+    return {
+      width: targetW,
+      height: targetH,
+      frames,
+      totalMs: Math.max(40, totalMs)
+    };
+  } finally {
+    try { decoder.close(); } catch {}
+  }
+}
+
+export async function decodeAnimatedGif(url, options = {}) {
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  const headerMime = String(resp.headers?.get?.('content-type') || '').split(';')[0].trim().toLowerCase();
+  const mime = detectAnimatedImageMime(buf, url) || headerMime;
+  const verPrefix = String(options.cacheKey || Date.now().toString(36)).replace(/[^a-zA-Z0-9_-]/g, '').slice(-24) || 'stk';
+
+  // Prefer hardware/native Chromium ImageDecoder for Animated WebP, GIF & APNG
+  if (mime === 'image/webp' || mime === 'image/gif' || mime === 'image/png') {
+    try {
+      const nativeDecoded = await decodeViaImageDecoder(buf, mime, verPrefix);
+      if (nativeDecoded && nativeDecoded.frames?.length > 0) {
+        return nativeDecoded;
+      }
+    } catch {
+      // Fall through to pure-JS GIF parser or static fallback
+    }
+  }
+
+  const sig = String.fromCharCode(...buf.subarray(0, 6));
+  if (!sig.startsWith('GIF')) {
+    if (typeof createImageBitmap === 'function') {
+      const bmp = await createImageBitmap(new Blob([buf], { type: mime || 'image/webp' }));
+      try {
+        const w = Math.max(2, Math.min(512, bmp.width || 512));
+        const h = Math.max(2, Math.min(512, bmp.height || 512));
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        c.getContext('2d').drawImage(bmp, 0, 0, w, h);
+        c._mfVersion = `${verPrefix}_f0`;
+        return {
+          width: w,
+          height: h,
+          frames: [{ canvas: c, startMs: 0, endMs: 100 }],
+          totalMs: 100
+        };
+      } finally {
+        try { bmp.close(); } catch {}
+      }
+    }
+    throw new Error('Unsupported animated image format');
+  }
+
+  let pos = 6;
   const readByte = () => buf[pos++];
   const readU16 = () => {
     const v = buf[pos] | (buf[pos + 1] << 8);
@@ -32,10 +166,6 @@ export async function decodeAnimatedGif(url) {
     }
     return out;
   };
-
-  const sig = String.fromCharCode(...buf.subarray(0, 6));
-  if (!sig.startsWith('GIF')) throw new Error('Not a GIF');
-  pos = 6;
 
   const width = readU16();
   const height = readU16();
@@ -134,6 +264,7 @@ export async function decodeAnimatedGif(url) {
       frameCanvas.width = width;
       frameCanvas.height = height;
       frameCanvas.getContext('2d').drawImage(compCanvas, 0, 0);
+      frameCanvas._mfVersion = `${verPrefix}_f${frames.length}`;
 
       frames.push({
         canvas: frameCanvas,

@@ -1,4 +1,6 @@
 import { AudioEngine } from './engine/audioEngine.js';
+import { OpenverseAudioController } from './engine/openverseAudio.js';
+import { StickerLibraryController } from './engine/stickerLibrary.js';
 import {
   FONT_PRESETS,
   PIP_LAYOUT_PRESETS,
@@ -249,6 +251,8 @@ class MotionFlowApp {
       webRecorder: null,
       webChunks: []
     };
+    this.openverseAudio = new OpenverseAudioController(this);
+    this.stickerLibrary = new StickerLibraryController(this);
     this.panels = new PanelsUI(this);
     this.timelineView = new TimelineView({
       onSeekFrame: (f) => this.seekToFrame(f),
@@ -4847,7 +4851,13 @@ class MotionFlowApp {
     if (resolvedSheetId === 'sheetAdjust' && (subTab === 'adjust' || subTab === 'chroma')) {
       this.panels.activeAdjustSubTab = subTab;
     }
-    if (resolvedSheetId === 'sheetStickers' && subTab) this.panels.activeStickerSubTab = subTab;
+    if (resolvedSheetId === 'sheetStickers') {
+      if (subTab === 'noto' || subTab === 'gif' || subTab === 'static') {
+        this.panels.stickerModeTab = subTab;
+      } else if (!this.panels.stickerModeTab || this.panels.stickerModeTab === 'stickers') {
+        this.panels.stickerModeTab = 'noto';
+      }
+    }
     if (resolvedSheetId === 'sheetAudioTools' && subTab) this.panels.activeAudioHubTab = subTab;
 
     const targetEl = document.getElementById(resolvedSheetId);
@@ -4900,8 +4910,15 @@ class MotionFlowApp {
     else if (resolvedSheetId === 'sheetTextKeyframe') this.panels.renderTextKeyframePanel({ force: true });
     else if (resolvedSheetId === 'sheetRatio') this.panels.renderRatioPanel({ force: true });
     else if (resolvedSheetId === 'sheetMedia') this.panels.renderMediaLibrary(this.mediaItems, { force: true });
-    else if (resolvedSheetId === 'sheetStickers') this.panels.renderStickersPanel();
-    else if (resolvedSheetId === 'sheetAudioTools') this.panels.renderAudioToolsPanel();
+    else if (resolvedSheetId === 'sheetStickers') {
+      this.panels.renderStickersPanel();
+      this.panels.ensureInitialStickersLoaded();
+    }
+    else if (resolvedSheetId === 'sheetAudioTools') {
+      this.openverseAudio?.refreshDownloadedList?.();
+      this.panels.renderAudioToolsPanel();
+      this.panels.ensureInitialOpenverseAudioLoaded();
+    }
     else if (resolvedSheetId === 'sheetTemplates') this.panels.renderTemplatesPanel();
     else if (resolvedSheetId === 'sheetTransitions') this.panels.renderTransitionsPanel();
 
@@ -5078,6 +5095,59 @@ class MotionFlowApp {
     this.showToast(`Added ${sticker.label} sticker`);
   }
 
+  async insertAnimatedSticker(stickerItem) {
+    if (!stickerItem || !this.stickerLibrary) return false;
+    const res = await this.stickerLibrary.downloadSticker(stickerItem);
+    if (!res?.ok || !res?.mediaItem) {
+      this.showToast(res?.error || 'Gagal mengunduh stiker gerak', 'warning');
+      return false;
+    }
+
+    const incoming = {
+      ...res.mediaItem,
+      type: 'image',
+      isGif: true,
+      addedAt: Date.now()
+    };
+    let mediaItem = (this.mediaItems || []).find((m) => m && m.id === incoming.id);
+    if (!mediaItem) {
+      mediaItem = incoming;
+      try {
+        await ProjectStorage.saveMediaItem(mediaItem);
+      } catch {}
+      this.mediaItems.unshift(mediaItem);
+      this.rebuildMediaMap();
+    } else {
+      Object.assign(mediaItem, incoming);
+      try {
+        await ProjectStorage.saveMediaItem(mediaItem);
+      } catch {}
+    }
+
+    // Pre-warm animated WebP/GIF frame decoding immediately
+    try {
+      this.renderer?.getImageElement?.(mediaItem);
+    } catch {}
+
+    this.mutateProject(() => {
+      const layer = TimelineEngine.createMediaLayer(this.project, mediaItem, this.currentFrame);
+      const cw = this.project.width || 1280;
+      const ch = this.project.height || 720;
+      const mw = Math.max(64, Number(mediaItem.width) || 512);
+      const mh = Math.max(64, Number(mediaItem.height) || 512);
+      const targetMax = Math.round(Math.min(cw, ch) * 0.42);
+      const scaleFit = Math.min(targetMax / mw, targetMax / mh, 1.5);
+      layer.width = Math.max(48, Math.round(mw * scaleFit));
+      layer.height = Math.max(48, Math.round(mh * scaleFit));
+      TimelineEngine.addLayer(this.project, layer);
+      this.selectedLayerId = layer.id;
+    });
+
+    this.hideOpenSheets();
+    this.showToast(`Stiker "${mediaItem.name}" ditambahkan ke timeline`);
+    return true;
+  }
+
   previewSfx(sfxId) {
     try {
       const url = synthesizeSfxWavDataUrl(sfxId);
@@ -5114,6 +5184,43 @@ class MotionFlowApp {
     });
     this.hideOpenSheets();
     this.showToast(`Added SFX "${spec.label}"`);
+  }
+
+  async insertExternalAudioMediaItem(rawMediaItem, category = 'musik') {
+    if (!rawMediaItem || !rawMediaItem.id || !rawMediaItem.url) return;
+    let mediaItem = (this.mediaItems || []).find((m) => m && m.id === rawMediaItem.id);
+    if (!mediaItem) {
+      mediaItem = {
+        ...rawMediaItem,
+        type: 'audio',
+        addedAt: rawMediaItem.addedAt || Date.now()
+      };
+      try {
+        await ProjectStorage.saveMediaItem(mediaItem);
+      } catch {}
+      this.mediaItems.unshift(mediaItem);
+      this.rebuildMediaMap();
+    } else {
+      Object.assign(mediaItem, rawMediaItem);
+      try {
+        await ProjectStorage.saveMediaItem(mediaItem);
+      } catch {}
+    }
+
+    Promise.resolve(this.audioEngine.loadBuffer(mediaItem))
+      .then(() => this.refreshTimelineOnly())
+      .catch(() => {});
+
+    this.mutateProject(() => {
+      const layer = TimelineEngine.createMediaLayer(this.project, mediaItem, this.currentFrame);
+      TimelineEngine.addLayer(this.project, layer);
+      TimelineEngine.normalizeTrackZOrder(this.project);
+      this.selectedLayerId = layer.id;
+    });
+    this.openverseAudio?.stopPreview?.(true);
+    this.hideOpenSheets();
+    const label = mediaItem.displayTitle || mediaItem.title || mediaItem.name || (category === 'effect' ? 'Effect' : 'Musik');
+    this.showToast(`Menambahkan "${label}" ke timeline`);
   }
 
   startVoiceoverTimer() {
@@ -5769,7 +5876,7 @@ class MotionFlowApp {
       // CapCut ROOT TOOLBAR (when no clip is selected) — Edit Clips removed cleanly
       const rootItems = [
         ['bi-collection-play', 'Media', () => { this.mediaPickerContext = null; this.openSheet('sheetMedia'); }],
-        ['bi-music-note-beamed text-warning', 'Audio', () => this.openSheet('sheetAudioTools', null, 'sfx')],
+        ['bi-music-note-beamed text-warning', 'Audio', () => this.openSheet('sheetAudioTools', null, 'music')],
         ['bi-fonts text-primary', 'Text', () => {
           this.mutateProject(() => {
             const t = TimelineEngine.createTextLayer(this.project, this.currentFrame);
@@ -8780,6 +8887,18 @@ class MotionFlowApp {
   bindNativeBridgeCallbacks() {
     window.__mfNative = {
       getPixabayApiKey: () => window.AndroidBridge?.getPixabayApiKey?.() || '',
+      onOpenverseSearchResult: (reqId, payload) => {
+        this.openverseAudio?.handleSearchResult?.(reqId, payload);
+      },
+      onAudioDownloadProgress: (reqId, trackId, pct) => {
+        this.openverseAudio?.handleDownloadProgress?.(reqId, trackId, pct);
+      },
+      onAudioDownloadComplete: (reqId, payload) => {
+        this.openverseAudio?.handleDownloadComplete?.(reqId, payload);
+      },
+      onStickerBridgeResult: (reqId, payload) => {
+        this.stickerLibrary?.handleBridgeResult?.(reqId, payload);
+      },
       onViewportResized: () => {
         this._lastNativeViewportSig = '';
         this._clampPreviewSplitHeight?.();
@@ -10479,6 +10598,7 @@ class MotionFlowApp {
     this._initSliderInfoPopoverHandler();
     document.addEventListener('hidden.bs.offcanvas', () => {
       this.stopTemplateLivePreview();
+      this.openverseAudio?.stopPreview?.(true);
     });
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {

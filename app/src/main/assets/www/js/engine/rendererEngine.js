@@ -3686,12 +3686,14 @@ export class RendererEngine {
     const urlStr = String(mediaItem.url);
     if (mediaItem.isGif && !this.gifCache.has(mediaItem.id)) {
       this.gifCache.set(mediaItem.id, 'loading');
-      decodeAnimatedGif(urlStr)
+      decodeAnimatedGif(urlStr, { cacheKey: mediaItem.id })
         .then((decoded) => {
           this.gifCache.set(mediaItem.id, decoded);
           this.onMediaFrameReady?.(mediaItem);
         })
-        .catch(() => this.gifCache.delete(mediaItem.id));
+        .catch(() => {
+          this.gifCache.set(mediaItem.id, { failed: true, frames: [], totalMs: 100 });
+        });
     }
     if (this.imageCache.has(mediaItem.id)) {
       const existing = this.imageCache.get(mediaItem.id);

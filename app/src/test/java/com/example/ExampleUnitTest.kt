@@ -358,4 +358,58 @@ class ExampleUnitTest {
     assertEquals(0, MediaStorageHelper.normalizeVideoFps(-30.0))
     assertEquals(0, MediaStorageHelper.normalizeVideoFps(Double.NaN))
   }
+
+  @Test
+  fun audioLibraryManager_categoryFoldersAndFileNaming() {
+    assertEquals("musik", AudioLibraryManager.normalizeCategory("musik"))
+    assertEquals("musik", AudioLibraryManager.normalizeCategory("Music"))
+    assertEquals("effect", AudioLibraryManager.normalizeCategory("effect"))
+    assertEquals("effect", AudioLibraryManager.normalizeCategory("sfx"))
+    assertEquals("effect", AudioLibraryManager.normalizeCategory("sound_effect"))
+
+    assertEquals("Documents/Lukris/Audio/Musik", AudioLibraryManager.relativeFolderForCategory("musik"))
+    assertEquals("Documents/Lukris/Audio/Effect", AudioLibraryManager.relativeFolderForCategory("effect"))
+    assertEquals("music", AudioLibraryManager.openverseCategoryParam("musik"))
+    assertEquals("sound_effect", AudioLibraryManager.openverseCategoryParam("effect"))
+
+    assertEquals("ogg", AudioLibraryManager.resolveAudioExtension("https://cdn.example.org/file.dat", "audio/ogg; codecs=opus"))
+    assertEquals("wav", AudioLibraryManager.resolveAudioExtension("https://cdn.example.org/sfx.wav?token=1", null))
+    assertEquals("m4a", AudioLibraryManager.resolveAudioExtension("https://cdn.example.org/clip", "audio/mp4"))
+    assertEquals("mp3", AudioLibraryManager.resolveAudioExtension("https://cdn.example.org/unknown", null))
+
+    val built = AudioLibraryManager.buildAudioFileName("Epic Boom: SFX!", "ov-1234-abc", "WAV")
+    assertEquals("Epic_Boom_SFX__ov_ov-1234-abc.wav", built)
+    assertEquals("ov-1234-abc", AudioLibraryManager.extractOpenverseIdFromFileName(built))
+    assertEquals("", AudioLibraryManager.extractOpenverseIdFromFileName("regular_audio.mp3"))
+
+    assertTrue(AudioLibraryManager.isLocalAppAssetUrl("https://appassets.androidplatform.net/media/ov_musik_123.mp3"))
+    assertTrue(AudioLibraryManager.isLocalAppAssetUrl("blob:https://appassets.androidplatform.net/uuid"))
+    assertTrue(AudioLibraryManager.isLocalAppAssetUrl("content://media/external/file/42"))
+    assertFalse(AudioLibraryManager.isLocalAppAssetUrl("https://cdn.freesound.org/previews/351/351256.mp3"))
+  }
+
+  @Test
+  fun stickerLibraryManager_notoHelpersAndImageDetection() {
+    assertEquals("1f600", StickerLibraryManager.normalizeNotoCodepoint("1F600"))
+    assertEquals("1f44b_1f3fb", StickerLibraryManager.normalizeNotoCodepoint("1f44b-1f3fb"))
+    assertEquals("😀", StickerLibraryManager.codepointToEmoji("1f600"))
+    assertEquals("noto_id-abc_12", StickerLibraryManager.sanitizeStickerId("noto/id-abc!12"))
+    assertEquals("Happy Face", StickerLibraryManager.formatLabelFromTagsOrName("happy_face", null))
+
+    val webpHeader = byteArrayOf(
+      'R'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), 'F'.code.toByte(),
+      0, 0, 0, 0,
+      'W'.code.toByte(), 'E'.code.toByte(), 'B'.code.toByte(), 'P'.code.toByte()
+    )
+    assertEquals("webp" to "image/webp", StickerLibraryManager.detectImageFormatFromBytes(webpHeader, 12))
+
+    val gifHeader = "GIF89a......".toByteArray()
+    assertEquals("gif" to "image/gif", StickerLibraryManager.detectImageFormatFromBytes(gifHeader, gifHeader.size))
+
+    val pngHeader = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+    assertEquals("png" to "image/png", StickerLibraryManager.detectImageFormatFromBytes(pngHeader, pngHeader.size))
+
+    val htmlGarbage = "<!DOCTYPE html>".toByteArray()
+    assertNull(StickerLibraryManager.detectImageFormatFromBytes(htmlGarbage, htmlGarbage.size))
+  }
 }

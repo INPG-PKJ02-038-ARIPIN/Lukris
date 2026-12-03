@@ -36,6 +36,8 @@ import {
   normalizeHexColor
 } from '../utils/math.js';
 import { captureHorizontalScrollState, restoreHorizontalScrollState } from '../utils/scrollPreserver.js';
+import { formatAudioDurationClock } from '../engine/openverseAudio.js';
+import { formatNotoCategoryLabel } from '../engine/stickerLibrary.js';
 
 const LANDSCAPE_FILTER_SRC = './img/filter_landscape.jpg';
 
@@ -61,8 +63,12 @@ export class PanelsUI {
     this.activeAnimTab = 'in';
     this.presetDurByTab = { in: 24, out: 24, combo: 24 };
     this.activeTransSide = 'in';
-    this.activeAudioHubTab = 'sfx';
+    this.activeAudioHubTab = 'music';
+    this.activeMusicSubTab = 'browse';
+    this.activeDownloadedCat = 'musik';
+    this.activeEffectSubTab = 'online';
     this.activeEffectCat = 'all';
+    this.stickerModeTab = 'noto';
     this.activeFilterCat = 'all';
     this.activeMediaCat = 'all';
     this.activeSfxCat = 'all';
@@ -6117,50 +6123,527 @@ export class PanelsUI {
     this.bindLiveRange(body.querySelector('#mskY'), body.querySelector('#lblMskY'), mask, 'offsetY', (v) => v.toFixed(2));
   }
 
+  ensureInitialStickersLoaded() {
+    const stk = this.app?.stickerLibrary;
+    if (!stk) return;
+    const activeTab = (this.stickerModeTab === 'gif' || this.stickerModeTab === 'static')
+      ? this.stickerModeTab
+      : 'noto';
+    if (activeTab === 'noto') {
+      if (!stk.noto.loaded && !stk.noto.loading && !stk.noto.error) {
+        stk.ensureNotoLoaded(false);
+      }
+    } else if (activeTab === 'gif') {
+      if (stk.gif.items.length === 0 && !stk.gif.loading && !stk.gif.error) {
+        stk.searchOpenverseGifs(stk.gif.query || '', { page: 1 });
+      }
+    }
+  }
+
   renderStickersPanel() {
     const body = document.getElementById('stickersBody');
     if (!body) return;
+    const prevActive = document.activeElement;
+    const preservedFocus = (prevActive && body.contains(prevActive) && (prevActive.id === 'inpNotoStickerQuery' || prevActive.id === 'inpGifStickerQuery'))
+      ? { id: prevActive.id, start: prevActive.selectionStart, end: prevActive.selectionEnd }
+      : null;
+
+    const stk = this.app?.stickerLibrary;
+    const activeTab = (this.stickerModeTab === 'gif' || this.stickerModeTab === 'static')
+      ? this.stickerModeTab
+      : 'noto';
+
+    const notoState = stk?.noto || { items: [], categories: [], query: '', category: 'all', visibleLimit: 36, loading: false, error: '', loaded: false };
+    const gifState = stk?.gif || { items: [], query: '', loading: false, error: '', hasMore: false, page: 1 };
+
+    let contentHtml = '';
+    if (activeTab === 'noto') {
+      const filteredNoto = stk ? stk.getFilteredNotoItems() : [];
+      const visibleNoto = filteredNoto.slice(0, notoState.visibleLimit || 36);
+      const cats = ['all', ...(Array.isArray(notoState.categories) ? notoState.categories : [])];
+
+      contentHtml = `
+        <form id="frmNotoStickerSearch" class="d-flex align-items-center gap-1 mb-2">
+          <div class="input-group input-group-sm flex-grow-1">
+            <span class="input-group-text"><i class="bi bi-search"></i></span>
+            <input id="inpNotoStickerQuery" type="search" class="form-control form-control-sm" placeholder="Cari emoji gerak (happy, love, fire)..." value="${this.esc(notoState.query || '')}" />
+          </div>
+          ${notoState.query ? `<button id="btnClearNotoQuery" type="button" class="btn btn-sm btn-outline-secondary px-2 flex-shrink-0" aria-label="Hapus pencarian"><i class="bi bi-x-lg"></i></button>` : ''}
+        </form>
+        ${cats.length > 1 ? `
+          <div class="mf-cat-scroll pb-1 mb-2" data-scroll-key="stk_noto_cats">
+            ${cats.map((c) => `
+              <button type="button" class="mf-media-filter-chip ${String(notoState.category || 'all').toLowerCase() === String(c).toLowerCase() ? 'is-active' : ''}" data-noto-cat="${this.esc(c)}">
+                ${this.esc(formatNotoCategoryLabel(c))}
+              </button>
+            `).join('')}
+          </div>
+        ` : ''}
+        ${notoState.loading && notoState.items.length === 0 ? `
+          <div class="text-center py-4 small text-info">
+            <span class="spinner-border spinner-border-sm me-2"></span>Memuat emoji gerak...
+          </div>
+        ` : notoState.error && notoState.items.length === 0 ? `
+          <div class="text-center py-3 small text-warning">
+            <div class="mb-2">${this.esc(notoState.error)}</div>
+            <button id="btnRetryNotoStickers" type="button" class="btn btn-xs btn-outline-info">Coba Lagi</button>
+          </div>
+        ` : visibleNoto.length === 0 ? `
+          <div class="text-center py-3 small text-secondary">Tidak ada emoji gerak yang cocok.</div>
+        ` : `
+          <div class="mf-sticker-grid-4">
+            ${visibleNoto.map((item) => {
+              const isDl = Boolean(stk?.isDownloading(item.id));
+              return `
+                <button type="button" class="mf-sticker-anim-tile ${isDl ? 'is-downloading' : ''}" data-add-noto-sticker="${this.esc(item.id)}" aria-label="${this.esc(item.name)}">
+                  <div class="mf-sticker-anim-stage">
+                    <img class="mf-animated-sticker-img" src="${this.esc(item.webpUrl)}" data-fallback-src="${this.esc(item.gifUrl)}" data-emoji-char="${this.esc(item.emoji || '✨')}" alt="${this.esc(item.name)}" loading="eager" decoding="async" />
+                    ${isDl ? `<div class="mf-sticker-dl-overlay"><span class="spinner-border spinner-border-sm"></span></div>` : ''}
+                  </div>
+                  <div class="mf-sticker-tile-label">${this.esc(item.name)}</div>
+                </button>
+              `;
+            }).join('')}
+          </div>
+          ${filteredNoto.length > visibleNoto.length ? `
+            <div class="text-center mt-2">
+              <button id="btnNotoLoadMore" type="button" class="btn btn-xs btn-outline-info px-3 py-1">
+                Tampilkan Lebih Banyak (${visibleNoto.length}/${filteredNoto.length})
+              </button>
+            </div>
+          ` : ''}
+        `}
+      `;
+    } else if (activeTab === 'gif') {
+      const gifChips = [
+        { q: '', label: 'Populer' },
+        { q: 'sparkle', label: 'Sparkle' },
+        { q: 'fire', label: 'Fire' },
+        { q: 'heart', label: 'Heart' },
+        { q: 'reaction', label: 'Reaction' },
+        { q: 'arrow', label: 'Arrow' },
+        { q: 'cute', label: 'Cute' }
+      ];
+      contentHtml = `
+        <form id="frmGifStickerSearch" class="d-flex align-items-center gap-1 mb-2">
+          <div class="input-group input-group-sm flex-grow-1">
+            <span class="input-group-text"><i class="bi bi-search"></i></span>
+            <input id="inpGifStickerQuery" type="search" class="form-control form-control-sm" placeholder="Cari stiker GIF (sparkle, fire, cute)..." value="${this.esc(gifState.query || '')}" />
+          </div>
+          <button type="submit" class="btn btn-sm mf-btn-accent fw-semibold px-3 flex-shrink-0">Cari</button>
+        </form>
+        <div class="mf-cat-scroll pb-1 mb-2" data-scroll-key="stk_gif_tags">
+          ${gifChips.map((c) => `
+            <button type="button" class="mf-media-filter-chip ${String(gifState.query || '').toLowerCase() === c.q ? 'is-active' : ''}" data-gif-quick-q="${this.esc(c.q)}">
+              ${this.esc(c.label)}
+            </button>
+          `).join('')}
+        </div>
+        ${gifState.loading && gifState.items.length === 0 ? `
+          <div class="text-center py-4 small text-info">
+            <span class="spinner-border spinner-border-sm me-2"></span>Memuat stiker GIF...
+          </div>
+        ` : gifState.error && gifState.items.length === 0 ? `
+          <div class="text-center py-3 small text-warning">
+            <div class="mb-2">${this.esc(gifState.error)}</div>
+            <button id="btnRetryGifStickers" type="button" class="btn btn-xs btn-outline-info">Coba Lagi</button>
+          </div>
+        ` : gifState.items.length === 0 ? `
+          <div class="text-center py-3 small text-secondary">Belum ada stiker GIF ditemukan.</div>
+        ` : `
+          <div class="mf-sticker-grid-4">
+            ${gifState.items.map((item) => {
+              const isDl = Boolean(stk?.isDownloading(item.id));
+              return `
+                <button type="button" class="mf-sticker-anim-tile ${isDl ? 'is-downloading' : ''}" data-add-gif-sticker="${this.esc(item.id)}" aria-label="${this.esc(item.name)}">
+                  <div class="mf-sticker-anim-stage">
+                    <img class="mf-animated-sticker-img is-gif-cover" src="${this.esc(item.url)}" data-fallback-src="${this.esc(item.thumbnail || item.url)}" alt="${this.esc(item.name)}" loading="eager" decoding="async" />
+                    ${isDl ? `<div class="mf-sticker-dl-overlay"><span class="spinner-border spinner-border-sm"></span></div>` : ''}
+                  </div>
+                  <div class="mf-sticker-tile-label">${this.esc(item.name)}</div>
+                </button>
+              `;
+            }).join('')}
+          </div>
+          ${gifState.hasMore ? `
+            <div class="text-center mt-2">
+              <button id="btnGifLoadMore" type="button" class="btn btn-xs btn-outline-info px-3 py-1" ${gifState.loading ? 'disabled' : ''}>
+                ${gifState.loading ? 'Memuat...' : 'Muat Lebih Banyak'}
+              </button>
+            </div>
+          ` : ''}
+        `}
+      `;
+    } else {
+      contentHtml = `
+        <div class="mf-sticker-grid-4">
+          ${STICKER_PACK.map((s) => `
+            <div role="button" tabindex="0" class="mf-preview-tile" data-add-sticker="${s.id}" aria-label="${this.esc(s.label)}">
+              <div class="mf-tile-stage">
+                ${s.badge
+                  ? `<span class="badge bg-dark border border-danger text-white px-2 py-1">🔴 ${s.badge}</span>`
+                  : `<span class="mf-sticker-box">${s.emoji}</span>`}
+                ${this._renderTileOverlaysHtml('sticker', s.id, { isPro: s.isPro })}
+              </div>
+              ${this._renderCardMetaHtml(s.categoryLabel || 'Sticker', s.label)}
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+
     this.setBodyHtmlPreservingScroll(body, `
       <div class="d-flex justify-content-between align-items-center gap-2 mb-2">
-        <span class="small fw-semibold text-info"><i class="bi bi-emoji-smile me-1"></i>Stickers &amp; Badges</span>
-        <button id="btnStkOpenDraw" type="button" class="btn btn-sm btn-outline-warning flex-shrink-0"><i class="bi bi-brush me-1"></i>Draw Doodle</button>
+        <div class="d-flex flex-nowrap align-items-center gap-1 overflow-x-auto mf-hscroll-tabs" data-scroll-key="stk_main_tabs">
+          <button type="button" class="mf-media-filter-chip flex-shrink-0 ${activeTab === 'noto' ? 'is-active' : ''}" data-sticker-tab="noto">
+            <i class="bi bi-emoji-laughing me-1"></i>Emoji Gerak
+          </button>
+          <button type="button" class="mf-media-filter-chip flex-shrink-0 ${activeTab === 'gif' ? 'is-active' : ''}" data-sticker-tab="gif">
+            <i class="bi bi-filetype-gif me-1"></i>Stiker GIF
+          </button>
+          <button type="button" class="mf-media-filter-chip flex-shrink-0 ${activeTab === 'static' ? 'is-active' : ''}" data-sticker-tab="static">
+            <i class="bi bi-stars me-1"></i>Stiker &amp; Doodle
+          </button>
+        </div>
+        <button id="btnStkOpenDraw" type="button" class="btn btn-xs btn-outline-warning flex-shrink-0 px-2 py-1"><i class="bi bi-brush me-1"></i>Doodle</button>
       </div>
-      <div class="mf-tile-grid">
-        ${STICKER_PACK.map((s) => `
-          <div role="button" tabindex="0" class="mf-preview-tile" data-add-sticker="${s.id}" aria-label="${this.esc(s.label)}">
-            <div class="mf-tile-stage">
-              ${s.badge
-                ? `<span class="badge bg-dark border border-danger text-white px-2 py-1">🔴 ${s.badge}</span>`
-                : `<span class="mf-sticker-box">${s.emoji}</span>`}
-              ${this._renderTileOverlaysHtml('sticker', s.id, { isPro: s.isPro })}
-            </div>
-            ${this._renderCardMetaHtml(s.categoryLabel || 'Sticker', s.label)}
-          </div>
-        `).join('')}
-      </div>
+      ${contentHtml}
     `);
+
+    if (preservedFocus) {
+      const targetInp = body.querySelector(`#${preservedFocus.id}`);
+      if (targetInp) {
+        targetInp.focus();
+        try {
+          if (typeof preservedFocus.start === 'number') {
+            targetInp.setSelectionRange(preservedFocus.start, preservedFocus.end ?? preservedFocus.start);
+          }
+        } catch {}
+      }
+    }
+
+    body.querySelectorAll('img.mf-animated-sticker-img').forEach((imgEl) => {
+      imgEl.addEventListener('error', () => {
+        const fb = imgEl.dataset.fallbackSrc;
+        if (fb && !imgEl.dataset.triedFallback) {
+          imgEl.dataset.triedFallback = '1';
+          imgEl.src = fb;
+          return;
+        }
+        const emojiChar = imgEl.dataset.emojiChar;
+        if (emojiChar && imgEl.parentElement) {
+          imgEl.style.display = 'none';
+          if (!imgEl.parentElement.querySelector('.mf-sticker-fallback-emoji')) {
+            const span = document.createElement('span');
+            span.className = 'mf-sticker-fallback-emoji';
+            span.textContent = emojiChar;
+            imgEl.parentElement.appendChild(span);
+          }
+        }
+      });
+    });
+
+    body.querySelectorAll('[data-sticker-tab]').forEach((btn) => {
+      btn.onclick = () => {
+        const nextTab = btn.dataset.stickerTab || 'noto';
+        if (this.stickerModeTab !== nextTab) {
+          this.stickerModeTab = nextTab;
+          this.renderStickersPanel();
+          this.ensureInitialStickersLoaded();
+        }
+      };
+    });
 
     body.querySelector('#btnStkOpenDraw')?.addEventListener('click', () => {
       this.app.hideOpenSheets();
       this.app.openDrawModal();
     });
-    this._bindFavoriteButtons(body);
-    body.querySelectorAll('[data-add-sticker]').forEach((btn) => {
-      btn.onclick = (e) => {
-        if (e.target.closest('.mf-tile-fav-btn')) return;
-        const sticker = STICKER_PACK.find((s) => s.id === btn.dataset.addSticker);
-        if (sticker) this.app.insertSticker(sticker);
-      };
-    });
+
+    if (activeTab === 'noto' && stk) {
+      const notoInput = body.querySelector('#inpNotoStickerQuery');
+      body.querySelector('#frmNotoStickerSearch')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        stk.noto.query = (notoInput?.value || '').trim();
+        stk.noto.visibleLimit = 36;
+        this.renderStickersPanel();
+      });
+      notoInput?.addEventListener('input', () => {
+        stk.noto.query = notoInput.value;
+        stk.noto.visibleLimit = 36;
+        this.renderStickersPanel();
+      });
+      body.querySelector('#btnClearNotoQuery')?.addEventListener('click', () => {
+        stk.noto.query = '';
+        stk.noto.visibleLimit = 36;
+        this.renderStickersPanel();
+      });
+      body.querySelectorAll('[data-noto-cat]').forEach((btn) => {
+        btn.onclick = () => {
+          stk.noto.category = btn.dataset.notoCat || 'all';
+          stk.noto.visibleLimit = 36;
+          this.renderStickersPanel();
+        };
+      });
+      body.querySelector('#btnRetryNotoStickers')?.addEventListener('click', () => {
+        stk.noto.error = '';
+        stk.ensureNotoLoaded(true);
+      });
+      body.querySelector('#btnNotoLoadMore')?.addEventListener('click', () => {
+        stk.noto.visibleLimit = (stk.noto.visibleLimit || 36) + 36;
+        this.renderStickersPanel();
+      });
+      body.querySelectorAll('[data-add-noto-sticker]').forEach((btn) => {
+        btn.onclick = () => {
+          const item = stk.noto.items.find((x) => x.id === btn.dataset.addNotoSticker);
+          if (item) this.app.insertAnimatedSticker(item);
+        };
+      });
+    } else if (activeTab === 'gif' && stk) {
+      const gifInput = body.querySelector('#inpGifStickerQuery');
+      body.querySelector('#frmGifStickerSearch')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        stk.searchOpenverseGifs((gifInput?.value || '').trim(), { page: 1 });
+      });
+      body.querySelectorAll('[data-gif-quick-q]').forEach((btn) => {
+        btn.onclick = () => {
+          stk.searchOpenverseGifs(btn.dataset.gifQuickQ || '', { page: 1 });
+        };
+      });
+      body.querySelector('#btnRetryGifStickers')?.addEventListener('click', () => {
+        stk.searchOpenverseGifs(stk.gif.query || '', { page: 1 });
+      });
+      body.querySelector('#btnGifLoadMore')?.addEventListener('click', () => {
+        stk.searchOpenverseGifs(stk.gif.query || '', { page: (stk.gif.page || 1) + 1, append: true });
+      });
+      body.querySelectorAll('[data-add-gif-sticker]').forEach((btn) => {
+        btn.onclick = () => {
+          const item = stk.gif.items.find((x) => x.id === btn.dataset.addGifSticker);
+          if (item) this.app.insertAnimatedSticker(item);
+        };
+      });
+    } else {
+      this._bindFavoriteButtons(body);
+      body.querySelectorAll('[data-add-sticker]').forEach((btn) => {
+        btn.onclick = (e) => {
+          if (e.target.closest('.mf-tile-fav-btn')) return;
+          const sticker = STICKER_PACK.find((s) => s.id === btn.dataset.addSticker);
+          if (sticker) this.app.insertSticker(sticker);
+        };
+      });
+    }
+  }
+
+  ensureInitialOpenverseAudioLoaded() {
+    const ov = this.app?.openverseAudio;
+    if (!ov) return;
+    if (this.activeAudioHubTab === 'music' && this.activeMusicSubTab === 'browse') {
+      const catState = ov.catalog.musik;
+      if (catState.items.length === 0 && !catState.loading && !catState.error) {
+        ov.search('musik', catState.query || '', { page: 1 });
+      }
+    } else if (this.activeAudioHubTab === 'sfx' && this.activeEffectSubTab === 'online') {
+      const catState = ov.catalog.effect;
+      if (catState.items.length === 0 && !catState.loading && !catState.error) {
+        ov.search('effect', catState.query || '', { page: 1 });
+      }
+    }
+  }
+
+  _applyAudioMarquee(container) {
+    if (!container || typeof requestAnimationFrame !== 'function') return;
+    const measure = () => {
+      container.querySelectorAll('.mf-ov-marquee-viewport').forEach((vp) => {
+        const txt = vp.querySelector('.mf-ov-marquee-text');
+        if (!txt) return;
+        const wrapW = vp.clientWidth || 0;
+        const textW = txt.scrollWidth || 0;
+        const overflow = textW - wrapW;
+        if (wrapW > 0 && overflow > 2) {
+          const shift = Math.ceil(overflow + 6);
+          const durSec = Math.max(5.5, Math.min(16, (shift + 45) / 28)).toFixed(2);
+          txt.style.setProperty('--mf-marquee-dist', `-${shift}px`);
+          txt.style.setProperty('--mf-marquee-dur', `${durSec}s`);
+          txt.classList.add('is-marquee');
+        } else {
+          txt.classList.remove('is-marquee');
+          txt.style.removeProperty('--mf-marquee-dist');
+        }
+      });
+    };
+    requestAnimationFrame(measure);
+    setTimeout(measure, 220);
+    const sheetEl = document.getElementById('sheetAudioTools');
+    if (sheetEl && !sheetEl.dataset.marqueeBound) {
+      sheetEl.dataset.marqueeBound = '1';
+      sheetEl.addEventListener('shown.bs.offcanvas', () => measure());
+    }
+  }
+
+  _renderOpenverseTrackListHtml(ov, catKey, items, { emptyText = 'Belum ada hasil audio.' } = {}) {
+    if (!Array.isArray(items) || items.length === 0) {
+      return `<div class="text-center text-secondary small py-3">${this.esc(emptyText)}</div>`;
+    }
+    return `
+      <div class="d-flex flex-column gap-2">
+        ${items.map((track, idx) => {
+          const trackKey = ov.getTrackKey(track, catKey);
+          const isDl = ov.isDownloading(trackKey);
+          const dlPct = ov.getDownloadProgress(trackKey);
+          const isPlaying = ov.playingKey === trackKey;
+          const isSaved = Boolean(track.downloaded);
+          const durText = track.durationMs > 0 ? formatAudioDurationClock(track.durationMs) : '--:--';
+          const licText = track.license || 'CC';
+          const creatorText = track.creator || 'Audio Creator';
+          const subMeta = [
+            durText,
+            licText,
+            track.tagsText || creatorText
+          ].filter(Boolean).join(' · ');
+
+          return `
+            <div class="mf-sfx-tile mf-ov-track-card ${isPlaying ? 'is-playing' : ''}">
+              <div class="mf-ov-track-meta">
+                <div class="mf-sfx-tile-title d-flex align-items-center gap-1">
+                  <i class="bi ${catKey === 'effect' ? 'bi-soundwave text-info' : 'bi-music-note-beamed text-warning'} flex-shrink-0"></i>
+                  <div class="mf-ov-marquee-viewport">
+                    <span class="mf-ov-marquee-text">${this.esc(track.title || (catKey === 'effect' ? 'Sound Effect' : 'Musik'))}</span>
+                  </div>
+                </div>
+                <div class="mf-sfx-tile-dur d-flex align-items-center">
+                  <div class="mf-ov-marquee-viewport">
+                    <span class="mf-ov-marquee-text">${this.esc(subMeta)}</span>
+                  </div>
+                </div>
+                ${isDl ? `
+                  <div class="d-flex align-items-center gap-1 mt-1">
+                    <span class="spinner-border spinner-border-sm text-info flex-shrink-0" style="width:11px;height:11px;" aria-hidden="true"></span>
+                    <span class="text-info text-truncate" style="font-size:0.65rem;">Mengunduh ke ${catKey === 'effect' ? 'Effect' : 'Musik'}... ${dlPct ?? 0}%</span>
+                  </div>
+                ` : isSaved ? `
+                  <div class="mt-1 d-flex align-items-center gap-1">
+                    <span class="badge bg-success-subtle text-success" style="font-size:0.58rem;"><i class="bi bi-check-circle-fill me-1"></i>Tersimpan</span>
+                  </div>
+                ` : ''}
+              </div>
+              <div class="mf-ov-track-actions">
+                <button type="button" class="btn btn-xs ${isPlaying ? 'btn-warning text-dark' : 'btn-outline-light'} mf-sfx-act-btn" data-ov-play="${idx}" data-ov-cat="${catKey}" aria-label="${isPlaying ? 'Stop' : 'Unduh dan Putar'}" ${isDl ? 'disabled' : ''}>
+                  ${isDl
+                    ? '<span class="spinner-border spinner-border-sm" style="width:12px;height:12px;"></span>'
+                    : `<i class="bi ${isPlaying ? 'bi-stop-fill' : 'bi-play-fill'}"></i>`}
+                </button>
+                <button type="button" class="btn btn-xs mf-btn-accent mf-sfx-act-btn" data-ov-add="${idx}" data-ov-cat="${catKey}" aria-label="Tambah ke Timeline" ${isDl ? 'disabled' : ''}>
+                  <i class="bi bi-plus-lg"></i>
+                </button>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  _renderDownloadedAudioListHtml(ov, catKey) {
+    const dl = ov.downloaded || { musik: [], effect: [] };
+    const list = catKey === 'effect' ? (dl.effect || []) : (dl.musik || []);
+    const folderPath = catKey === 'effect'
+      ? (dl.effectFolder || 'Documents/Lukris/Audio/Effect')
+      : (dl.musikFolder || 'Documents/Lukris/Audio/Musik');
+
+    return `
+      <div class="d-flex align-items-center justify-content-between gap-2 mb-2 px-2 py-1 rounded border border-secondary-subtle mf-ov-folder-banner">
+        <span class="text-truncate small text-secondary" style="font-size:0.7rem;">
+          <i class="bi bi-folder2-open me-1 text-info"></i>${this.esc(folderPath)}
+        </span>
+        <button id="btnAudRefreshDownloaded" type="button" class="btn btn-xs btn-outline-info py-0 px-2 flex-shrink-0">
+          <i class="bi bi-arrow-clockwise me-1"></i>Segarkan
+        </button>
+      </div>
+      ${list.length === 0 ? `
+        <div class="text-center py-3 px-2 rounded border border-secondary-subtle mf-ov-empty-box">
+          <i class="bi bi-cloud-arrow-down fs-4 text-secondary d-block mb-1"></i>
+          <div class="small fw-semibold">Belum ada file ${catKey === 'effect' ? 'Effect' : 'Musik'} terunduh</div>
+          <div class="mf-helper-text">Klik tombol Play atau + pada tab ${catKey === 'effect' ? 'Effect' : 'Musik'} untuk mengunduh ke ${this.esc(folderPath)}.</div>
+        </div>
+      ` : `
+        <div class="d-flex flex-column gap-2">
+          ${list.map((item, idx) => {
+            const trackKey = ov.getTrackKey(item, catKey);
+            const isPlaying = ov.playingKey === trackKey;
+            const durText = item.durationMs > 0 ? formatAudioDurationClock(item.durationMs) : '--:--';
+            const sizeText = item.sizeBytes > 0 ? formatBytes(item.sizeBytes) : '';
+            const titleText = item.displayTitle || item.title || item.name || 'Audio';
+            const metaText = [durText, sizeText, item.license || 'LOCAL'].filter(Boolean).join(' · ');
+            return `
+              <div class="mf-sfx-tile mf-ov-track-card has-3-actions ${isPlaying ? 'is-playing' : ''}">
+                <div class="mf-ov-track-meta">
+                  <div class="mf-sfx-tile-title d-flex align-items-center gap-1">
+                    <i class="bi ${catKey === 'effect' ? 'bi-soundwave text-info' : 'bi-music-note-beamed text-warning'} flex-shrink-0"></i>
+                    <div class="mf-ov-marquee-viewport">
+                      <span class="mf-ov-marquee-text">${this.esc(titleText)}</span>
+                    </div>
+                  </div>
+                  <div class="mf-sfx-tile-dur d-flex align-items-center">
+                    <div class="mf-ov-marquee-viewport">
+                      <span class="mf-ov-marquee-text">${this.esc(metaText)}</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="mf-ov-track-actions">
+                  <button type="button" class="btn btn-xs ${isPlaying ? 'btn-warning text-dark' : 'btn-outline-light'} mf-sfx-act-btn" data-dl-play="${idx}" data-dl-cat="${catKey}" aria-label="${isPlaying ? 'Stop' : 'Putar'}">
+                    <i class="bi ${isPlaying ? 'bi-stop-fill' : 'bi-play-fill'}"></i>
+                  </button>
+                  <button type="button" class="btn btn-xs mf-btn-accent mf-sfx-act-btn" data-dl-add="${idx}" data-dl-cat="${catKey}" aria-label="Tambah ke Timeline">
+                    <i class="bi bi-plus-lg"></i>
+                  </button>
+                  <button type="button" class="btn btn-xs btn-outline-danger mf-sfx-act-btn" data-dl-del="${idx}" data-dl-cat="${catKey}" aria-label="Hapus Unduhan">
+                    <i class="bi bi-trash3"></i>
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `}
+    `;
   }
 
   renderAudioToolsPanel() {
     const body = document.getElementById('audioToolsBody');
     if (!body) return;
+    const prevActive = document.activeElement;
+    const preservedFocus = (prevActive && body.contains(prevActive) && (prevActive.id === 'inpOpenverseMusicQuery' || prevActive.id === 'inpOpenverseEffectQuery'))
+      ? { id: prevActive.id, start: prevActive.selectionStart, end: prevActive.selectionEnd }
+      : null;
     const vo = this.app.voiceoverState || { recording: false, elapsedSec: 0, statusText: 'Tap Mic to record voiceover at playhead' };
     const sel = this.app.getSelectedLayer();
     const canExtract = sel?.type === 'video' || this.app.project.layers.some((l) => l.type === 'video');
     const canBeatLayer = this.app.project.layers.find((l) => (l.id === sel?.id || true) && (l.type === 'audio' || l.type === 'video') && l.mediaId);
+    const ov = this.app.openverseAudio;
+    const dlCounts = {
+      musik: ov?.downloaded?.musik?.length || 0,
+      effect: ov?.downloaded?.effect?.length || 0
+    };
+    const totalDlCount = dlCounts.musik + dlCounts.effect;
+
+    const musicMoodChips = [
+      { q: 'ambient', label: 'Ambient' },
+      { q: 'cinematic', label: 'Cinematic' },
+      { q: 'lofi', label: 'Lo-Fi' },
+      { q: 'electronic', label: 'Electronic' },
+      { q: 'acoustic', label: 'Acoustic' },
+      { q: 'piano', label: 'Piano' },
+      { q: 'hip hop', label: 'Beat' }
+    ];
+    const effectTagChips = [
+      { q: 'whoosh', label: 'Whoosh' },
+      { q: 'impact', label: 'Impact' },
+      { q: 'rain', label: 'Rain' },
+      { q: 'click', label: 'UI Click' },
+      { q: 'explosion', label: 'Explosion' },
+      { q: 'nature', label: 'Nature' },
+      { q: 'bell', label: 'Bell' }
+    ];
+
     const sfxCats = [
       { id: 'all', label: 'All' },
       { id: 'trans', label: 'Transition' },
@@ -6172,36 +6655,152 @@ export class PanelsUI {
       ? SFX_PACK
       : SFX_PACK.filter((s) => s.cat === this.activeSfxCat);
 
-    this.setBodyHtmlPreservingScroll(body, `
-      <div class="d-flex flex-nowrap gap-1 overflow-x-auto mf-hscroll-tabs mb-2 pb-1" data-scroll-key="aud_hub_tabs">
-        <button type="button" class="mf-settings-tab-btn flex-shrink-0 ${this.activeAudioHubTab === 'sfx' ? 'is-active' : ''}" data-aud-tab="sfx">Sound Effects</button>
-        <button type="button" class="mf-settings-tab-btn flex-shrink-0 ${this.activeAudioHubTab === 'voiceover' ? 'is-active' : ''}" data-aud-tab="voiceover">Record Voiceover</button>
-        <button type="button" class="mf-settings-tab-btn flex-shrink-0 ${this.activeAudioHubTab === 'import' ? 'is-active' : ''}" data-aud-tab="import">Sounds &amp; Beats</button>
-      </div>
+    const musikState = ov?.catalog?.musik || { query: '', licenseFilter: 'all', items: [], loading: false, error: '', hasMore: false };
+    const effectState = ov?.catalog?.effect || { query: '', licenseFilter: 'all', items: [], loading: false, error: '', hasMore: false };
 
-      ${this.activeAudioHubTab === 'sfx' ? `
-        <div class="mf-cat-scroll mb-2 pb-1" data-scroll-key="aud_sfx_cats">
-          ${sfxCats.map((c) => `
-            <button type="button" class="mf-media-filter-chip ${this.activeSfxCat === c.id ? 'is-active' : ''}" data-sfx-cat="${c.id}">${c.label}</button>
-          `).join('')}
+    let tabBodyHtml = '';
+    if (this.activeAudioHubTab === 'music') {
+      tabBodyHtml = `
+        <div class="d-flex flex-nowrap align-items-center gap-1 overflow-x-auto mf-hscroll-tabs mb-2 pb-1" data-scroll-key="aud_music_subtabs">
+          <button type="button" class="mf-media-filter-chip flex-shrink-0 ${this.activeMusicSubTab === 'browse' ? 'is-active' : ''}" data-music-sub="browse">
+            <i class="bi bi-globe2 me-1"></i>Musik Online
+          </button>
+          <button type="button" class="mf-media-filter-chip flex-shrink-0 ${this.activeMusicSubTab === 'downloaded' ? 'is-active' : ''}" data-music-sub="downloaded">
+            <i class="bi bi-folder-check me-1"></i>Terdownload (${totalDlCount})
+          </button>
         </div>
-        <div class="row g-2">
-          ${visibleSfx.map((s) => `
-            <div class="col-12 col-sm-6 col-md-4">
-              <div class="mf-sfx-tile d-flex align-items-center justify-content-between gap-2">
-                <div class="min-w-0">
-                  <div class="mf-sfx-tile-title text-truncate"><i class="bi ${s.icon} me-1" style="color:${s.color};"></i>${s.label}</div>
+
+        ${this.activeMusicSubTab === 'downloaded' ? `
+          <div class="d-flex flex-nowrap align-items-center gap-1 mb-2">
+            <button type="button" class="mf-media-filter-chip ${this.activeDownloadedCat === 'musik' ? 'is-active' : ''}" data-dl-cat-tab="musik">
+              <i class="bi bi-music-note-beamed me-1"></i>Musik (${dlCounts.musik})
+            </button>
+            <button type="button" class="mf-media-filter-chip ${this.activeDownloadedCat === 'effect' ? 'is-active' : ''}" data-dl-cat-tab="effect">
+              <i class="bi bi-soundwave me-1"></i>Effect (${dlCounts.effect})
+            </button>
+          </div>
+          ${this._renderDownloadedAudioListHtml(ov, this.activeDownloadedCat)}
+        ` : `
+          <form id="frmOpenverseMusicSearch" class="d-flex align-items-center gap-1 mb-2">
+            <div class="input-group input-group-sm flex-grow-1">
+              <span class="input-group-text"><i class="bi bi-search"></i></span>
+              <input id="inpOpenverseMusicQuery" type="search" class="form-control form-control-sm" placeholder="Cari musik gratis (misal: cinematic, lofi)..." value="${this.esc(musikState.draftQuery ?? musikState.query ?? '')}" />
+            </div>
+            <button type="submit" class="btn btn-sm mf-btn-accent fw-semibold px-3 flex-shrink-0">Cari</button>
+          </form>
+          <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+            <div class="mf-cat-scroll flex-grow-1 pb-1" data-scroll-key="aud_music_moods">
+              ${musicMoodChips.map((c) => `
+                <button type="button" class="mf-media-filter-chip ${musikState.query.toLowerCase() === c.q ? 'is-active' : ''}" data-ov-quick-q="${c.q}" data-ov-quick-cat="musik">${c.label}</button>
+              `).join('')}
+            </div>
+            <button type="button" class="btn btn-xs ${musikState.licenseFilter === 'cc0' ? 'btn-success' : 'btn-outline-secondary'} flex-shrink-0 py-1 px-2" data-ov-cc0-toggle="musik" title="Filter hanya lisensi CC0 Public Domain">
+              CC0
+            </button>
+          </div>
+          ${musikState.loading && musikState.items.length === 0 ? `
+            <div class="text-center py-4 small text-info">
+              <span class="spinner-border spinner-border-sm me-2"></span>Memuat daftar musik...
+            </div>
+          ` : musikState.error && musikState.items.length === 0 ? `
+            <div class="text-center py-3 small text-warning">
+              <div class="mb-2">${this.esc(musikState.error)}</div>
+              <button id="btnRetryOvMusik" type="button" class="btn btn-xs btn-outline-info">Coba Lagi</button>
+            </div>
+          ` : `
+            ${this._renderOpenverseTrackListHtml(ov, 'musik', musikState.items, { emptyText: 'Ketik kata kunci musik di atas untuk mencari.' })}
+            ${musikState.hasMore ? `
+              <div class="text-center mt-2">
+                <button type="button" class="btn btn-xs btn-outline-info px-3 py-1" data-ov-more="musik" ${musikState.loading ? 'disabled' : ''}>
+                  ${musikState.loading ? 'Memuat...' : 'Muat Lebih Banyak'}
+                </button>
+              </div>
+            ` : ''}
+          `}
+        `}
+      `;
+    } else if (this.activeAudioHubTab === 'sfx') {
+      tabBodyHtml = `
+        <div class="d-flex flex-nowrap align-items-center justify-content-between gap-1 mb-2 pb-1">
+          <div class="d-flex flex-nowrap gap-1 overflow-x-auto mf-hscroll-tabs" data-scroll-key="aud_sfx_subtabs">
+            <button type="button" class="mf-media-filter-chip flex-shrink-0 ${this.activeEffectSubTab === 'online' ? 'is-active' : ''}" data-sfx-sub="online">
+              <i class="bi bi-cloud-download me-1"></i>Effect Online
+            </button>
+            <button type="button" class="mf-media-filter-chip flex-shrink-0 ${this.activeEffectSubTab === 'offline' ? 'is-active' : ''}" data-sfx-sub="offline">
+              <i class="bi bi-lightning-charge me-1"></i>SFX Bawaan (Offline)
+            </button>
+          </div>
+          <button id="btnJumpEffectDownloads" type="button" class="btn btn-xs btn-outline-info flex-shrink-0 py-1 px-2" title="Lihat daftar Effect yang sudah terunduh">
+            <i class="bi bi-folder-check me-1"></i>${dlCounts.effect}
+          </button>
+        </div>
+
+        ${this.activeEffectSubTab === 'online' ? `
+          <form id="frmOpenverseEffectSearch" class="d-flex align-items-center gap-1 mb-2">
+            <div class="input-group input-group-sm flex-grow-1">
+              <span class="input-group-text"><i class="bi bi-search"></i></span>
+              <input id="inpOpenverseEffectQuery" type="search" class="form-control form-control-sm" placeholder="Cari sound effect (whoosh, rain, impact)..." value="${this.esc(effectState.draftQuery ?? effectState.query ?? '')}" />
+            </div>
+            <button type="submit" class="btn btn-sm mf-btn-accent fw-semibold px-3 flex-shrink-0">Cari</button>
+          </form>
+          <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+            <div class="mf-cat-scroll flex-grow-1 pb-1" data-scroll-key="aud_effect_tags">
+              ${effectTagChips.map((c) => `
+                <button type="button" class="mf-media-filter-chip ${effectState.query.toLowerCase() === c.q ? 'is-active' : ''}" data-ov-quick-q="${c.q}" data-ov-quick-cat="effect">${c.label}</button>
+              `).join('')}
+            </div>
+            <button type="button" class="btn btn-xs ${effectState.licenseFilter === 'cc0' ? 'btn-success' : 'btn-outline-secondary'} flex-shrink-0 py-1 px-2" data-ov-cc0-toggle="effect" title="Filter hanya lisensi CC0 Public Domain">
+              CC0
+            </button>
+          </div>
+          ${effectState.loading && effectState.items.length === 0 ? `
+            <div class="text-center py-4 small text-info">
+              <span class="spinner-border spinner-border-sm me-2"></span>Memuat daftar sound effect...
+            </div>
+          ` : effectState.error && effectState.items.length === 0 ? `
+            <div class="text-center py-3 small text-warning">
+              <div class="mb-2">${this.esc(effectState.error)}</div>
+              <button id="btnRetryOvEffect" type="button" class="btn btn-xs btn-outline-info">Coba Lagi</button>
+            </div>
+          ` : `
+            ${this._renderOpenverseTrackListHtml(ov, 'effect', effectState.items, { emptyText: 'Ketik kata kunci efek suara di atas untuk mencari.' })}
+            ${effectState.hasMore ? `
+              <div class="text-center mt-2">
+                <button type="button" class="btn btn-xs btn-outline-info px-3 py-1" data-ov-more="effect" ${effectState.loading ? 'disabled' : ''}>
+                  ${effectState.loading ? 'Memuat...' : 'Muat Lebih Banyak'}
+                </button>
+              </div>
+            ` : ''}
+          `}
+        ` : `
+          <div class="mf-cat-scroll mb-2 pb-1" data-scroll-key="aud_sfx_cats">
+            ${sfxCats.map((c) => `
+              <button type="button" class="mf-media-filter-chip ${this.activeSfxCat === c.id ? 'is-active' : ''}" data-sfx-cat="${c.id}">${c.label}</button>
+            `).join('')}
+          </div>
+          <div class="d-flex flex-column gap-2">
+            ${visibleSfx.map((s) => `
+              <div class="mf-sfx-tile mf-ov-track-card">
+                <div class="mf-ov-track-meta">
+                  <div class="mf-sfx-tile-title d-flex align-items-center gap-1">
+                    <i class="bi ${s.icon} flex-shrink-0" style="color:${s.color};"></i>
+                    <div class="mf-ov-marquee-viewport">
+                      <span class="mf-ov-marquee-text">${this.esc(s.label)}</span>
+                    </div>
+                  </div>
                   <div class="mf-sfx-tile-dur">${(s.durMs / 1000).toFixed(2)}s WAV</div>
                 </div>
-                <div class="d-flex gap-1 flex-shrink-0">
+                <div class="mf-ov-track-actions">
                   <button type="button" class="btn btn-xs btn-outline-light mf-sfx-act-btn" data-sfx-play="${s.id}" aria-label="Preview SFX"><i class="bi bi-volume-up"></i></button>
                   <button type="button" class="btn btn-xs mf-btn-accent mf-sfx-act-btn" data-sfx-add="${s.id}" aria-label="Add SFX"><i class="bi bi-plus-lg"></i></button>
                 </div>
               </div>
-            </div>
-          `).join('')}
-        </div>
-      ` : this.activeAudioHubTab === 'voiceover' ? `
+            `).join('')}
+          </div>
+        `}
+      `;
+    } else if (this.activeAudioHubTab === 'voiceover') {
+      tabBodyHtml = `
         <div class="text-center py-2">
           <div class="small text-info mb-2 fw-semibold">${this.esc(vo.statusText)}</div>
           <button id="btnVoToggle" type="button" class="mf-vo-rec-btn ${vo.recording ? 'recording' : ''}" aria-label="Toggle Voiceover Recording">
@@ -6209,12 +6808,14 @@ export class PanelsUI {
           </button>
           <div class="mt-2 font-monospace small ${vo.recording ? 'text-danger fw-bold' : 'text-secondary'}">${vo.recording ? `REC 00:${String(vo.elapsedSec || 0).padStart(2, '0')}` : '44.1kHz WAV Mono'}</div>
         </div>
-      ` : `
+      `;
+    } else {
+      tabBodyHtml = `
         <div class="row g-2 py-2">
           <div class="col-12 col-sm-4">
             <button id="btnAudHubDevice" type="button" class="btn mf-audio-action-tile w-100 d-flex flex-column align-items-center justify-content-center gap-1">
-              <i class="bi bi-music-note-beamed fs-4 text-warning"></i>
-              <span class="small fw-semibold">Device Music</span>
+              <i class="bi bi-upload fs-4 text-warning"></i>
+              <span class="small fw-semibold">Upload dari Device</span>
               <span class="mf-helper-text">MP3, WAV, M4A</span>
             </button>
           </div>
@@ -6246,15 +6847,196 @@ export class PanelsUI {
             Clear (${this.app.project.beatMarkers?.length || 0})
           </button>
         </div>
-      `}
+      `;
+    }
+
+    this.setBodyHtmlPreservingScroll(body, `
+      <div class="d-flex flex-nowrap gap-1 overflow-x-auto mf-hscroll-tabs mb-2 pb-1" data-scroll-key="aud_hub_tabs">
+        <button type="button" class="mf-settings-tab-btn flex-shrink-0 ${this.activeAudioHubTab === 'music' ? 'is-active' : ''}" data-aud-tab="music">
+          <i class="bi bi-music-note-beamed me-1"></i>Musik
+        </button>
+        <button type="button" class="mf-settings-tab-btn flex-shrink-0 ${this.activeAudioHubTab === 'sfx' ? 'is-active' : ''}" data-aud-tab="sfx">
+          <i class="bi bi-soundwave me-1"></i>Effect
+        </button>
+        <button type="button" class="mf-settings-tab-btn flex-shrink-0 ${this.activeAudioHubTab === 'voiceover' ? 'is-active' : ''}" data-aud-tab="voiceover">
+          <i class="bi bi-mic-fill me-1"></i>Rekam
+        </button>
+        <button type="button" class="mf-settings-tab-btn flex-shrink-0 ${this.activeAudioHubTab === 'import' ? 'is-active' : ''}" data-aud-tab="import">
+          <i class="bi bi-upload me-1"></i>Upload dari Device
+        </button>
+      </div>
+
+      ${tabBodyHtml}
     `);
+
+    this._applyAudioMarquee(body);
 
     body.querySelectorAll('[data-aud-tab]').forEach((btn) => {
       btn.onclick = () => {
         this.activeAudioHubTab = btn.dataset.audTab;
+        if (this.activeAudioHubTab === 'music' && this.activeMusicSubTab === 'downloaded') {
+          ov?.refreshDownloadedList?.();
+        }
+        this.renderAudioToolsPanel();
+        this.ensureInitialOpenverseAudioLoaded();
+      };
+    });
+
+    body.querySelectorAll('[data-music-sub]').forEach((btn) => {
+      btn.onclick = () => {
+        this.activeMusicSubTab = btn.dataset.musicSub;
+        if (this.activeMusicSubTab === 'downloaded') ov?.refreshDownloadedList?.();
+        this.renderAudioToolsPanel();
+        this.ensureInitialOpenverseAudioLoaded();
+      };
+    });
+
+    body.querySelectorAll('[data-dl-cat-tab]').forEach((btn) => {
+      btn.onclick = () => {
+        this.activeDownloadedCat = btn.dataset.dlCatTab;
+        ov?.refreshDownloadedList?.();
         this.renderAudioToolsPanel();
       };
     });
+
+    body.querySelectorAll('[data-sfx-sub]').forEach((btn) => {
+      btn.onclick = () => {
+        this.activeEffectSubTab = btn.dataset.sfxSub;
+        this.renderAudioToolsPanel();
+        this.ensureInitialOpenverseAudioLoaded();
+      };
+    });
+
+    body.querySelector('#btnJumpEffectDownloads')?.addEventListener('click', () => {
+      this.activeAudioHubTab = 'music';
+      this.activeMusicSubTab = 'downloaded';
+      this.activeDownloadedCat = 'effect';
+      ov?.refreshDownloadedList?.();
+      this.renderAudioToolsPanel();
+    });
+
+    body.querySelector('#btnAudRefreshDownloaded')?.addEventListener('click', () => {
+      ov?.refreshDownloadedList?.();
+      this.renderAudioToolsPanel();
+    });
+
+    if (preservedFocus) {
+      const nextInp = body.querySelector(`#${preservedFocus.id}`);
+      if (nextInp) {
+        nextInp.focus({ preventScroll: true });
+        try {
+          if (typeof preservedFocus.start === 'number' && typeof preservedFocus.end === 'number') {
+            nextInp.setSelectionRange(preservedFocus.start, preservedFocus.end);
+          }
+        } catch {}
+      }
+    }
+
+    body.querySelector('#inpOpenverseMusicQuery')?.addEventListener('input', (e) => {
+      if (ov?.catalog?.musik) ov.catalog.musik.draftQuery = e.target.value;
+    });
+
+    body.querySelector('#inpOpenverseEffectQuery')?.addEventListener('input', (e) => {
+      if (ov?.catalog?.effect) ov.catalog.effect.draftQuery = e.target.value;
+    });
+
+    body.querySelector('#frmOpenverseMusicSearch')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const q = body.querySelector('#inpOpenverseMusicQuery')?.value || '';
+      if (ov?.catalog?.musik) ov.catalog.musik.draftQuery = q;
+      ov?.search?.('musik', q, { page: 1 });
+    });
+
+    body.querySelector('#frmOpenverseEffectSearch')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const q = body.querySelector('#inpOpenverseEffectQuery')?.value || '';
+      if (ov?.catalog?.effect) ov.catalog.effect.draftQuery = q;
+      ov?.search?.('effect', q, { page: 1 });
+    });
+
+    body.querySelector('#btnRetryOvMusik')?.addEventListener('click', () => {
+      ov?.search?.('musik', ov.catalog.musik.query || '', { page: 1 });
+    });
+
+    body.querySelector('#btnRetryOvEffect')?.addEventListener('click', () => {
+      ov?.search?.('effect', ov.catalog.effect.query || '', { page: 1 });
+    });
+
+    body.querySelectorAll('[data-ov-quick-q]').forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.ovQuickCat;
+        const q = btn.dataset.ovQuickQ;
+        if (ov?.catalog?.[cat]) ov.catalog[cat].draftQuery = q;
+        ov?.search?.(cat, q, { page: 1 });
+      };
+    });
+
+    body.querySelectorAll('[data-ov-cc0-toggle]').forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.ovCc0Toggle;
+        const cur = ov?.catalog?.[cat]?.licenseFilter || 'all';
+        const next = cur === 'cc0' ? 'all' : 'cc0';
+        ov?.search?.(cat, ov.catalog[cat]?.query || '', { page: 1, licenseFilter: next });
+      };
+    });
+
+    body.querySelectorAll('[data-ov-more]').forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.ovMore;
+        const st = ov?.catalog?.[cat];
+        if (!st || st.loading) return;
+        ov.search(cat, st.query, { page: (st.page || 1) + 1, append: true });
+      };
+    });
+
+    body.querySelectorAll('[data-ov-play]').forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.ovCat;
+        const idx = Number(btn.dataset.ovPlay);
+        const track = ov?.catalog?.[cat]?.items?.[idx];
+        if (track) ov.playTrack(track, cat);
+      };
+    });
+
+    body.querySelectorAll('[data-ov-add]').forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.ovCat;
+        const idx = Number(btn.dataset.ovAdd);
+        const track = ov?.catalog?.[cat]?.items?.[idx];
+        if (track) ov.addToTimeline(track, cat);
+      };
+    });
+
+    body.querySelectorAll('[data-dl-play]').forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.dlCat;
+        const idx = Number(btn.dataset.dlPlay);
+        const list = cat === 'effect' ? ov?.downloaded?.effect : ov?.downloaded?.musik;
+        const item = list?.[idx];
+        if (item) ov.playTrack(item, cat);
+      };
+    });
+
+    body.querySelectorAll('[data-dl-add]').forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.dlCat;
+        const idx = Number(btn.dataset.dlAdd);
+        const list = cat === 'effect' ? ov?.downloaded?.effect : ov?.downloaded?.musik;
+        const item = list?.[idx];
+        if (item) ov.addToTimeline(item, cat);
+      };
+    });
+
+    body.querySelectorAll('[data-dl-del]').forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.dlCat;
+        const idx = Number(btn.dataset.dlDel);
+        const list = cat === 'effect' ? ov?.downloaded?.effect : ov?.downloaded?.musik;
+        const item = list?.[idx];
+        if (item) ov.deleteDownloaded(item, cat);
+      };
+    });
+
     body.querySelectorAll('[data-sfx-cat]').forEach((btn) => {
       btn.onclick = () => {
         this.activeSfxCat = btn.dataset.sfxCat;

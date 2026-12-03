@@ -743,5 +743,85 @@ test('Auto-FPS matching preserves defaultFps 60 fallback in homeModule and wires
   assert.ok(appSrc.includes('this.project.settings.fpsLockedByUser = true'));
 });
 
+test('Downloaded audio items with appassets URLs bypass network fetch and CreditsPage lists audio API credits', async () => {
+  const { OpenverseAudioController } = await import('../src/main/assets/www/js/engine/openverseAudio.js');
+  const { renderCreditsPage } = await import('../src/main/assets/www/js/home/pages/CreditsPage.js');
+
+  const ctrl = new OpenverseAudioController({});
+  assert.equal(ctrl.catalog.musik.query, '');
+  assert.equal(ctrl.catalog.effect.query, '');
+
+  const localDownloadedItem = {
+    id: 'ov_musik_abc123',
+    openverseId: 'abc123',
+    title: 'Sample Beat',
+    folderPath: 'Documents/Lukris/Audio/Musik',
+    url: 'https://appassets.androidplatform.net/media/ov_musik_abc123.mp3',
+    downloaded: true
+  };
+  const dlRes = await ctrl.ensureTrackDownloaded(localDownloadedItem, 'musik');
+  assert.equal(dlRes.ok, true);
+  assert.equal(dlRes.alreadyDownloaded, true);
+  assert.equal(dlRes.mediaItem.id, 'ov_musik_abc123');
+
+  const el = { innerHTML: '' };
+  renderCreditsPage(el);
+  assert.ok(el.innerHTML.includes('Openverse Audio API'));
+  assert.ok(el.innerHTML.includes('Lots of Sounds'));
+
+  const studioCss = fs.readFileSync(path.resolve('app/src/main/assets/www/css/studio.css'), 'utf8');
+  const panelsSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/ui/panels.js'), 'utf8');
+  assert.ok(studioCss.includes('grid-template-columns: minmax(0, 1fr) 74px'));
+  assert.ok(studioCss.includes('@keyframes mfAudioMarquee'));
+  assert.ok(panelsSrc.includes('mf-ov-marquee-viewport'));
+  assert.ok(panelsSrc.includes('_applyAudioMarquee'));
+});
+
+test('Animated Stickers integrate Google Noto Animated Emoji + Openverse GIF with 4-per-row eager animation and WebP/GIF decode', async () => {
+  const { StickerLibraryController, formatNotoCategoryLabel } = await import('../src/main/assets/www/js/engine/stickerLibrary.js');
+  const { detectAnimatedImageMime } = await import('../src/main/assets/www/js/utils/gifDecoder.js');
+  const { renderCreditsPage } = await import('../src/main/assets/www/js/home/pages/CreditsPage.js');
+
+  const webpSig = Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+  const gifSig = Uint8Array.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0, 0, 0, 0, 0, 0]);
+  assert.equal(detectAnimatedImageMime(webpSig, ''), 'image/webp');
+  assert.equal(detectAnimatedImageMime(gifSig, ''), 'image/gif');
+  assert.equal(detectAnimatedImageMime(new Uint8Array(0), 'https://example.org/emoji.webp?v=1'), 'image/webp');
+
+  assert.equal(formatNotoCategoryLabel('smileys'), 'Emosi');
+
+  const stk = new StickerLibraryController({});
+  stk.noto.items = [
+    { id: 'noto_1f600', name: 'Grinning', category: 'smileys', categories: ['smileys'], tags: 'happy smile', emoji: '😀' },
+    { id: 'noto_1f525', name: 'Fire', category: 'travel_places', categories: ['travel_places'], tags: 'hot flame', emoji: '🔥' }
+  ];
+  stk.noto.category = 'smileys';
+  assert.equal(stk.getFilteredNotoItems().length, 1);
+  assert.equal(stk.getFilteredNotoItems()[0].id, 'noto_1f600');
+
+  stk.noto.category = 'all';
+  stk.noto.query = 'flame';
+  assert.equal(stk.getFilteredNotoItems().length, 1);
+  assert.equal(stk.getFilteredNotoItems()[0].id, 'noto_1f525');
+
+  const el = { innerHTML: '' };
+  renderCreditsPage(el);
+  assert.ok(el.innerHTML.includes('Google Noto Emoji Animation'));
+  assert.ok(el.innerHTML.includes('Openverse Images API'));
+
+  const studioCss = fs.readFileSync(path.resolve('app/src/main/assets/www/css/studio.css'), 'utf8');
+  const panelsSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/ui/panels.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/app.js'), 'utf8');
+
+  assert.ok(studioCss.includes('.mf-sticker-grid-4'));
+  assert.ok(studioCss.includes('grid-template-columns: repeat(4, minmax(0, 1fr))'));
+  assert.ok(panelsSrc.includes('loading="eager"'));
+  assert.ok(panelsSrc.includes('data-add-noto-sticker'));
+  assert.ok(panelsSrc.includes('data-add-gif-sticker'));
+  assert.ok(appSrc.includes('async insertAnimatedSticker('));
+  assert.ok(appSrc.includes('onStickerBridgeResult'));
+});
+
+
 
 

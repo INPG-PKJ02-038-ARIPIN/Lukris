@@ -723,7 +723,7 @@ class MotionFlowApp {
 
     const token = (this._coverTimelineRenderSeq = (this._coverTimelineRenderSeq || 0) + 1);
     const drawSnapshotToCoverCanvas = () => {
-      if (this.renderer?.fullNativeOffload && typeof window !== 'undefined' && window.AndroidBridge?.captureNativePreviewSnapshot) {
+      if ((this.renderer?.fullNativeOffload || this.renderer?.offloadBackground) && typeof window !== 'undefined' && window.AndroidBridge?.captureNativePreviewSnapshot) {
         const dataUrl = this.renderer.capturePreviewThumbnailDataUrl(480, 270);
         if (dataUrl) {
           const img = new Image();
@@ -2288,6 +2288,16 @@ class MotionFlowApp {
       }
       if (this.isNativeGpuPreviewActive && window.AndroidBridge?.renderNativePreviewScene) {
         const canUploadTextures = Boolean(window.AndroidBridge?.uploadNativeTexture);
+        if (canUploadTextures && window.AndroidBridge?.getNativeTextureEpoch) {
+          try {
+            const ep = Number(window.AndroidBridge.getNativeTextureEpoch() || 0);
+            if (ep > 0 && ep !== this._nativeTexEpoch) {
+              this._nativeTexEpoch = ep;
+              this._nativeTexTokens.clear();
+              this._lastNativeSceneJsonSent = '';
+            }
+          } catch {}
+        }
         const offload = this.renderer.buildNativeGpuScene(
           activeProject,
           activeFrame,
@@ -2783,7 +2793,21 @@ class MotionFlowApp {
             this._playAnchorPerfMs = now;
             this._playAnchorFrame = this.currentFrame;
           } else {
-            const targetFloat = (this._playAnchorFrame || 0) + (dtSinceAnchorMs * this.shuttleRate * projectFps) / 1000;
+            let targetFloat = (this._playAnchorFrame || 0) + (dtSinceAnchorMs * this.shuttleRate * projectFps) / 1000;
+            if (this.shuttleRate === 1) {
+              const audioFrame = this.audioEngine?.getAudiblePlaybackFrame?.(this.project, this.currentFrame);
+              if (audioFrame !== null && audioFrame !== undefined && Number.isFinite(audioFrame)) {
+                const driftMs = ((targetFloat - audioFrame) / projectFps) * 1000;
+                const inStartupWindow = (now - startPerfMs) < 480;
+                if (Math.abs(driftMs) > (inStartupWindow ? 18 : 30) && Math.abs(driftMs) < 420) {
+                  const gain = inStartupWindow ? 0.72 : 0.42;
+                  const correctedFloat = targetFloat - (targetFloat - audioFrame) * gain;
+                  this._playAnchorFrame = correctedFloat;
+                  this._playAnchorPerfMs = now;
+                  targetFloat = correctedFloat;
+                }
+              }
+            }
             const targetInt = this.shuttleRate >= 0
               ? Math.floor(targetFloat + 0.08)
               : Math.ceil(targetFloat - 0.08);
@@ -6386,6 +6410,7 @@ class MotionFlowApp {
       src.trackData = { sourceLayerId: src.id, anchorFrame, points: [] };
       this.panels.renderTrackerPanel();
 
+      let lastManualUiMs = 0;
       try {
         const result = await this.trackerEngine.trackLayer({
           project: this.project,
@@ -6407,16 +6432,20 @@ class MotionFlowApp {
             report(pct, this.trackerState.progressDetail);
             if (!src.trackData) src.trackData = { points: [] };
             src.trackData.points = [...(src.trackData.points || []).filter((p) => p.frame !== pt.frame), pt];
-            this.currentFrame = pt.frame;
-            this.timelineView.updatePlayhead(this.currentFrame, { autoScroll: true });
-            this.updateTransportLabels();
-            this.renderPreview();
-            const bar = document.querySelector('#trackerBody .progress-bar');
-            if (bar) bar.style.width = `${pct}%`;
-            const pctLbl = document.getElementById('trkPctLbl');
-            if (pctLbl) pctLbl.textContent = `${pct}%`;
-            const detLbl = document.getElementById('trkDetailLbl');
-            if (detLbl) detLbl.textContent = this.trackerState.progressDetail;
+            const now = Date.now();
+            if (now - lastManualUiMs >= 95 || pct >= 98) {
+              lastManualUiMs = now;
+              this.currentFrame = pt.frame;
+              this.timelineView.updatePlayhead(this.currentFrame, { autoScroll: true });
+              this.updateTransportLabels();
+              this.renderPreview();
+              const bar = document.querySelector('#trackerBody .progress-bar');
+              if (bar) bar.style.width = `${pct}%`;
+              const pctLbl = document.getElementById('trkPctLbl');
+              if (pctLbl) pctLbl.textContent = `${pct}%`;
+              const detLbl = document.getElementById('trkDetailLbl');
+              if (detLbl) detLbl.textContent = this.trackerState.progressDetail;
+            }
           }
         });
 
@@ -7199,6 +7228,8 @@ class MotionFlowApp {
 
   addEnvironmentLayerAndOpen(presetId = 'spheres') {
     const layer = TimelineEngine.createEnvironmentLayer(this.project, presetId, this.currentFrame);
+    this._lastNativeSceneJsonSent = '';
+    this.renderer?.invalidateNativeBakedChunk?.();
     this.mutateProject(() => {
       TimelineEngine.addLayer(this.project, layer);
       TimelineEngine.normalizeTrackZOrder(this.project);
@@ -7206,6 +7237,8 @@ class MotionFlowApp {
     });
     if (!this.viewport3D?.enabled) {
       this.setViewport3DEnabled(true);
+    } else {
+      this.renderPreview();
     }
     this.openSheet('sheetEnvironment');
     this.showToast(`Environment 3D (${layer.name}) ditambahkan`);
@@ -8795,6 +8828,40 @@ class MotionFlowApp {
       },
       onWaveformPeaksReady: (reqId, payload) => {
         this.audioEngine?.resolveNativeWaveformRequest?.(reqId, payload);
+      },
+      _filmstripRequests: new Map(),
+      requestVideoFilmstrip: (fileName, proxyFileName = '', maxFrames = 6) => {
+        if (!window.AndroidBridge?.extractVideoFilmstripAsync) {
+          return Promise.resolve([]);
+        }
+        return new Promise((resolve) => {
+          const reqId = `fs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const timer = setTimeout(() => {
+            if (window.__mfNative?._filmstripRequests?.has(reqId)) {
+              window.__mfNative._filmstripRequests.delete(reqId);
+              resolve([]);
+            }
+          }, 5500);
+          window.__mfNative._filmstripRequests.set(reqId, (payload) => {
+            clearTimeout(timer);
+            const tiles = payload?.ok && Array.isArray(payload.tiles) ? payload.tiles : [];
+            resolve(tiles);
+          });
+          try {
+            window.AndroidBridge.extractVideoFilmstripAsync(reqId, fileName || '', proxyFileName || '', maxFrames);
+          } catch {
+            clearTimeout(timer);
+            window.__mfNative._filmstripRequests.delete(reqId);
+            resolve([]);
+          }
+        });
+      },
+      onVideoFilmstripReady: (reqId, payload) => {
+        const cb = window.__mfNative?._filmstripRequests?.get?.(reqId);
+        if (cb) {
+          window.__mfNative._filmstripRequests.delete(reqId);
+          cb(payload);
+        }
       },
       onMediaImported: async (items) => {
         if (!Array.isArray(items) || items.length === 0) return;
@@ -11122,23 +11189,42 @@ class MotionFlowApp {
           let done = false;
           const finish = (meta) => { if (!done) { done = true; resolve(meta); } };
           vid.onloadeddata = () => {
-            let thumbUrl = '';
-            try {
-              const c = document.createElement('canvas');
-              c.width = 160;
-              c.height = Math.max(90, Math.round(160 * ((vid.videoHeight || 720) / Math.max(1, vid.videoWidth || 1280))));
-              c.getContext('2d')?.drawImage(vid, 0, 0, c.width, c.height);
-              thumbUrl = c.toDataURL('image/jpeg', 0.78);
-            } catch {}
-            finish({
-              width: vid.videoWidth || 1280,
-              height: vid.videoHeight || 720,
-              durationMs: Math.max(1000, Math.round((vid.duration || 5) * 1000)),
-              thumbUrl
-            });
+            const captureThumb = () => {
+              let thumbUrl = '';
+              try {
+                const c = document.createElement('canvas');
+                c.width = 160;
+                c.height = Math.max(90, Math.round(160 * ((vid.videoHeight || 720) / Math.max(1, vid.videoWidth || 1280))));
+                c.getContext('2d')?.drawImage(vid, 0, 0, c.width, c.height);
+                thumbUrl = c.toDataURL('image/jpeg', 0.78);
+              } catch {}
+              finish({
+                width: vid.videoWidth || 1280,
+                height: vid.videoHeight || 720,
+                durationMs: Math.max(1000, Math.round((vid.duration || 5) * 1000)),
+                thumbUrl
+              });
+            };
+            const dur = isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
+            const probeSec = dur > 0.35 ? Math.min(0.6, dur * 0.14) : 0;
+            if (probeSec > 0.05) {
+              const onSeek = () => {
+                vid.removeEventListener('seeked', onSeek);
+                captureThumb();
+              };
+              vid.addEventListener('seeked', onSeek, { once: true });
+              try {
+                vid.currentTime = probeSec;
+                setTimeout(onSeek, 350);
+              } catch {
+                captureThumb();
+              }
+            } else {
+              captureThumb();
+            }
           };
           vid.onerror = () => finish({ width: 1280, height: 720, durationMs: 5000, thumbUrl: '' });
-          setTimeout(() => finish({ width: 1280, height: 720, durationMs: 5000, thumbUrl: '' }), 2500);
+          setTimeout(() => finish({ width: 1280, height: 720, durationMs: 5000, thumbUrl: '' }), 2800);
           vid.src = url;
         } else {
           const aud = document.createElement('audio');

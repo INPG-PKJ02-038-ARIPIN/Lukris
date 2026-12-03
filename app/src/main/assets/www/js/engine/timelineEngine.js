@@ -174,15 +174,15 @@ export function computeDefaultEnvSpread(projW = 1280, projH = 720, isCelestial =
   const maxDim = Math.max(pw, ph);
   if (isCelestial) {
     return {
-      spreadX: Math.max(4200, Math.round(pw * 3.2)),
-      spreadY: Math.max(3600, Math.round(ph * 2.6)),
-      spreadZ: Math.max(4400, Math.round(maxDim * 3.2))
+      spreadX: Math.max(2400, Math.round(pw * 2.0)),
+      spreadY: Math.max(1800, Math.round(ph * 1.8)),
+      spreadZ: Math.max(2600, Math.round(maxDim * 2.0))
     };
   }
   return {
-    spreadX: Math.max(6800, Math.round(pw * 5.6)),
-    spreadY: Math.max(5400, Math.round(ph * 4.5)),
-    spreadZ: Math.max(7200, Math.round(maxDim * 5.6))
+    spreadX: Math.max(6800, Math.round(pw * 3.6)),
+    spreadY: Math.max(4400, Math.round(ph * 2.4)),
+    spreadZ: Math.max(7200, Math.round(maxDim * 3.8))
   };
 }
 
@@ -643,9 +643,10 @@ export const TimelineEngine = {
         const elapsed = isContinuousCelestial ? tNow : u * life;
         const rx = hash01(seed + cycle * 31, i, 3) - 0.5;
         const rz = hash01(seed + cycle * 43, i, 5) - 0.5;
-        const x0 = rx * spreadX * 0.65;
-        const y0 = -spreadY * (0.22 + 0.24 * hash01(seed + cycle * 13, i, 12));
-        const z0 = -Math.abs(spreadZ * 0.35) + rz * spreadZ * 0.25;
+        const sideSign = rx >= 0 ? 1 : -1;
+        const x0 = sideSign * Math.max(projW * 0.36, Math.abs(rx) * spreadX * 0.72);
+        const y0 = -Math.min(spreadY * 0.28, Math.max(220, projH * 0.44)) * (0.75 + 0.45 * hash01(seed + cycle * 13, i, 12));
+        const z0 = -Math.min(spreadZ * 0.32, Math.max(380, Math.max(projW, projH) * 0.55)) + rz * spreadZ * 0.22;
         const driftX = isContinuousCelestial ? Math.sin(tNow * Math.max(0.08, speed * 0.008) + phaseW) * (speed * 2.4) * pDirX : vxNow * elapsed;
         const driftY = isContinuousCelestial ? Math.sin(tNow * Math.max(0.08, speed * 0.008) + phaseW * 0.7) * (speed * 1.8) * pDirY : (vyNow * elapsed + 0.5 * gravity * elapsed * elapsed);
         const driftZ = isContinuousCelestial ? Math.cos(tNow * Math.max(0.07, speed * 0.006) + phaseW) * (speed * 2.0) * pDirZ : (pDirZ * speed * speedScale) * elapsed;
@@ -669,10 +670,17 @@ export const TimelineEngine = {
 
         vyNow = pDirY * speed * speedScale + gravity * 0.65;
         const vzNow = pDirZ * speed * speedScale;
-        px = wrapSigned(x0 + vxNow * tNow + curlX, effSpreadX);
-        const wrappedY = wrapSigned(y0 + vyNow * tNow + curlY, effSpreadY);
+        const rawX = x0 + vxNow * tNow + curlX;
+        const rawY = y0 + vyNow * tNow + curlY;
+        const rawZ = z0 + vzNow * tNow + curlZ;
+        const wxCycle = Math.floor((rawX + effSpreadX * 0.5) / effSpreadX);
+        const wyCycle = Math.floor((rawY + effSpreadY * 0.5) / effSpreadY);
+        const wzCycle = Math.floor((rawZ + effSpreadZ * 0.5) / effSpreadZ);
+        cycle = ((wxCycle * 73856093) ^ (wyCycle * 19349663) ^ (wzCycle * 83492791)) | 0;
+        px = wrapSigned(rawX, effSpreadX);
+        const wrappedY = wrapSigned(rawY, effSpreadY);
         py = wrappedY + yCloudOffset;
-        pz = wrapSigned(z0 + vzNow * tNow + curlZ, effSpreadZ);
+        pz = wrapSigned(rawZ, effSpreadZ);
 
         const edgeDistY = effSpreadY * 0.5 - Math.abs(wrappedY);
         const edgeMargin = Math.max(18, effSpreadY * 0.08);

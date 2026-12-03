@@ -14,9 +14,12 @@ import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -206,13 +209,7 @@ class MediaStorageHelper(private val context: Context) {
                 videoFps = probedFps
                 hasAudio = probedAudio
 
-                val frameBitmap = try {
-                    retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                        ?: retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                        ?: retriever.getFrameAtTime(-1L)
-                } catch (_: Exception) {
-                    null
-                }
+                val frameBitmap = extractRepresentativeVideoFrame(retriever, durationMs)
                 if (frameBitmap != null) {
                     val thumbName = "thumb_${id}.jpg"
                     val thumbFile = File(mediaDir, thumbName)
@@ -437,6 +434,137 @@ class MediaStorageHelper(private val context: Context) {
         }
 
         return normalizeVideoFps(rawFps) to detectedAudio
+    }
+
+    private fun isBitmapMostlyBlack(bmp: Bitmap): Boolean {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return true
+        val stepX = (w / 8).coerceAtLeast(1)
+        val stepY = (h / 8).coerceAtLeast(1)
+        var sumLuma = 0.0
+        var maxPeak = 0
+        var count = 0
+        var y = stepY / 2
+        while (y < h) {
+            var x = stepX / 2
+            while (x < w) {
+                val px = bmp.getPixel(x, y)
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                val luma = 0.299 * r + 0.587 * g + 0.114 * b
+                sumLuma += luma
+                val peak = maxOf(r, g, b)
+                if (peak > maxPeak) maxPeak = peak
+                count++
+                x += stepX
+            }
+            y += stepY
+        }
+        if (count == 0) return true
+        return (sumLuma / count) < 16.0 && maxPeak < 36
+    }
+
+    private fun extractRepresentativeVideoFrame(retriever: MediaMetadataRetriever, durationMs: Long): Bitmap? {
+        val durUs = (durationMs.coerceAtLeast(100L) * 1000L)
+        val probesUs = listOf(
+            0L,
+            minOf(1_200_000L, (durUs * 0.22).toLong()).coerceAtLeast(250_000L),
+            minOf(3_500_000L, (durUs * 0.45).toLong()).coerceAtLeast(500_000L)
+        ).distinct()
+        var fallbackBmp: Bitmap? = null
+        for (probeUs in probesUs) {
+            val candidate = try {
+                retriever.getFrameAtTime(probeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (!isBitmapMostlyBlack(candidate)) {
+                fallbackBmp?.let { try { it.recycle() } catch (_: Exception) {} }
+                return candidate
+            }
+            if (fallbackBmp == null) {
+                fallbackBmp = candidate
+            } else {
+                try { candidate.recycle() } catch (_: Exception) {}
+            }
+        }
+        if (fallbackBmp != null) return fallbackBmp
+        return try {
+            retriever.getFrameAtTime(-1L)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun extractVideoFilmstrip(fileName: String, proxyFileName: String?, maxFrames: Int = 6): JSONObject {
+        val cleanProxy = proxyFileName?.trim()?.takeIf { it.isNotEmpty() }?.let { File(it).name }
+        val cleanOrig = File(fileName).name
+        val sourceFile = listOfNotNull(
+            cleanProxy?.let { File(mediaDir, it) }?.takeIf { it.exists() && it.isFile && it.length() > 1024L },
+            File(mediaDir, cleanOrig).takeIf { it.exists() && it.isFile && it.length() > 0L }
+        ).firstOrNull() ?: return JSONObject().put("ok", false).put("error", "file_not_found")
+
+        val count = maxFrames.coerceIn(3, 8)
+        val retriever = MediaMetadataRetriever()
+        val tiles = JSONArray()
+        try {
+            retriever.setDataSource(sourceFile.absolutePath)
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 3000L
+            val durUs = (durationMs.coerceAtLeast(200L) * 1000L)
+            for (i in 0 until count) {
+                val baseTimeUs = ((durUs * (i + 0.5)) / count).toLong().coerceIn(0L, (durUs - 50_000L).coerceAtLeast(0L))
+                var bmp = try {
+                    retriever.getFrameAtTime(baseTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } catch (_: Exception) {
+                    null
+                }
+                if (i == 0 && (bmp == null || isBitmapMostlyBlack(bmp))) {
+                    val altUs = minOf(750_000L, (durUs * 0.14).toLong()).coerceAtLeast(180_000L)
+                    val altBmp = try {
+                        retriever.getFrameAtTime(altUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (altBmp != null) {
+                        if (!isBitmapMostlyBlack(altBmp) || bmp == null) {
+                            bmp?.let { try { it.recycle() } catch (_: Exception) {} }
+                            bmp = altBmp
+                        } else {
+                            try { altBmp.recycle() } catch (_: Exception) {}
+                        }
+                    }
+                }
+                if (bmp != null) {
+                    try {
+                        val scale = minOf(112f / bmp.width.coerceAtLeast(1), 68f / bmp.height.coerceAtLeast(1), 1f)
+                        val tw = (bmp.width * scale).toInt().coerceAtLeast(24)
+                        val th = (bmp.height * scale).toInt().coerceAtLeast(18)
+                        val scaled = if (tw != bmp.width || th != bmp.height) {
+                            Bitmap.createScaledBitmap(bmp, tw, th, true)
+                        } else bmp
+                        val baos = ByteArrayOutputStream()
+                        scaled.compress(Bitmap.CompressFormat.JPEG, 72, baos)
+                        if (scaled !== bmp) {
+                            try { scaled.recycle() } catch (_: Exception) {}
+                        }
+                        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                        tiles.put("data:image/jpeg;base64,$b64")
+                    } catch (_: Exception) {
+                    } finally {
+                        try { bmp.recycle() } catch (_: Exception) {}
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            return JSONObject().put("ok", false).put("error", t.message ?: "filmstrip_failed")
+        } finally {
+            try { retriever.release() } catch (_: Exception) {}
+        }
+        return JSONObject()
+            .put("ok", tiles.length() > 0)
+            .put("tiles", tiles)
     }
 
     private fun saveScaledThumbnail(src: Bitmap, outFile: File) {

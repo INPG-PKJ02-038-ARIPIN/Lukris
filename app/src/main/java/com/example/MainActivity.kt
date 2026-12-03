@@ -1600,6 +1600,11 @@ class MainActivity : ComponentActivity() {
         }
 
         @JavascriptInterface
+        fun getNativeTextureEpoch(): Int {
+            return nativeGpuPreview?.getTextureEpoch() ?: 0
+        }
+
+        @JavascriptInterface
         fun uploadNativeLut(lutKey: String, size: Int, dataUrlOrBase64: String) {
             nativeGpuPreview?.uploadLutAtlas(lutKey, size, dataUrlOrBase64)
         }
@@ -1613,6 +1618,19 @@ class MainActivity : ComponentActivity() {
         fun clearAiMaskCache() {
             if (::nativeAiProcessor.isInitialized) {
                 nativeAiProcessor.clearMaskCache()
+            }
+        }
+
+        @JavascriptInterface
+        fun extractVideoFilmstripAsync(reqId: String, fileName: String, proxyFileName: String, maxFrames: Int) {
+            ioScope.launch(Dispatchers.IO) {
+                val resJson = try {
+                    storageHelper.extractVideoFilmstrip(fileName, proxyFileName, maxFrames).toString()
+                } catch (t: Throwable) {
+                    JSONObject().put("ok", false).put("error", t.message ?: "filmstrip_error").toString()
+                }
+                val idLit = JSONObject.quote(reqId)
+                evalJs("window.__mfNative && window.__mfNative.onVideoFilmstripReady && window.__mfNative.onVideoFilmstripReady($idLit, $resJson);")
             }
         }
 
@@ -1682,6 +1700,16 @@ class MainActivity : ComponentActivity() {
                 else nativeAudioPlayer.getMetricsJson().toString()
             } catch (_: Throwable) {
                 "{}"
+            }
+        }
+
+        @JavascriptInterface
+        fun getNativeAudioClockJson(): String {
+            return try {
+                if (!::nativeAudioPlayer.isInitialized) "{\"playing\":false}"
+                else nativeAudioPlayer.getClockJson().toString()
+            } catch (_: Throwable) {
+                "{\"playing\":false}"
             }
         }
 
@@ -1825,6 +1853,16 @@ class MainActivity : ComponentActivity() {
             return try {
                 if (!::nativeVideoAnalyzer.isInitialized) return false
                 nativeVideoAnalyzer.startSceneTrackJob(JSONObject(paramsJson))
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun startNativePointTrackAnalysis(paramsJson: String): Boolean {
+            return try {
+                if (!::nativeVideoAnalyzer.isInitialized) return false
+                nativeVideoAnalyzer.startPointTrackJob(JSONObject(paramsJson))
             } catch (_: Exception) {
                 false
             }

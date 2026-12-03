@@ -5843,8 +5843,7 @@ html.mf-theme-light .mf-all-log-cat {
   justify-content: center;
   gap: 5px;
   padding: 8px;
-  background: rgba(7, 10, 16, 0.78);
-  backdrop-filter: blur(2px);
+  background: rgba(7, 10, 16, 0.84);
   color: #f8fafc;
   pointer-events: none;
 }

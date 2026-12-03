@@ -704,8 +704,8 @@ export class TimelineView {
     if (cached && cached !== 'loading') return cached;
     if (cached === 'loading') return null;
 
-    if (mediaItem.type === 'image' || mediaItem.thumbUrl) {
-      const imgUrl = mediaItem.type === 'image' ? mediaItem.url : mediaItem.thumbUrl;
+    if (mediaItem.type === 'image') {
+      const imgUrl = mediaItem.url || mediaItem.thumbUrl;
       this.filmstripCache.set(mediaItem.id, 'loading');
       const img = new Image();
       img.crossOrigin = 'anonymous';
@@ -751,64 +751,140 @@ export class TimelineView {
     this._filmstripBusy = true;
     const finishItem = () => {
       this._filmstripBusy = false;
-      setTimeout(() => this._pumpFilmstripQueue(), 80);
+      setTimeout(() => this._pumpFilmstripQueue(), 60);
     };
 
-    const vid = document.createElement('video');
-    vid.crossOrigin = 'anonymous';
-    vid.muted = true;
-    vid.playsInline = true;
-    vid.preload = 'metadata';
-    let settled = false;
-    const cleanup = () => {
-      try { vid.removeAttribute('src'); vid.load(); } catch {}
-    };
-    vid.onloadeddata = async () => {
-      if (settled) return;
-      settled = true;
-      try {
-        const rawDur = isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 2;
-        const dur = Math.max(0.2, Math.min(3600, rawDur));
-        const samples = 3;
-        const tiles = [];
-        for (let i = 0; i < samples; i++) {
-          const t = Math.max(0, Math.min(Math.max(0, dur - 0.05), (dur * (i + 0.15)) / samples));
-          await new Promise((res) => {
-            const done = () => { vid.removeEventListener('seeked', done); res(); };
-            vid.addEventListener('seeked', done, { once: true });
-            try { vid.currentTime = t; } catch { res(); }
-            setTimeout(done, 120);
-          });
-          const tile = document.createElement('canvas');
-          tile.width = 56;
-          tile.height = 34;
-          tile.getContext('2d').drawImage(vid, 0, 0, tile.width, tile.height);
-          tiles.push(tile);
-        }
-        this._setFilmstripCached(mediaItem.id, tiles);
-        this.cb.onPinchZoom?.();
-      } catch {
+    const loadSingleFallbackThumb = () => {
+      const fallbackUrl = mediaItem.thumbUrl;
+      if (!fallbackUrl) {
         this.filmstripCache.delete(mediaItem.id);
-      } finally {
-        cleanup();
         finishItem();
+        return;
       }
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.decoding = 'async';
+      img.onload = () => {
+        const tile = document.createElement('canvas');
+        tile.width = 56;
+        tile.height = 34;
+        tile.getContext('2d').drawImage(img, 0, 0, tile.width, tile.height);
+        this._setFilmstripCached(mediaItem.id, [tile]);
+        this.cb.onPinchZoom?.();
+        finishItem();
+      };
+      img.onerror = () => {
+        this.filmstripCache.delete(mediaItem.id);
+        finishItem();
+      };
+      img.src = fallbackUrl;
     };
-    vid.onerror = () => {
-      if (settled) return;
-      settled = true;
-      this.filmstripCache.delete(mediaItem.id);
-      cleanup();
-      finishItem();
+
+    const extractFromHtmlVideo = () => {
+      const vid = document.createElement('video');
+      vid.crossOrigin = 'anonymous';
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = 'auto';
+      let settled = false;
+      const cleanup = () => {
+        try { vid.removeAttribute('src'); vid.load(); } catch {}
+      };
+      vid.onloadeddata = async () => {
+        if (settled) return;
+        settled = true;
+        try {
+          const rawDur = isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 2;
+          const dur = Math.max(0.2, Math.min(3600, rawDur));
+          const samples = 6;
+          const tiles = [];
+          for (let i = 0; i < samples; i++) {
+            const t = Math.max(0, Math.min(Math.max(0, dur - 0.05), (dur * (i + 0.5)) / samples));
+            await new Promise((res) => {
+              let resolved = false;
+              const done = () => {
+                if (resolved) return;
+                resolved = true;
+                vid.removeEventListener('seeked', done);
+                res();
+              };
+              vid.addEventListener('seeked', done, { once: true });
+              try { vid.currentTime = t; } catch { done(); }
+              setTimeout(done, 420);
+            });
+            if (vid.readyState >= 2) {
+              const tile = document.createElement('canvas');
+              tile.width = 56;
+              tile.height = 34;
+              tile.getContext('2d').drawImage(vid, 0, 0, tile.width, tile.height);
+              tiles.push(tile);
+            }
+          }
+          if (tiles.length > 0) {
+            this._setFilmstripCached(mediaItem.id, tiles);
+            this.cb.onPinchZoom?.();
+            cleanup();
+            finishItem();
+          } else {
+            cleanup();
+            loadSingleFallbackThumb();
+          }
+        } catch {
+          cleanup();
+          loadSingleFallbackThumb();
+        }
+      };
+      vid.onerror = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        loadSingleFallbackThumb();
+      };
+      setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        loadSingleFallbackThumb();
+      }, 4500);
+      vid.src = (mediaItem.proxyReady && mediaItem.proxyUrl) ? mediaItem.proxyUrl : mediaItem.url;
     };
-    setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      this.filmstripCache.delete(mediaItem.id);
-      cleanup();
-      finishItem();
-    }, 3500);
-    vid.src = mediaItem.url;
+
+    const nativeFileName = mediaItem.fileName || '';
+    const nativeProxyFileName = mediaItem.proxyReady ? (mediaItem.proxyFileName || '') : '';
+    const requestNativeFilmstrip = window.__mfNative?.requestVideoFilmstrip;
+    if (typeof requestNativeFilmstrip === 'function' && (nativeFileName || nativeProxyFileName)) {
+      requestNativeFilmstrip(nativeFileName, nativeProxyFileName, 6)
+        .then(async (tileUrls) => {
+          if (!Array.isArray(tileUrls) || tileUrls.length === 0) {
+            extractFromHtmlVideo();
+            return;
+          }
+          const loadedTiles = await Promise.all(tileUrls.map((srcUrl) => new Promise((res) => {
+            const img = new Image();
+            img.onload = () => {
+              const tile = document.createElement('canvas');
+              tile.width = 56;
+              tile.height = 34;
+              tile.getContext('2d').drawImage(img, 0, 0, tile.width, tile.height);
+              res(tile);
+            };
+            img.onerror = () => res(null);
+            img.src = srcUrl;
+          })));
+          const validTiles = loadedTiles.filter(Boolean);
+          if (validTiles.length > 0) {
+            this._setFilmstripCached(mediaItem.id, validTiles);
+            this.cb.onPinchZoom?.();
+            finishItem();
+          } else {
+            extractFromHtmlVideo();
+          }
+        })
+        .catch(() => extractFromHtmlVideo());
+      return;
+    }
+
+    extractFromHtmlVideo();
   }
 
   _getMinPxPerFrame(project = null, viewportWidth = null) {
@@ -4354,8 +4430,16 @@ export class TimelineView {
     const tileW = 54;
     const firstTile = Math.floor(slice.visStartPx / tileW);
     const lastTile = Math.ceil(slice.visEndPx / tileW);
+    const spanPx = Math.max(tileW, Number(widthPx) || tileW);
     for (let ti = firstTile; ti <= lastTile; ti++) {
-      const tile = tiles[((ti % tiles.length) + tiles.length) % tiles.length];
+      let tile;
+      if (tiles.length > 1 && spanPx > tileW * tiles.length) {
+        const frac = ((ti + 0.5) * tileW) / spanPx;
+        const idx = Math.max(0, Math.min(tiles.length - 1, Math.floor(frac * tiles.length)));
+        tile = tiles[idx];
+      } else {
+        tile = tiles[((ti % tiles.length) + tiles.length) % tiles.length];
+      }
       const drawX = ti * tileW - slice.visStartPx;
       fctx.drawImage(tile, drawX, 0, tileW, 34);
     }

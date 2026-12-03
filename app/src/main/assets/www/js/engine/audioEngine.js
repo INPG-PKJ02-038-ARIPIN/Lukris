@@ -1071,11 +1071,12 @@ export class AudioEngine {
     if (!project || !Array.isArray(project.layers)) return;
     if (this.activeSources.length === 0 && this.activeStreams.length === 0 && this.nativeTracks.length === 0) return;
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (nowMs - this._lastStreamSyncMs < 100) return;
+    const syncInterval = this.nativeTracks.length > 0 ? 55 : 100;
+    if (nowMs - this._lastStreamSyncMs < syncInterval) return;
     this._lastStreamSyncMs = nowMs;
 
     const fps = Math.max(1, Number(project.fps) || 30);
-    const startupGracePassed = (nowMs - (this._playStartedAtPerfMs || 0)) > 350;
+    const startupGracePassed = (nowMs - (this._playStartedAtPerfMs || 0)) > 220;
     let maxDriftMs = null;
 
     if (this.ctx && this.activeSources.length > 0) {
@@ -1166,6 +1167,79 @@ export class AudioEngine {
     if (maxDriftMs !== null) {
       this._lastMeasuredDriftMs = Math.round(maxDriftMs);
     }
+  }
+
+  getAudiblePlaybackFrame(project, currentFrame) {
+    if (!project || !Array.isArray(project.layers)) return null;
+    const fps = Math.max(1, Number(project.fps) || 30);
+
+    // 1. Native Android AudioTrack clock (highest priority for 100MB MP4s/audio)
+    if (this.nativeTracks.length > 0 && typeof window !== 'undefined' && window.AndroidBridge?.getNativeAudioClockJson) {
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (!this._clockCache || nowMs - this._clockCacheAtMs >= 28) {
+        try {
+          this._clockCache = JSON.parse(window.AndroidBridge.getNativeAudioClockJson() || '{}');
+          this._clockCacheAtMs = nowMs;
+        } catch {
+          this._clockCache = null;
+        }
+      }
+      const tracks = this._clockCache?.playing && Array.isArray(this._clockCache.tracks) ? this._clockCache.tracks : null;
+      if (tracks && tracks.length > 0) {
+        for (const nt of tracks) {
+          const layer = project.layers.find((l) => l.id === nt.layerId);
+          if (!layer || !layer.visible || layer.reversed || layer.audioProps?.muted) continue;
+          const hasCustomCurve = Array.isArray(layer?.customSpeedCurve) && layer.customSpeedCurve.length >= 2;
+          if (hasCustomCurve || (layer.speedCurve && layer.speedCurve !== 'none')) continue;
+          const stF = Number(layer.startFrame) || 0;
+          const enF = Number(layer.endFrame) || 0;
+          if (currentFrame < stF || currentFrame >= enF) continue;
+          const baseOffsetSec = Math.max(0, (Number(layer.mediaOffsetFrames) || 0) / fps);
+          const speed = Math.max(0.25, Math.min(4.0, Number(layer.speed) || Number(nt.speed) || 1));
+          const elapsedSrcSec = Number(nt.srcSec) - baseOffsetSec;
+          if (elapsedSrcSec >= -0.05) {
+            return stF + (elapsedSrcSec / speed) * fps;
+          }
+        }
+      }
+    }
+
+    // 2. WebAudio decoded PCM buffer clock
+    if (this.ctx && this.ctx.state === 'running' && this.activeSources.length > 0) {
+      const outLat = Number(this.ctx.outputLatency || this.ctx.baseLatency || 0);
+      for (const s of this.activeSources) {
+        const layer = project.layers.find((l) => l.id === s.layerId);
+        if (!layer || !layer.visible || layer.reversed || layer.audioProps?.muted) continue;
+        if (currentFrame >= s.startFrame && currentFrame < s.endFrame) {
+          const elapsedSec = this.ctx.currentTime - s.ctxStartAt - (Number.isFinite(outLat) ? outLat : 0);
+          if (elapsedSec >= 0) {
+            return s.startFrame + elapsedSec * fps;
+          }
+        }
+      }
+    }
+
+    // 3. Streaming HTMLAudioElement fallback
+    for (const st of this.activeStreams) {
+      if (st.stopped || st.ended || !st.started || st.buffering) continue;
+      const el = st.el;
+      if (!el || el.readyState < 2 || el.paused || el.seeking) continue;
+      const layer = project.layers.find((l) => l.id === st.layerId);
+      if (!layer || !layer.visible || layer.reversed || layer.audioProps?.muted) continue;
+      const hasCustomCurve = Array.isArray(layer?.customSpeedCurve) && layer.customSpeedCurve.length >= 2;
+      if (hasCustomCurve || (layer.speedCurve && layer.speedCurve !== 'none')) continue;
+      const stF = Number(layer.startFrame) || 0;
+      const enF = Number(layer.endFrame) || 0;
+      if (currentFrame < stF || currentFrame >= enF) continue;
+      const baseOffsetSec = Math.max(0, (Number(layer.mediaOffsetFrames) || 0) / fps);
+      const speed = Math.max(0.25, Math.min(4.0, Number(layer.speed) || 1));
+      const elapsedSrcSec = (Number(el.currentTime) || 0) - baseOffsetSec;
+      if (elapsedSrcSec >= -0.05) {
+        return stF + (elapsedSrcSec / speed) * fps;
+      }
+    }
+
+    return null;
   }
 
   getDiagnostics(isPlaying = false) {

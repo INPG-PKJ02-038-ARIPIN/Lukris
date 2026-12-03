@@ -811,6 +811,187 @@ export class TrackerEngine {
     }
   }
 
+  async _tryTrackPointNative({
+    project,
+    videoLayer,
+    mediaMap,
+    anchorFrame,
+    targetX,
+    targetY,
+    direction = 'forward',
+    patchRadiusProj = 28,
+    searchRadiusProj = 95,
+    trackScale = true,
+    trackTilt3D = true,
+    minConfidence = 0.48,
+    maxCoastFrames = 8,
+    onFrameTracked
+  }) {
+    const win = globalThis.window;
+    const bridge = win?.AndroidBridge;
+    if (!bridge?.startNativePointTrackAnalysis || videoLayer?.type !== 'video') return null;
+
+    const mediaItem = mediaMap?.get?.(videoLayer.mediaId);
+    if (!mediaItem?.fileName) return null;
+
+    const kf = videoLayer.keyframes || {};
+    const hasAnimatedTf = (kf.x?.length || 0) > 1 || (kf.y?.length || 0) > 1 ||
+      (kf.z?.length || 0) > 1 ||
+      (kf.scaleX?.length || 0) > 1 || (kf.scaleY?.length || 0) > 1 ||
+      (kf.rotation?.length || 0) > 1 || (kf.rotX?.length || 0) > 1 || (kf.rotY?.length || 0) > 1 ||
+      (kf.anchorX?.length || 0) > 1 || (kf.anchorY?.length || 0) > 1;
+    if (hasAnimatedTf) return null;
+
+    const startF = clamp(Math.round(anchorFrame), videoLayer.startFrame, videoLayer.endFrame);
+    const tf = KeyframeEngine.getTransformAtFrame(videoLayer, startF);
+    if (
+      Math.abs(tf.rotation || 0) > 0.05 ||
+      Math.abs(tf.rotX || 0) > 0.05 ||
+      Math.abs(tf.rotY || 0) > 0.05 ||
+      Math.abs(tf.z || 0) > 1
+    ) {
+      return null;
+    }
+
+    const fps = Math.max(1, project.fps || 30);
+    const drawable = this.renderer?.resolveLayerDrawable?.(videoLayer, startF, fps, mediaMap);
+    const drawableW = Math.max(64, drawable?.w || videoLayer.width || mediaItem.width || project.width || 1280);
+    const drawableH = Math.max(64, drawable?.h || videoLayer.height || mediaItem.height || project.height || 720);
+
+    const effScaleX = (tf.scaleX || 1) * (videoLayer.flipX ? -1 : 1);
+    const effScaleY = (tf.scaleY || 1) * (videoLayer.flipY ? -1 : 1);
+    const dispW = Math.max(64, drawableW * Math.abs(effScaleX));
+    const dispH = Math.max(64, drawableH * Math.abs(effScaleY));
+    const analysisScale = Math.min(0.45, 280 / Math.max(dispW, dispH));
+    const aw = Math.max(120, Math.round(drawableW * analysisScale));
+    const ah = Math.max(84, Math.round(drawableH * analysisScale));
+
+    const projScaleX = (drawableW * effScaleX) / aw;
+    const projOffsetX = -0.5 * drawableW * effScaleX - (tf.anchorX || 0) * effScaleX + (tf.x || 0);
+    const projScaleY = (drawableH * effScaleY) / ah;
+    const projOffsetY = -0.5 * drawableH * effScaleY - (tf.anchorY || 0) * effScaleY + (tf.y || 0);
+
+    const minF = direction === 'forward' ? startF : videoLayer.startFrame;
+    const maxF = direction === 'backward' ? startF : videoLayer.endFrame;
+    const sampleSpecs = [];
+    const baseSrc = videoLayer.mediaOffsetFrames || 0;
+    const spanSrc = TimelineEngine.integrateSpeedCurveSourceFrames(
+      videoLayer,
+      Math.max(1, (videoLayer.endFrame || 0) - (videoLayer.startFrame || 0))
+    );
+    for (let f = minF; f <= maxF; f++) {
+      const localF = Math.max(0, f - (videoLayer.startFrame || 0));
+      const elapsedSrc = TimelineEngine.integrateSpeedCurveSourceFrames(videoLayer, localF);
+      const srcFrame = videoLayer.reversed
+        ? Math.max(0, baseSrc + spanSrc - elapsedSrc)
+        : Math.max(0, baseSrc + elapsedSrc);
+      sampleSpecs.push({ frame: f, srcSec: Math.max(0, srcFrame / fps) });
+    }
+    if (sampleSpecs.length === 0) return null;
+
+    if (!win.__mfNative) win.__mfNative = {};
+    if (!(win.__mfNative._analysisJobs instanceof Map)) {
+      win.__mfNative._analysisJobs = new Map();
+    }
+    const jobs = win.__mfNative._analysisJobs;
+    if (!win.__mfNative.onAnalysisProgress) {
+      win.__mfNative.onAnalysisProgress = (id, ev) => jobs.get(id)?.onProgress?.(ev);
+    }
+    if (!win.__mfNative.onAnalysisComplete) {
+      win.__mfNative.onAnalysisComplete = (id, data) => jobs.get(id)?.onComplete?.(data);
+    }
+    if (!win.__mfNative.onAnalysisError) {
+      win.__mfNative.onAnalysisError = (id, err) => jobs.get(id)?.onError?.(err);
+    }
+
+    const jobId = `point_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    this._activeNativeJobId = jobId;
+
+    return new Promise((resolve) => {
+      jobs.set(jobId, {
+        onProgress: (ev) => {
+          if (!onFrameTracked || !ev) return;
+          const pt = {
+            frame: ev.frame ?? startF,
+            x: ev.x ?? targetX,
+            y: ev.y ?? targetY,
+            z: 0,
+            scale: 1,
+            rotation: 0,
+            rotX: 0,
+            rotY: 0,
+            score: ev.score ?? 1,
+            coasting: Boolean(ev.coasting)
+          };
+          onFrameTracked(ev.pct ?? 0, pt, ev.count ?? 1);
+        },
+        onComplete: (payload) => {
+          jobs.delete(jobId);
+          if (this._activeNativeJobId === jobId) this._activeNativeJobId = null;
+          if (!payload || !Array.isArray(payload.points) || payload.points.length === 0) {
+            resolve(null);
+            return;
+          }
+          const rawPoints = payload.points.slice().sort((a, b) => a.frame - b.frame);
+          const points = smoothTrackedPoints(rawPoints, startF, 0.55);
+          const avgScore = points.reduce((acc, p) => acc + (p.score || 0), 0) / Math.max(1, points.length);
+          const coastedFrames = points.filter((p) => p.coasting).length;
+          resolve({
+            sourceLayerId: videoLayer.id,
+            anchorFrame: startF,
+            startFrame: points[0]?.frame ?? startF,
+            endFrame: points[points.length - 1]?.frame ?? startF,
+            avgConfidence: Number(avgScore.toFixed(2)),
+            colorLockUsed: false,
+            colorSignature: null,
+            coastedFrames,
+            nativeAnalyzed: true,
+            usedProxyAnalysis: Boolean(payload.usedProxy),
+            points
+          });
+        },
+        onError: () => {
+          jobs.delete(jobId);
+          if (this._activeNativeJobId === jobId) this._activeNativeJobId = null;
+          resolve(null);
+        }
+      });
+
+      const started = bridge.startNativePointTrackAnalysis(JSON.stringify({
+        jobId,
+        mediaId: mediaItem.id || '',
+        fileName: mediaItem.fileName || '',
+        proxyFileName: (mediaItem.proxyStatus === 'ready' && mediaItem.proxyFileName) ? mediaItem.proxyFileName : '',
+        aw,
+        ah,
+        projWidth: project.width,
+        projHeight: project.height,
+        analysisScale,
+        projScaleX,
+        projOffsetX,
+        projScaleY,
+        projOffsetY,
+        anchorFrame: startF,
+        targetX,
+        targetY,
+        direction,
+        patchR: clamp(Math.round(patchRadiusProj * analysisScale), 6, 20),
+        searchR: clamp(Math.round(searchRadiusProj * analysisScale), 12, 48),
+        trackScale,
+        trackTilt3D,
+        minConfidence: Math.min(0.48, minConfidence),
+        maxCoastFrames,
+        sampleSpecs
+      }));
+
+      if (!started) {
+        jobs.delete(jobId);
+        if (this._activeNativeJobId === jobId) this._activeNativeJobId = null;
+        resolve(null);
+      }
+    });
+  }
+
   /**
    * Tracks a target point in 3D space (X left/right, Y up/down, Depth Z forward/backward + optional planar tilt/roll)
    * across frames on a source video/visual layer. Coordinates targetX/targetY are in Project Space (center = 0,0).
@@ -832,6 +1013,29 @@ export class TrackerEngine {
     maxCoastFrames = 8,
     onFrameTracked
   }) {
+    this.cancelled = false;
+    const startF = clamp(Math.round(anchorFrame), videoLayer.startFrame, videoLayer.endFrame);
+
+    if (videoLayer?.type === 'video' && colorLock !== 'on') {
+      const nativeRes = await this._tryTrackPointNative({
+        project,
+        videoLayer,
+        mediaMap,
+        anchorFrame: startF,
+        targetX,
+        targetY,
+        direction,
+        patchRadiusProj,
+        searchRadiusProj,
+        trackScale,
+        trackTilt3D,
+        minConfidence,
+        maxCoastFrames,
+        onFrameTracked
+      });
+      if (nativeRes) return nativeRes;
+    }
+
     const analysisScale = Math.min(0.45, 320 / Math.max(project.width, project.height));
     const aw = Math.max(120, Math.round(project.width * analysisScale));
     const ah = Math.max(90, Math.round(project.height * analysisScale));
@@ -841,7 +1045,10 @@ export class TrackerEngine {
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
     const captureFrame = async (f) => {
-      await this.renderer.seekVideosForFrame(project, f, mediaMap, true);
+      await this.renderer.seekVideosForFrame(project, f, mediaMap, true, {
+        targetLayerId: videoLayer.id,
+        preferProxy: true
+      });
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, aw, ah);
 
@@ -865,7 +1072,6 @@ export class TrackerEngine {
       };
     };
 
-    const startF = clamp(Math.round(anchorFrame), videoLayer.startFrame, videoLayer.endFrame);
     return this.trackFrameSequence({
       sourceLayerId: videoLayer.id,
       width: aw,

@@ -4864,9 +4864,9 @@ test('Anti-hang guards, unified native Import, independent panels, 3D Sett thumb
   assert.ok(!html.includes('id="btnImportVisual"') && !html.includes('id="btnImportAudio"'));
   assert.ok(mainKt.includes('fun pickAnyMedia('));
   assert.ok(mainKt.includes('onMediaImportCancelled()') && mainKt.includes('onMediaImportError('));
-  const idxImportEmit = mainKt.indexOf('window.__mfNative.onMediaImported');
-  const idxEnqueueHd = mainKt.indexOf('enqueueHdVideosFromJsonArray(importedArray)');
-  assert.ok(idxImportEmit > 0 && idxEnqueueHd > idxImportEmit, 'onMediaImported must run before background HD transcode');
+  const idxImportEmit = mainKt.indexOf('window.__mfNative.onMediaItemCopyDone');
+  const idxEnqueueHd = mainKt.indexOf('enqueueHdVideosFromJsonArray(arr)');
+  assert.ok(idxImportEmit > 0 && idxEnqueueHd > idxImportEmit, 'onMediaItemCopyDone must run before background HD transcode');
 
   // 4. Removed sheetInspector / sheetEdit, separated panels, and Stickers without Text Templates tab
   assert.ok(!html.includes('id="sheetInspector"') && !html.includes('id="sheetEdit"'));
@@ -7264,6 +7264,73 @@ test('3D Scene View rigid Render Cam, world-anchored floor axes, expanded Enviro
   assert.ok(appSrc.includes('prevMidX') && appSrc.includes('prevMidY') && appSrc.includes('orbitAnchorX'));
   assert.ok(!appSrc.includes('const depthRatio = Math.max(0.28'), 'Broken camDist-origCam.z pan factor removed');
 });
+
+test('Scene View Environment particles, 3D Camera playback optimization, non-black filmstrips, native point tracking, and A/V sync clock', () => {
+  // 1) Scene View Environment particles stay visible inside Scene View with broad 3D spread
+  const proj = createEmptyProject('All5FixesTest', { width: 1080, height: 1920, fps: 30, durationSec: 10 });
+  proj.camera.enabled = true;
+  const env = TimelineEngine.createEnvironmentLayer(proj, 'spheres', 0);
+  TimelineEngine.addLayer(proj, env);
+  const mkCanvas = () => ({ width: 540, height: 960, style: {}, getContext: () => ({ clearRect() {}, save() {}, restore() {}, setTransform() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, arc() {}, fill() {}, stroke() {}, fillRect() {}, strokeRect() {}, fillText() {}, measureText: () => ({ width: 20 }), setLineDash() {}, createRadialGradient: () => ({ addColorStop() {} }) }), getBoundingClientRect: () => ({ width: 540, height: 960 }) });
+  const r = new RendererEngine(mkCanvas(), mkCanvas());
+  r.setViewport3DState({ enabled: true, tool: 'move', viewMode: 'scene', axisLock: 'free', sceneCam: { x: 0, y: 0, z: 520, rotX: -15, rotY: 25, rotZ: 0, zoom: 0.74 } });
+  const { viewMat, projMat, camDist, nearPlane } = r.computeCameraMatrices(proj, 15, false, true);
+  const parts = r._buildEnvParticleMvps(env, 15, 30, proj, viewMat, projMat, false, null, env.transform, { dx: 0, dy: 0, rotDelta: 0, scaleMul: 1 }, { isSceneView: true, camDist, nearPlane });
+  assert.ok(parts.length > 0, 'Environment particles render non-empty MVPs in 3D Scene View');
+
+  // 2) AudioEngine.getAudiblePlaybackFrame computes timeline frame accurately from Native clock + WebAudio clock
+  const ae = new AudioEngine();
+  const vidLayer = TimelineEngine.createMediaLayer(proj, { id: 'mv_1', name: '100mb.mp4', type: 'video', width: 1080, height: 1920, durationMs: 6000 }, 30);
+  vidLayer.startFrame = 30;
+  vidLayer.endFrame = 210;
+  vidLayer.mediaOffsetFrames = 15; // 0.5s source offset
+  vidLayer.speed = 2.0;
+  TimelineEngine.addLayer(proj, vidLayer);
+
+  const prevWin = globalThis.window;
+  try {
+    ae.nativeTracks = [{ layerId: vidLayer.id }];
+    globalThis.window = {
+      AndroidBridge: {
+        // 1.5s source elapsed => 1.0s past 0.5s offset => at 2x speed, 0.5s timeline = 15 frames past startFrame 30 => frame 45
+        getNativeAudioClockJson: () => JSON.stringify({ playing: true, tracks: [{ layerId: vidLayer.id, srcSec: 1.5, speed: 2.0 }] })
+      }
+    };
+    const fNative = ae.getAudiblePlaybackFrame(proj, 40);
+    assert.ok(fNative !== null && Math.abs(fNative - 45) < 0.01, `Expected native clock frame 45, got ${fNative}`);
+  } finally {
+    globalThis.window = prevWin;
+  }
+
+  // WebAudio clock fallback
+  ae.nativeTracks = [];
+  ae.ctx = { state: 'running', currentTime: 10.55, outputLatency: 0.05 };
+  ae.activeSources = [{ layerId: vidLayer.id, startFrame: 30, endFrame: 210, ctxStartAt: 10.0 }];
+  const fWeb = ae.getAudiblePlaybackFrame(proj, 42);
+  assert.ok(fWeb !== null && Math.abs(fWeb - 45) < 0.05, `Expected WebAudio clock frame 45, got ${fWeb}`);
+
+  // 3) Source wiring checks across Kotlin & JS modules
+  const nativePreviewKt = fs.readFileSync('app/src/main/java/com/example/NativeGpuPreviewView.kt', 'utf8');
+  const mainKt = fs.readFileSync('app/src/main/java/com/example/MainActivity.kt', 'utf8');
+  const storageKt = fs.readFileSync('app/src/main/java/com/example/MediaStorageHelper.kt', 'utf8');
+  const visionKt = fs.readFileSync('app/src/main/java/com/example/NativeVisionAlgorithms.kt', 'utf8');
+  const analyzerKt = fs.readFileSync('app/src/main/java/com/example/NativeVideoAnalyzer.kt', 'utf8');
+  const audioKt = fs.readFileSync('app/src/main/java/com/example/NativeAudioPreviewPlayer.kt', 'utf8');
+  const trackerJs = fs.readFileSync('app/src/main/assets/www/js/engine/trackerEngine.js', 'utf8');
+  const timelineViewJs = fs.readFileSync('app/src/main/assets/www/js/ui/timelineView.js', 'utf8');
+  const rendererJs = fs.readFileSync('app/src/main/assets/www/js/engine/rendererEngine.js', 'utf8');
+  const appJs = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
+
+  assert.ok(nativePreviewKt.includes('getTextureEpoch') && mainKt.includes('getNativeTextureEpoch'));
+  assert.ok(rendererJs.includes("viewMode === 'scene'") && rendererJs.includes('offloadBackground'));
+  assert.ok(storageKt.includes('extractRepresentativeVideoFrame') && storageKt.includes('extractVideoFilmstrip'));
+  assert.ok(mainKt.includes('extractVideoFilmstripAsync') && timelineViewJs.includes('requestVideoFilmstrip'));
+  assert.ok(visionKt.includes('trackPointOverFrames') && analyzerKt.includes('startPointTrackJob'));
+  assert.ok(mainKt.includes('startNativePointTrackAnalysis') && trackerJs.includes('_tryTrackPointNative'));
+  assert.ok(audioKt.includes('getClockJson') && mainKt.includes('getNativeAudioClockJson'));
+  assert.ok(appJs.includes('getAudiblePlaybackFrame') && appJs.includes('getNativeTextureEpoch'));
+});
+
 
 
 

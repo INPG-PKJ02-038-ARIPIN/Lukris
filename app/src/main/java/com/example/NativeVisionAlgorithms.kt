@@ -836,7 +836,7 @@ object NativeVisionAlgorithms {
         ) {
             if (budget <= 0 || totalSpawned >= maxTotalTracks) return
             val existing = activeTracks.map { FeaturePoint(it.curAx, it.curAy) }
-            val detected = detectSceneFeatures(
+            var detected = detectSceneFeatures(
                 gray = gray,
                 width = aw,
                 height = ah,
@@ -848,6 +848,20 @@ object NativeVisionAlgorithms {
                 scratchGxy = gxy,
                 scratchGyy = gyy
             )
+            if (detected.isEmpty() && activeTracks.size < 4) {
+                detected = detectSceneFeatures(
+                    gray = gray,
+                    width = aw,
+                    height = ah,
+                    existingPts = existing,
+                    maxPoints = min(budget, maxTotalTracks - totalSpawned),
+                    minDist = max(10f, min(aw, ah) * 0.09f),
+                    minCornerScore = 22f,
+                    scratchGxx = gxx,
+                    scratchGxy = gxy,
+                    scratchGyy = gyy
+                )
+            }
             for (feat in detected) {
                 val tpl = extractTemplatePatch(gray, aw, ah, feat.x, feat.y, patchR)
                 if (tpl.stdNorm < 3.5f) continue
@@ -1053,5 +1067,255 @@ object NativeVisionAlgorithms {
                 )
             }
         }
+    }
+
+    /**
+     * Stateful 2D/3D point tracker corresponding to JS TrackerEngine.trackFrameSequence.
+     */
+    fun trackPointOverFrames(
+        frames: IntArray,
+        grays: Array<FloatArray>,
+        anchorIdx: Int,
+        aw: Int,
+        ah: Int,
+        projWidth: Float,
+        projHeight: Float,
+        projScaleX: Double,
+        projOffsetX: Double,
+        projScaleY: Double,
+        projOffsetY: Double,
+        targetX: Double,
+        targetY: Double,
+        patchR: Int,
+        searchR: Int,
+        direction: String,
+        trackScale: Boolean,
+        trackTilt3D: Boolean,
+        minConfidence: Float,
+        maxCoastFrames: Int,
+        onStepProgress: ((pct: Int, sample: TrackSample, count: Int) -> Unit)? = null
+    ): List<TrackSample> {
+        if (frames.isEmpty() || grays.isEmpty() || anchorIdx !in frames.indices) return emptyList()
+        val fovRad = Math.toRadians(45.0)
+        val camDist = (projHeight * 0.5) / kotlin.math.tan(fovRad * 0.5)
+        fun toAx(px: Double): Float = ((px - projOffsetX) / (if (abs(projScaleX) > 1e-6) projScaleX else 1.0)).toFloat()
+        fun toAy(py: Double): Float = ((py - projOffsetY) / (if (abs(projScaleY) > 1e-6) projScaleY else 1.0)).toFloat()
+        fun toPx(ax: Float): Double = ax * projScaleX + projOffsetX
+        fun toPy(ay: Float): Double = ay * projScaleY + projOffsetY
+        fun r1(v: Double): Double = (v * 10.0).roundToInt() / 10.0
+        fun r2(v: Double): Double = (v * 100.0).roundToInt() / 100.0
+        fun r3(v: Double): Double = (v * 1000.0).roundToInt() / 1000.0
+
+        val ax0 = clampF(toAx(targetX), 2f, (aw - 3).toFloat())
+        val ay0 = clampF(toAy(targetY), 2f, (ah - 3).toFloat())
+        val pR = clampI(patchR, 4, 24)
+        val sR = clampI(searchR, 8, 64)
+        val anchorGray = grays[anchorIdx]
+        val anchorTpl = extractTemplatePatch(anchorGray, aw, ah, ax0, ay0, pR)
+        val anchorFrame = frames[anchorIdx]
+
+        val pointMap = HashMap<Int, TrackSample>(frames.size)
+        pointMap[anchorFrame] = TrackSample(
+            frame = anchorFrame,
+            x = r1(targetX),
+            y = r1(targetY),
+            z = 0.0,
+            scale = 1.0,
+            score = 1.0,
+            coasting = false
+        )
+
+        val totalSteps = when (direction) {
+            "forward" -> max(1, (frames.size - 1) - anchorIdx)
+            "backward" -> max(1, anchorIdx)
+            else -> max(1, frames.size - 1)
+        }
+        var completed = 0
+
+        val satOffset = max(8, (pR * 0.8f).roundToInt())
+        val satPatchR = max(5, (pR * 0.65f).roundToInt())
+        val anchorSatR = if (trackTilt3D && ax0 + satOffset < aw - 4) extractTemplatePatch(anchorGray, aw, ah, ax0 + satOffset, ay0, satPatchR) else null
+        val anchorSatB = if (trackTilt3D && ay0 + satOffset < ah - 4) extractTemplatePatch(anchorGray, aw, ah, ax0, ay0 + satOffset, satPatchR) else null
+
+        fun runSweep(stepDir: Int) {
+            var curTpl = anchorTpl
+            var curSatR = anchorSatR?.takeIf { it.stdNorm >= 4f }
+            var curSatB = anchorSatB?.takeIf { it.stdNorm >= 4f }
+            var satVecRx = satOffset.toFloat()
+            var satVecRy = 0f
+            var satVecBx = 0f
+            var satVecBy = satOffset.toFloat()
+            var curRot = 0.0
+            var curRotX = 0.0
+            var curRotY = 0.0
+
+            var curAx = ax0
+            var curAy = ay0
+            var curScale = 1.0
+            var prevStepScale = 1.0
+            var vx = 0f
+            var vy = 0f
+            var coastStreak = 0
+            var framesSinceRefresh = 0
+            var prevGray: FloatArray? = anchorGray
+            var prevPyr: LumaPyramid? = buildLumaPyramid(anchorGray, aw, ah, 3)
+
+            var idx = anchorIdx + stepDir
+            while (idx in frames.indices) {
+                val f = frames[idx]
+                val gray = grays[idx]
+                val curPyr = buildLumaPyramid(gray, aw, ah, 3)
+
+                val radialBoost = if (prevStepScale > 1.004) 1.08f else 1.0f
+                var predAx = clampF(curAx + vx * radialBoost, 2f, (aw - 3).toFloat())
+                var predAy = clampF(curAy + vy * radialBoost, 2f, (ah - 3).toFloat())
+
+                if (prevPyr != null) {
+                    val klt = trackKltPyramidPoint(prevPyr, curPyr, curAx, curAy, predAx, predAy, halfWin = 3, iterations = 5)
+                    if (klt != null && hypot((klt.first - predAx).toDouble(), (klt.second - predAy).toDouble()) < aw * 0.24) {
+                        val back = trackKltPyramidPoint(curPyr, prevPyr, klt.first, klt.second, curAx, curAy, halfWin = 3, iterations = 4)
+                        val fbErr = if (back != null) hypot((back.first - curAx).toDouble(), (back.second - curAy).toDouble()) else 999.0
+                        if (fbErr <= 2.4) {
+                            predAx = clampF(klt.first, 2f, (aw - 3).toFloat())
+                            predAy = clampF(klt.second, 2f, (ah - 3).toFloat())
+                        }
+                    }
+                }
+
+                val effSearchR = clampI(
+                    (sR + hypot(vx.toDouble(), vy.toDouble()) * (1.45 + coastStreak * 0.28) + coastStreak * 2).roundToInt(),
+                    sR,
+                    max(sR, (aw * 0.34f).roundToInt())
+                )
+                val match = matchTemplateCoarseToFine(curTpl, gray, aw, ah, predAx, predAy, effSearchR)
+                val edgeMargin = 4f
+                val hitEdge = match.x <= edgeMargin || match.x >= aw - edgeMargin ||
+                    match.y <= edgeMargin || match.y >= ah - edgeMargin
+                val nearEdge = predAx <= aw * 0.08f || predAx >= aw * 0.92f ||
+                    predAy <= ah * 0.08f || predAy >= ah * 0.92f
+
+                var fwdBackFailed = false
+                val jumpDist = hypot((match.x - predAx).toDouble(), (match.y - predAy).toDouble())
+                if (prevGray != null && match.score >= minConfidence && (match.score < 0.74f || jumpDist > max(9f, pR * 0.6f))) {
+                    val backR = max(4, (pR * 0.75f).roundToInt())
+                    val cp = extractTemplatePatch(gray, aw, ah, match.x, match.y, backR)
+                    if (cp.stdNorm >= 4f) {
+                        val bm = matchTemplateCoarseToFine(cp, prevGray!!, aw, ah, curAx, curAy, min(20, effSearchR))
+                        if (hypot((bm.x - curAx).toDouble(), (bm.y - curAy).toDouble()) > max(6f, pR * 0.45f) && match.score < 0.80f) {
+                            fwdBackFailed = true
+                        }
+                    }
+                }
+
+                if (fwdBackFailed || match.score < minConfidence) {
+                    val canCoast = !nearEdge && coastStreak < maxCoastFrames
+                    if (canCoast) {
+                        coastStreak++
+                        curAx = predAx
+                        curAy = predAy
+                        curScale = clampD(curScale * prevStepScale, 0.35, 4.5)
+                        val depthZ = camDist * (1.0 - 1.0 / curScale)
+                        val coastPt = TrackSample(
+                            frame = f,
+                            x = r1(toPx(curAx)),
+                            y = r1(toPy(curAy)),
+                            z = r1(depthZ),
+                            scale = r3(curScale),
+                            rotation = curRot,
+                            rotX = curRotX,
+                            rotY = curRotY,
+                            score = r2(max(0.0, match.score.toDouble())),
+                            coasting = true
+                        )
+                        pointMap[f] = coastPt
+                        completed++
+                        val pct = min(99, ((completed.toDouble() / totalSteps) * 100.0).roundToInt())
+                        onStepProgress?.invoke(pct, coastPt, pointMap.size)
+                        prevGray = gray
+                        prevPyr = curPyr
+                        idx += stepDir
+                        continue
+                    }
+                    break
+                }
+
+                val wasCoasting = coastStreak > 0
+                coastStreak = 0
+                val velBlend = if (wasCoasting) 0.85f else 0.65f
+                vx = vx * (1f - velBlend) + (match.x - curAx) * velBlend
+                vy = vy * (1f - velBlend) + (match.y - curAy) * velBlend
+                curAx = match.x
+                curAy = match.y
+                val rawStepScale = if (trackScale) clampD(match.relScale.toDouble(), 0.93, 1.09) else 1.0
+                val stepScale = prevStepScale * 0.25 + rawStepScale * 0.75
+                prevStepScale = stepScale
+
+                if (trackTilt3D && curSatR != null && curSatB != null) {
+                    val predRx = clampF(curAx + satVecRx * stepScale.toFloat(), 2f, (aw - 3).toFloat())
+                    val predRy = clampF(curAy + satVecRy * stepScale.toFloat(), 2f, (ah - 3).toFloat())
+                    val predBx = clampF(curAx + satVecBx * stepScale.toFloat(), 2f, (aw - 3).toFloat())
+                    val predBy = clampF(curAy + satVecBy * stepScale.toFloat(), 2f, (ah - 3).toFloat())
+                    val mR = matchTemplateCoarseToFine(curSatR!!, gray, aw, ah, predRx, predRy, 8)
+                    val mB = matchTemplateCoarseToFine(curSatB!!, gray, aw, ah, predBx, predBy, 8)
+                    if (mR.score >= 0.65f && mB.score >= 0.65f) {
+                        satVecRx = mR.x - curAx
+                        satVecRy = mR.y - curAy
+                        satVecBx = mB.x - curAx
+                        satVecBy = mB.y - curAy
+                        val lenR = hypot(satVecRx.toDouble(), satVecRy.toDouble())
+                        val lenB = hypot(satVecBx.toDouble(), satVecBy.toDouble())
+                        val rollRad = kotlin.math.atan2(satVecRy.toDouble(), satVecRx.toDouble())
+                        val yawCos = clampD(lenR / max(1.0, satOffset.toDouble()), 0.35, 1.0)
+                        val pitchCos = clampD(lenB / max(1.0, satOffset.toDouble()), 0.35, 1.0)
+                        curRot = curRot * 0.6 + Math.toDegrees(rollRad) * 0.4
+                        curRotY = curRotY * 0.6 + Math.toDegrees(kotlin.math.acos(yawCos)) * 0.4 * if (satVecRx >= 0f) 1.0 else -1.0
+                        curRotX = curRotX * 0.6 + Math.toDegrees(kotlin.math.acos(pitchCos)) * 0.4 * if (satVecBy >= 0f) 1.0 else -1.0
+                    }
+                }
+
+                curScale = if (trackScale) clampD(curScale * stepScale, 0.35, 4.5) else 1.0
+                val depthZ = camDist * (1.0 - 1.0 / curScale)
+
+                framesSinceRefresh++
+                if (match.score >= 0.80f && framesSinceRefresh >= 2) {
+                    val anchorOk = if (anchorTpl.stdNorm >= 6f) {
+                        evaluatePatchScore(anchorTpl, gray, aw, ah, curAx, curAy, clampD(curScale, 0.65, 1.5).toFloat()) >= 0.45f
+                    } else true
+                    if (anchorOk) {
+                        val ref = extractTemplatePatch(gray, aw, ah, curAx, curAy, pR)
+                        if (ref.stdNorm >= 5f) {
+                            curTpl = ref
+                            framesSinceRefresh = 0
+                        }
+                    }
+                }
+
+                val pt = TrackSample(
+                    frame = f,
+                    x = r1(toPx(curAx)),
+                    y = r1(toPy(curAy)),
+                    z = r1(depthZ),
+                    scale = r3(curScale),
+                    rotation = r2(curRot),
+                    rotX = r2(curRotX),
+                    rotY = r2(curRotY),
+                    score = r2(match.score.toDouble()),
+                    coasting = false
+                )
+                pointMap[f] = pt
+                completed++
+                val pct = min(99, ((completed.toDouble() / totalSteps) * 100.0).roundToInt())
+                onStepProgress?.invoke(pct, pt, pointMap.size)
+                prevGray = gray
+                prevPyr = curPyr
+                if (hitEdge) break
+                idx += stepDir
+            }
+        }
+
+        if (direction == "forward" || direction == "both") runSweep(1)
+        if (direction == "backward" || direction == "both") runSweep(-1)
+
+        return pointMap.values.sortedBy { it.frame }
     }
 }

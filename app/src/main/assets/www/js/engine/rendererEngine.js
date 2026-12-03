@@ -88,9 +88,10 @@ export function evaluateProxyDecision(project, frame, opts = {}) {
   if (proxyMode === 'half') {
     return { useProxy: true, reason: 'mode_half', proxyMode, threshold, atFrameCount, peakConcurrentItems, concurrentItems };
   }
+  const useProxy = concurrentItems >= threshold;
   return {
-    useProxy: true,
-    reason: 'auto_always',
+    useProxy,
+    reason: useProxy ? 'auto_threshold' : 'auto_below_threshold',
     proxyMode,
     threshold,
     atFrameCount,
@@ -749,7 +750,7 @@ export class RendererEngine {
     return c;
   }
 
-  _buildEnvParticleMvps(layer, subFrame, fps, project, viewMat, projMat, isFlat2DPreview, parentTf, tf, trState) {
+  _buildEnvParticleMvps(layer, subFrame, fps, project, viewMat, projMat, isFlat2DPreview, parentTf, tf, trState, envViewCtx = null) {
     const ep = layer.envProps || {};
     const clipSpeed = Number(layer.speed) || 1;
     const mediaOff = Number(layer.mediaOffsetFrames) || 0;
@@ -783,6 +784,10 @@ export class RendererEngine {
     const parentUniformScale = parentTf ? Math.sqrt(Math.max(0.01, Math.abs((parentTf.scaleX ?? 1) * (parentTf.scaleY ?? 1)))) : 1;
     const layerUniformScale = Math.sqrt(Math.max(0.01, Math.abs(sx * sy)));
     const billboardScale = viewZoom * parentUniformScale * layerUniformScale;
+    const isSceneView = Boolean(envViewCtx?.isSceneView) && !isFlat2DPreview;
+    const refCamDist = Math.max(240, Number(envViewCtx?.camDist) || (project.height / 2) / Math.tan((45 * Math.PI) / 360));
+    const minVz = isSceneView ? Math.max(8, (Number(envViewCtx?.nearPlane) || 8) * 1.1) : 24;
+    const fadeEndVz = isSceneView ? Math.max(minVz + 36, minVz * 4.5) : 180;
 
     const shapeScaleX = ep.shape === 'rain' ? 0.36 : ep.shape === 'cloud' ? 1.75 : 1;
     const shapeScaleY = ep.shape === 'rain' ? 1.85 : ep.shape === 'cloud' ? 0.95 : 1;
@@ -806,14 +811,23 @@ export class RendererEngine {
       const vz = m2 * wx + m6 * wy + m10 * wz + m14;
       let nearFade = 1;
       if (!isFlat2DPreview) {
-        if (vz > -24) continue;
-        if (vz > -180) nearFade = Math.max(0, Math.min(1, (-vz - 24) / 156));
+        if (vz > -minVz) continue;
+        if (vz > -fadeEndVz) {
+          const tFade = Math.max(0, Math.min(1, (-vz - minVz) / Math.max(1, fadeEndVz - minVz)));
+          nearFade = isSceneView ? (0.32 + 0.68 * tFade) : tFade;
+        }
       }
       const effAlpha = p.alpha * nearFade;
       if (effAlpha <= 0.005) continue;
 
-      const pw = p.size * shapeScaleX * billboardScale;
-      const ph = p.size * shapeScaleY * billboardScale;
+      let effSize = p.size;
+      if (isSceneView) {
+        const dist = Math.max(1, -vz);
+        const distBoost = Math.max(1.18, Math.min(3.6, Math.pow(dist / refCamDist, 0.55) * 1.48));
+        effSize = Math.max(p.size * distBoost, dist * 0.014);
+      }
+      const pw = effSize * shapeScaleX * billboardScale;
+      const ph = effSize * shapeScaleY * billboardScale;
       const cosT = p.tiltAngle ? Math.cos(p.tiltAngle) : 1;
       const sinT = p.tiltAngle ? Math.sin(p.tiltAngle) : 0;
       mv[0] = cosT * pw;
@@ -1059,7 +1073,8 @@ export class RendererEngine {
           isFlat2DPreview,
           pose.pTf,
           pose.tf,
-          pose.trState
+          pose.trState,
+          { isSceneView, camDist, nearPlane }
         );
         envParticles = rawParts.map((p) => ({
           mvp: Array.from(p.mvp),
@@ -1092,7 +1107,14 @@ export class RendererEngine {
           texW = Math.max(16, drawable.w || layer.width || 256);
           texH = Math.max(16, drawable.h || layer.height || 128);
           const isCharTextFallback = layer.type === 'text' && layer.textAnimUnit === 'char';
-          this._encodeDrawableForNative(texKey, drawable.el, drawable.token ?? 1, uploadedTokens, textureUploads, isCharTextFallback ? 0 : (isPlaying && !isDirectExport));
+          this._encodeDrawableForNative(
+            texKey,
+            drawable.el,
+            drawable.token ?? 1,
+            uploadedTokens,
+            textureUploads,
+            isCharTextFallback ? (isPlaying && !isDirectExport ? 28 : 0) : (isPlaying && !isDirectExport)
+          );
         }
       } else if (layer.type === 'image') {
         const isDirectFile = Boolean(mediaItem && !mediaItem.isGif && fileName && !String(mediaItem.url || '').startsWith('data:'));
@@ -1491,7 +1513,7 @@ export class RendererEngine {
     let staticEligible = Boolean(
       fullNative &&
       !isDirectExport &&
-      !this.viewport3D?.enabled &&
+      !(this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') &&
       !camMotionBlur &&
       !hasCamKeyframes &&
       textureUploads.length === 0 &&
@@ -1614,7 +1636,7 @@ export class RendererEngine {
   buildNativeTimeDelta(project, frame, mediaMap, isPlaying = true, isFlat2DPreview = true) {
     const snap = this._nativeStaticScene;
     if (!snap || snap.projectRef !== project || !project || !Array.isArray(project.layers)) return null;
-    if (this.viewport3D?.enabled || Boolean(isFlat2DPreview) !== snap.isFlat2DPreview) return null;
+    if ((this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') || Boolean(isFlat2DPreview) !== snap.isFlat2DPreview) return null;
     const fps = Math.max(1, project.fps || 30);
     if (fps !== snap.fps || project.width !== snap.width || project.height !== snap.height) return null;
     if ((project.backgroundMode || 'color') !== snap.bgMode) return null;
@@ -1702,7 +1724,7 @@ export class RendererEngine {
     const fullNative = Boolean(opts?.fullNative);
     const isDirectExport = Boolean(opts?.isDirectExport);
     if (!fullNative || isDirectExport || !project || !Array.isArray(project.layers)) return null;
-    if (this.viewport3D?.enabled) return null;
+    if (this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') return null;
 
     const f0 = Math.floor(Number(startFrame));
     if (!Number.isFinite(f0) || f0 < 0) return null;
@@ -1807,8 +1829,13 @@ export class RendererEngine {
       if (layer.type !== 'video' && layer.type !== 'image' && layer.type !== 'text' && layer.type !== 'shape' && layer.type !== 'adjustment') {
         return false;
       }
-      if (layer.type === 'text' && layer.textAnim?.type && layer.textAnim.type !== 'none') return false;
-      if (layer.type === 'text' && layer.textAnimUnit === 'char' && KeyframeEngine.hasAnyPresetKeyframes(layer)) return false;
+      if (
+        layer.type === 'text' &&
+        layer.textAnimUnit === 'char' &&
+        (KeyframeEngine.hasAnyPresetKeyframes(layer) || (layer.textAnim?.type && layer.textAnim.type !== 'none'))
+      ) {
+        return false;
+      }
       if ((layer.type === 'text' || layer.type === 'shape') && layer.keyframes) {
         for (const [k, arr] of Object.entries(layer.keyframes)) {
           if (Array.isArray(arr) && arr.length > 0 && DYNAMIC_DRAWABLE_KF_PROPS.has(k)) {
@@ -4290,26 +4317,40 @@ export class RendererEngine {
           promises.push(
             new Promise((resolve) => {
               let settled = false;
+              let timer = null;
               const done = () => {
                 if (settled) return;
                 settled = true;
+                if (timer) clearTimeout(timer);
                 vid.removeEventListener('seeked', done);
                 vid.removeEventListener('loadeddata', done);
                 vid.removeEventListener('canplay', done);
+                vid.removeEventListener('error', done);
                 if (vid.readyState >= 2 && vid.videoWidth > 0) {
                   this.captureVideoFallbackFrame(mediaItem.id, vid);
                 }
                 resolve();
               };
-              vid.addEventListener('seeked', done, { once: true });
-              vid.addEventListener('loadeddata', done, { once: true });
-              vid.addEventListener('canplay', done, { once: true });
-              if (needsSeek) {
-                try { vid.currentTime = clampedTime; } catch {}
-              } else if (vid.readyState < 2) {
-                try { vid.currentTime = clampedTime > 0 ? clampedTime : 0.001; } catch {}
+              const beginSeek = () => {
+                if (settled) return;
+                const stillNeedsSeek = Math.abs((vid.currentTime || 0) - clampedTime) > seekThreshold;
+                if (stillNeedsSeek) {
+                  vid.addEventListener('seeked', done, { once: true });
+                  try { vid.currentTime = clampedTime; } catch { done(); }
+                } else if (vid.readyState >= 2) {
+                  done();
+                } else {
+                  vid.addEventListener('loadeddata', done, { once: true });
+                  vid.addEventListener('canplay', done, { once: true });
+                }
+              };
+              vid.addEventListener('error', done, { once: true });
+              timer = setTimeout(done, 700);
+              if (vid.readyState < 1) {
+                vid.addEventListener('loadedmetadata', beginSeek, { once: true });
+              } else {
+                beginSeek();
               }
-              setTimeout(done, 480);
             })
           );
         } else if (vid.readyState < 1 || vid.seeking) {
@@ -4541,12 +4582,18 @@ export class RendererEngine {
     const strokeActive = (tp.outlineEnabled !== false) && (Number(tp.strokeWidth) || 0) > 0;
     const strokeW = strokeActive ? (Number(tp.strokeWidth) || 0) : 0;
     const strokeCol = tp.strokeColor || '#A3FF12';
+    const fillOpacity = Math.max(0, Math.min(1, Number(tp.textFillOpacity ?? 1)));
+    const strokeOpacity = Math.max(0, Math.min(1, Number(tp.strokeOpacity ?? 1)));
+    const gradOn = Boolean(tp.gradientEnabled);
+    const gradCol2 = tp.gradientColor2 || '#A3FF12';
+    const sGradOn = Boolean(tp.strokeGradientEnabled);
+    const sGradCol2 = tp.strokeGradientColor2 || '#7C4DFF';
     const shBlur = Number(tp.shadowBlur) || 0;
     const shOffX = Number(tp.shadowOffsetX) || 0;
     const shOffY = Number(tp.shadowOffsetY ?? 3);
     const shCol = tp.shadowColor || 'rgba(0,0,0,0.6)';
     const align = tp.align || 'center';
-    const sig = `${lines.join('\n')}|${w}|${h}|${fontSpec}|${resolvedTextColor}|${align}|${strokeActive ? 1 : 0}|${strokeW}|${strokeCol}|${shBlur}|${shOffX}|${shOffY}|${shCol}|${letterSpacing}|${wordSpacing}|${startY}|${xOffset}|${curveDeg}|${tp.underline ? 1 : 0}`;
+    const sig = `${lines.join('\n')}|${w}|${h}|${fontSpec}|${resolvedTextColor}|${fillOpacity}|${gradOn ? gradCol2 : ''}|${align}|${strokeActive ? 1 : 0}|${strokeW}|${strokeCol}|${strokeOpacity}|${sGradOn ? sGradCol2 : ''}|${shBlur}|${shOffX}|${shOffY}|${shCol}|${letterSpacing}|${wordSpacing}|${startY}|${xOffset}|${curveDeg}|${tp.underline ? 1 : 0}`;
 
     let entry = this._charGlyphCache.get(layer.id);
     if (!entry || entry.sig !== sig) {
@@ -4628,13 +4675,35 @@ export class RendererEngine {
         }
         const cx = gw * 0.5;
         const cy = gh * 0.5;
-        if (strokeActive) {
+        if (strokeActive && strokeOpacity > 0.005) {
+          spCtx.save();
+          spCtx.globalAlpha = strokeOpacity;
           spCtx.lineWidth = strokeW;
-          spCtx.strokeStyle = strokeCol;
+          if (sGradOn) {
+            const sg = spCtx.createLinearGradient(cx - chW * 0.5, cy - fontSize * 0.45, cx + chW * 0.5, cy + fontSize * 0.45);
+            sg.addColorStop(0, strokeCol);
+            sg.addColorStop(1, sGradCol2);
+            spCtx.strokeStyle = sg;
+          } else {
+            spCtx.strokeStyle = strokeCol;
+          }
           spCtx.strokeText(g.chStr, cx, cy);
+          spCtx.restore();
         }
-        spCtx.fillStyle = resolvedTextColor;
-        spCtx.fillText(g.chStr, cx, cy);
+        if (fillOpacity > 0.005) {
+          spCtx.save();
+          spCtx.globalAlpha = fillOpacity;
+          if (gradOn) {
+            const fg = spCtx.createLinearGradient(cx - chW * 0.5, cy - fontSize * 0.45, cx + chW * 0.5, cy + fontSize * 0.45);
+            fg.addColorStop(0, resolvedTextColor);
+            fg.addColorStop(1, gradCol2);
+            spCtx.fillStyle = fg;
+          } else {
+            spCtx.fillStyle = resolvedTextColor;
+          }
+          spCtx.fillText(g.chStr, cx, cy);
+          spCtx.restore();
+        }
         if (tp.underline && g.chW > 1) {
           spCtx.strokeStyle = resolvedTextColor;
           spCtx.lineWidth = Math.max(2, Math.round(fontSize * 0.065));
@@ -4669,19 +4738,19 @@ export class RendererEngine {
           outlineEnabled: ts.outlineEnabled,
           strokeWidth: ts.strokeWidth,
           strokeColor: ts.strokeColor,
+          strokeOpacity: ts.strokeOpacity,
           strokeGradientEnabled: ts.strokeGradientEnabled,
           strokeGradientColor2: ts.strokeGradientColor2,
           gradientEnabled: ts.gradientEnabled,
           gradientColor2: ts.gradientColor2,
           color: ts.color,
+          textFillOpacity: ts.textFillOpacity,
           shadowBlur: ts.shadowBlur
         }
       : baseTp;
-    if (resolvedTp.bgEnabled || resolvedTp.gradientEnabled || resolvedTp.strokeGradientEnabled) return null;
+    if (resolvedTp.bgEnabled) return null;
     const needsSplitPasses = Boolean(
       ts && (
-        ts.textFillOpacity < 0.999 ||
-        ts.strokeOpacity < 0.999 ||
         ts.textBlur > 0.05 ||
         ts.strokeBlur > 0.05 ||
         ts.textGlow > 0.1 ||
@@ -6516,7 +6585,8 @@ export class RendererEngine {
               isFlat2DPreview,
               layerParentTf,
               tf,
-              trState
+              trState,
+              { isSceneView, camDist, nearPlane }
             );
             if (particleList.length === 0) continue;
 
@@ -9283,7 +9353,7 @@ export class RendererEngine {
   capturePreviewThumbnailDataUrl(maxW = 128, maxH = 96) {
     try {
       if (
-        this.fullNativeOffload &&
+        (this.fullNativeOffload || this.offloadBackground) &&
         typeof window !== 'undefined' &&
         window.AndroidBridge?.captureNativePreviewSnapshot
       ) {

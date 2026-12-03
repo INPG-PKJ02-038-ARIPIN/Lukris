@@ -123,6 +123,40 @@ class NativeVideoAnalyzer(
         }
     }
 
+    fun startPointTrackJob(params: JSONObject): Boolean {
+        val jobId = params.optString("jobId", "").trim()
+        if (jobId.isEmpty() || executor.isShutdown) return false
+        val cancelFlag = AtomicBoolean(false)
+        cancelledJobs[jobId] = cancelFlag
+
+        return try {
+            executor.submit {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                } catch (_: Exception) {}
+                proxyWorker?.setAnalysisActive(true)
+                try {
+                    val res = runPointTrackInternal(jobId, params, cancelFlag)
+                    if (cancelFlag.get()) {
+                        onError(jobId, "Tracking cancelled")
+                    } else {
+                        onComplete(jobId, res)
+                    }
+                } catch (e: Exception) {
+                    val msg = if (cancelFlag.get()) "Tracking cancelled" else (e.message ?: "native_point_tracking_failed")
+                    onError(jobId, msg)
+                } finally {
+                    cancelledJobs.remove(jobId)
+                    proxyWorker?.setAnalysisActive(false)
+                }
+            }
+            true
+        } catch (_: Exception) {
+            cancelledJobs.remove(jobId)
+            false
+        }
+    }
+
     private fun resolveVideoFile(params: JSONObject): Pair<File, Boolean> {
         val mediaId = params.optString("mediaId", "").trim()
         val proxyName = params.optString("proxyFileName", "").trim()
@@ -275,8 +309,12 @@ class NativeVideoAnalyzer(
         val stride = if (format.containsKey(MediaFormat.KEY_STRIDE)) {
             max(rawW, format.getInteger(MediaFormat.KEY_STRIDE))
         } else rawW
+        val sliceH = if (format.containsKey("slice-height")) {
+            max(rawH, format.getInteger("slice-height"))
+        } else rawH
         val basePos = max(buf.position(), infoOffset)
         val cap = buf.limit()
+        val yLimit = min(cap, basePos + sliceH * stride)
         val invAw = 1f / max(1, aw)
         val invAh = 1f / max(1, ah)
 
@@ -306,7 +344,7 @@ class NativeVideoAnalyzer(
                     }
                 }
                 val pos = basePos + (cropT + ry) * stride + (cropL + rx)
-                outGray[outRow + ox] = if (pos in basePos until cap) (buf.get(pos).toInt() and 0xFF).toFloat() else 0f
+                outGray[outRow + ox] = if (pos in basePos until yLimit) (buf.get(pos).toInt() and 0xFF).toFloat() else 0f
             }
         }
     }
@@ -445,6 +483,11 @@ class NativeVideoAnalyzer(
     ) {
         if (targetTimesUs.isEmpty()) return
 
+        val order = (targetTimesUs.indices).sortedBy { targetTimesUs[it] }
+        val isMonotonic = order.indices.all { order[it] == it }
+        val emitted = BooleanArray(targetTimesUs.size)
+        var detectedRot = 0
+
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -466,13 +509,10 @@ class NativeVideoAnalyzer(
 
             extractor.selectTrack(videoTrackIndex)
             val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: "video/avc"
-            val rotationDeg = probeVideoRotation(file, trackFormat)
+            detectedRot = probeVideoRotation(file, trackFormat)
 
             codec = openConfiguredDecoder(extractor, videoTrackIndex, mime)
 
-            // Sort target indices ascending so extractor only seeks once forward
-            val order = (targetTimesUs.indices).sortedBy { targetTimesUs[it] }
-            val isMonotonic = order.indices.all { order[it] == it }
             val startSeekUs = max(0L, targetTimesUs[order.first()] - 250_000L)
             extractor.seekTo(startSeekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
@@ -491,6 +531,7 @@ class NativeVideoAnalyzer(
             val lutBuf = IntArray(aw * ah)
             val lutKey = longArrayOf(Long.MIN_VALUE)
             var emptyPolls = 0
+            var totalEmptyPolls = 0
 
             while (!outputDone && orderPos < order.size && !cancelFlag.get()) {
                 if (!inputDone) {
@@ -515,18 +556,20 @@ class NativeVideoAnalyzer(
                         curOutFormat = codec.outputFormat
                         lutKey[0] = Long.MIN_VALUE
                         emptyPolls = 0
+                        totalEmptyPolls = 0
                     }
                     outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        if (++emptyPolls > 400 && inputDone) {
-                            // Watchdog: avoid indefinite hang if codec drops EOS signal
+                        totalEmptyPolls++
+                        if ((++emptyPolls > 400 && inputDone) || totalEmptyPolls > 1200) {
                             if (hasTailFrame) {
                                 while (orderPos < order.size && !cancelFlag.get()) {
                                     val origIdx = order[orderPos]
+                                    emitted[origIdx] = true
                                     if (isMonotonic) {
                                         val emitBuf = if (useA) sampleBufA else sampleBufB
                                         useA = !useA
                                         System.arraycopy(tailBuf, 0, emitBuf, 0, tailBuf.size)
-                                        onSampleDecoded(origIdx, emitBuf, null, rotationDeg)
+                                        onSampleDecoded(origIdx, emitBuf, null, detectedRot)
                                     } else {
                                         val compact = ByteArray(aw * ah) { k ->
                                             tailBuf[k].roundToInt().coerceIn(0, 255).toByte()
@@ -541,6 +584,7 @@ class NativeVideoAnalyzer(
                     }
                     outIdx >= 0 -> {
                         emptyPolls = 0
+                        totalEmptyPolls = 0
                         val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         val hasFrame = info.size > 0
                         val ptsUs = info.presentationTimeUs
@@ -557,11 +601,11 @@ class NativeVideoAnalyzer(
                                 } catch (_: Exception) {}
 
                                 if (img != null) {
-                                    extractDownsampledLuma(img, aw, ah, rotationDeg, firstBuf, lutBuf, lutKey)
+                                    extractDownsampledLuma(img, aw, ah, detectedRot, firstBuf, lutBuf, lutKey)
                                 } else {
                                     val outBuf = codec.getOutputBuffer(outIdx)
                                     if (outBuf != null) {
-                                        extractLumaFromByteBuffer(outBuf, curOutFormat, aw, ah, rotationDeg, firstBuf, info.offset)
+                                        extractLumaFromByteBuffer(outBuf, curOutFormat, aw, ah, detectedRot, firstBuf, info.offset)
                                     }
                                 }
                                 System.arraycopy(firstBuf, 0, tailBuf, 0, firstBuf.size)
@@ -573,6 +617,7 @@ class NativeVideoAnalyzer(
                                     val origIdx = order[orderPos]
                                     val tgtUs = targetTimesUs[origIdx]
                                     if (ptsUs >= tgtUs - 2_000L || isEos) {
+                                        emitted[origIdx] = true
                                         if (isMonotonic) {
                                             val emitBuf = if (emittedHere == 0) {
                                                 firstBuf
@@ -582,7 +627,7 @@ class NativeVideoAnalyzer(
                                                 System.arraycopy(firstBuf, 0, nextBuf, 0, firstBuf.size)
                                                 nextBuf
                                             }
-                                            onSampleDecoded(origIdx, emitBuf, img, rotationDeg)
+                                            onSampleDecoded(origIdx, emitBuf, img, detectedRot)
                                         } else {
                                             val compact = ByteArray(aw * ah) { k ->
                                                 firstBuf[k].roundToInt().coerceIn(0, 255).toByte()
@@ -602,12 +647,12 @@ class NativeVideoAnalyzer(
                                     img = codec.getOutputImage(outIdx)
                                 } catch (_: Exception) {}
                                 if (img != null) {
-                                    extractDownsampledLuma(img, aw, ah, rotationDeg, tailBuf, lutBuf, lutKey)
+                                    extractDownsampledLuma(img, aw, ah, detectedRot, tailBuf, lutBuf, lutKey)
                                     try { img.close() } catch (_: Exception) {}
                                 } else {
                                     val outBuf = codec.getOutputBuffer(outIdx)
                                     if (outBuf != null) {
-                                        extractLumaFromByteBuffer(outBuf, curOutFormat, aw, ah, rotationDeg, tailBuf, info.offset)
+                                        extractLumaFromByteBuffer(outBuf, curOutFormat, aw, ah, detectedRot, tailBuf, info.offset)
                                     }
                                 }
                                 hasTailFrame = true
@@ -616,11 +661,12 @@ class NativeVideoAnalyzer(
                         } else if (isEos && hasTailFrame) {
                             while (orderPos < order.size && !cancelFlag.get()) {
                                 val origIdx = order[orderPos]
+                                emitted[origIdx] = true
                                 if (isMonotonic) {
                                     val emitBuf = if (useA) sampleBufA else sampleBufB
                                     useA = !useA
                                     System.arraycopy(tailBuf, 0, emitBuf, 0, tailBuf.size)
-                                    onSampleDecoded(origIdx, emitBuf, null, rotationDeg)
+                                    onSampleDecoded(origIdx, emitBuf, null, detectedRot)
                                 } else {
                                     val compact = ByteArray(aw * ah) { k ->
                                         tailBuf[k].roundToInt().coerceIn(0, 255).toByte()
@@ -642,14 +688,58 @@ class NativeVideoAnalyzer(
                 for (i in targetTimesUs.indices) {
                     if (cancelFlag.get()) break
                     val bytes = storedFrames[i] ?: continue
+                    emitted[i] = true
                     for (k in bytes.indices) scratch[k] = (bytes[k].toInt() and 0xFF).toFloat()
-                    onSampleDecoded(i, scratch, null, rotationDeg)
+                    onSampleDecoded(i, scratch, null, detectedRot)
                 }
             }
+        } catch (_: Exception) {
+            // Fall through to MediaMetadataRetriever rescue pass for any missed samples
         } finally {
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}
             try { extractor.release() } catch (_: Exception) {}
+        }
+
+        // MediaMetadataRetriever rescue pass if MediaCodec dropped/missed timestamps or failed to configure
+        if (!cancelFlag.get() && emitted.any { !it }) {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(file.absolutePath)
+                val scratch = FloatArray(aw * ah)
+                for (i in targetTimesUs.indices) {
+                    if (emitted[i] || cancelFlag.get()) continue
+                    val bmp = try {
+                        mmr.getFrameAtTime(targetTimesUs[i], MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            ?: mmr.getFrameAtTime(targetTimesUs[i], MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
+                    } catch (_: Exception) {
+                        null
+                    } ?: continue
+                    try {
+                        val bw = max(1, bmp.width)
+                        val bh = max(1, bmp.height)
+                        for (oy in 0 until ah) {
+                            val sy = (((oy + 0.5f) / ah) * bh).toInt().coerceIn(0, bh - 1)
+                            val rowOff = oy * aw
+                            for (ox in 0 until aw) {
+                                val sx = (((ox + 0.5f) / aw) * bw).toInt().coerceIn(0, bw - 1)
+                                val px = bmp.getPixel(sx, sy)
+                                val r = (px shr 16) and 0xFF
+                                val g = (px shr 8) and 0xFF
+                                val b = px and 0xFF
+                                scratch[rowOff + ox] = (0.299f * r + 0.587f * g + 0.114f * b)
+                            }
+                        }
+                        emitted[i] = true
+                        onSampleDecoded(i, scratch.copyOf(), null, detectedRot)
+                    } finally {
+                        try { bmp.recycle() } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { mmr.release() } catch (_: Exception) {}
+            }
         }
     }
 
@@ -859,5 +949,132 @@ class NativeVideoAnalyzer(
         return JSONObject()
             .put("usedProxy", usedProxy)
             .put("tracks", tracksJson)
+    }
+
+    private fun runPointTrackInternal(
+        jobId: String,
+        params: JSONObject,
+        cancelFlag: AtomicBoolean
+    ): JSONObject {
+        val (file, usedProxy) = resolveVideoFile(params)
+        val aw = params.optInt("aw", 224).coerceIn(120, 320)
+        val ah = params.optInt("ah", 140).coerceIn(84, 320)
+        val projW = params.optDouble("projWidth", 1080.0).toFloat()
+        val projH = params.optDouble("projHeight", 1920.0).toFloat()
+        val analysisScale = params.optDouble("analysisScale", 0.25)
+        val projScaleX = params.optDouble("projScaleX", 1.0 / analysisScale)
+        val projOffsetX = params.optDouble("projOffsetX", -projW * 0.5)
+        val projScaleY = params.optDouble("projScaleY", 1.0 / analysisScale)
+        val projOffsetY = params.optDouble("projOffsetY", -projH * 0.5)
+
+        val anchorFrame = params.optInt("anchorFrame", 0)
+        val targetX = params.optDouble("targetX", 0.0)
+        val targetY = params.optDouble("targetY", 0.0)
+        val direction = params.optString("direction", "forward")
+        val patchR = params.optInt("patchR", 9).coerceIn(4, 24)
+        val searchR = params.optInt("searchR", 24).coerceIn(8, 64)
+        val trackScale = params.optBoolean("trackScale", true)
+        val trackTilt3D = params.optBoolean("trackTilt3D", true)
+        val minConfidence = params.optDouble("minConfidence", 0.48).toFloat()
+        val maxCoastFrames = params.optInt("maxCoastFrames", 8).coerceIn(0, 20)
+
+        val specs = params.getJSONArray("sampleSpecs")
+        val total = specs.length()
+        val frames = IntArray(total)
+        val targetTimesUs = LongArray(total)
+        var anchorIdx = 0
+        for (i in 0 until total) {
+            val s = specs.getJSONObject(i)
+            frames[i] = s.getInt("frame")
+            targetTimesUs[i] = secondsToMicros(s.getDouble("srcSec"))
+            if (frames[i] == anchorFrame) anchorIdx = i
+        }
+
+        val grays = Array(total) { FloatArray(0) }
+        var lastDecodeEmitMs = 0L
+        decodeTargetsSequentially(file, targetTimesUs, aw, ah, cancelFlag) { idx, gray, _, _ ->
+            grays[idx] = gray.copyOf()
+            val now = System.currentTimeMillis()
+            if (now - lastDecodeEmitMs >= 85L || idx == total - 1) {
+                lastDecodeEmitMs = now
+                val pct = min(65, (((idx + 1).toDouble() / max(1, total)) * 65.0).roundToInt())
+                onProgress(
+                    jobId,
+                    JSONObject()
+                        .put("pct", pct)
+                        .put("phase", "decode")
+                        .put("frame", frames[idx])
+                        .put("count", idx + 1)
+                        .put("score", 1.0)
+                )
+            }
+        }
+
+        if (cancelFlag.get() || grays[anchorIdx].isEmpty()) {
+            throw IllegalStateException("native_point_track_no_anchor_frame")
+        }
+
+        var lastTrackEmitMs = 0L
+        val tracked = NativeVisionAlgorithms.trackPointOverFrames(
+            frames = frames,
+            grays = grays,
+            anchorIdx = anchorIdx,
+            aw = aw,
+            ah = ah,
+            projWidth = projW,
+            projHeight = projH,
+            projScaleX = projScaleX,
+            projOffsetX = projOffsetX,
+            projScaleY = projScaleY,
+            projOffsetY = projOffsetY,
+            targetX = targetX,
+            targetY = targetY,
+            patchR = patchR,
+            searchR = searchR,
+            direction = direction,
+            trackScale = trackScale,
+            trackTilt3D = trackTilt3D,
+            minConfidence = minConfidence,
+            maxCoastFrames = maxCoastFrames
+        ) { stepPct, sample, count ->
+            val now = System.currentTimeMillis()
+            if (now - lastTrackEmitMs >= 70L || stepPct >= 98) {
+                lastTrackEmitMs = now
+                val overallPct = 65 + (stepPct * 0.34).roundToInt().coerceIn(0, 34)
+                onProgress(
+                    jobId,
+                    JSONObject()
+                        .put("pct", overallPct)
+                        .put("phase", "track")
+                        .put("frame", sample.frame)
+                        .put("count", count)
+                        .put("score", sample.score)
+                        .put("coasting", sample.coasting)
+                        .put("x", sample.x)
+                        .put("y", sample.y)
+                )
+            }
+        }
+
+        val ptsJson = JSONArray()
+        for (pt in tracked) {
+            ptsJson.put(
+                JSONObject()
+                    .put("frame", pt.frame)
+                    .put("x", pt.x)
+                    .put("y", pt.y)
+                    .put("z", pt.z)
+                    .put("scale", pt.scale)
+                    .put("rotation", pt.rotation)
+                    .put("rotX", pt.rotX)
+                    .put("rotY", pt.rotY)
+                    .put("score", pt.score)
+                    .put("coasting", pt.coasting)
+            )
+        }
+        return JSONObject()
+            .put("usedProxy", usedProxy)
+            .put("anchorFrame", anchorFrame)
+            .put("points", ptsJson)
     }
 }

@@ -33,9 +33,9 @@ class NativeAudioPreviewPlayer(
 ) {
     companion object {
         private const val DEFAULT_SAMPLE_RATE = 44100
-        private const val STARTUP_GRACE_MS = 400L
-        private const val DRIFT_RESYNC_THRESHOLD_MS = 180.0
-        private const val RESYNC_COOLDOWN_MS = 550L
+        private const val STARTUP_GRACE_MS = 220L
+        private const val DRIFT_RESYNC_THRESHOLD_MS = 80.0
+        private const val RESYNC_COOLDOWN_MS = 400L
     }
 
     private data class TrackSpec(
@@ -241,6 +241,27 @@ class NativeAudioPreviewPlayer(
         }
     }
 
+    fun getClockJson(): JSONObject {
+        val token = sessionToken.get()
+        val arr = JSONArray()
+        for (runner in runners.values) {
+            if (runner.token != token || !runner.isPlayingAudio()) continue
+            val consumedFrames = runner.consumedFramesCount()
+            if (consumedFrames <= 0L) continue
+            val srcSec = runner.estimateCurrentSrcSec() ?: continue
+            if (!srcSec.isFinite()) continue
+            arr.put(
+                JSONObject()
+                    .put("layerId", runner.layerIdName())
+                    .put("srcSec", srcSec)
+                    .put("speed", runner.currentSpeed().toDouble())
+            )
+        }
+        return JSONObject()
+            .put("playing", arr.length() > 0)
+            .put("tracks", arr)
+    }
+
     private inner class TrackRunner(
         val token: Long,
         initialSpec: TrackSpec,
@@ -274,6 +295,20 @@ class NativeAudioPreviewPlayer(
         fun hasStarted(): Boolean = startedFlag.get()
         fun isStopped(): Boolean = stoppedFlag.get()
         fun isPlayingAudio(): Boolean = playingAudio && !stoppedFlag.get() && !ended
+        fun layerIdName(): String = layerId
+        fun currentSpeed(): Float = desiredSpeed
+
+        fun consumedFramesCount(): Long {
+            if (!playingAudio || stoppedFlag.get() || ended) return 0L
+            val track = audioTrack ?: return 0L
+            return try {
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) return 0L
+                val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                max(0L, head - anchorHeadFrames)
+            } catch (_: Throwable) {
+                0L
+            }
+        }
 
         fun updateTarget(srcSec: Double, speed: Float, volume: Float) {
             desiredSrcSec = srcSec.coerceAtLeast(0.0)
@@ -337,7 +372,7 @@ class NativeAudioPreviewPlayer(
             val chMask = if (outChannels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
             val minBuf = AudioTrack.getMinBufferSize(sr, chMask, AudioFormat.ENCODING_PCM_16BIT)
             if (minBuf <= 0) return null
-            val targetBuf = max(minBuf * 2, (sr / 8) * outChannels * 2) // ~125ms buffer
+            val targetBuf = max(minBuf * 2, (sr / 20) * outChannels * 2) // ~50ms low-latency buffer
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
@@ -438,7 +473,7 @@ class NativeAudioPreviewPlayer(
                 codec.configure(format, null, null, 0)
                 codec.start()
 
-                var skipUntilPtsUs = if (startTargetUs > 0L) startTargetUs - 10_000L else -1L
+                var skipUntilPtsUs = if (startTargetUs > 0L) max(0L, startTargetUs - 2_000L) else -1L
                 var track: AudioTrack? = null
                 var trackChannels = 0
                 var trackSampleRate = 0
@@ -457,7 +492,7 @@ class NativeAudioPreviewPlayer(
                         try {
                             codec.flush()
                             extractor.seekTo(max(0L, seekReqUs - 25_000L), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                            skipUntilPtsUs = seekReqUs - 10_000L
+                            skipUntilPtsUs = if (seekReqUs > 0L) max(0L, seekReqUs - 2_000L) else -1L
                             inputDone = false
                             outputDone = false
                             anchored = false

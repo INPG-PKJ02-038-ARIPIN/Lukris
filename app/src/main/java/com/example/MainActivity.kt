@@ -628,25 +628,67 @@ class MainActivity : ComponentActivity() {
                 for ((idx, uri) in uris.withIndex()) {
                     val probe = probes[idx]
                     val idLit = JSONObject.quote(probe.id)
+                    val isVideoProbe = probe.type == "video"
+                    var itemFailureReason: String? = null
                     try {
-                        val importedObj = storageHelper.referenceUri(uri, forcedCategory, probe.id, registerImmediately = true) { doneBytes, totalBytes ->
-                            val frac = if (totalBytes > 0L) (doneBytes.toDouble() / totalBytes.toDouble()).coerceIn(0.0, 1.0) else 1.0
-                            val overallPct = (((idx.toDouble() + frac) / totalFiles.toDouble()) * 100.0).toInt().coerceIn(0, 99)
-                            evalJs("window.__mfNative && window.__mfNative.onMediaImportProgress && window.__mfNative.onMediaImportProgress(${idx + 1}, $totalFiles, $overallPct);")
-                            evalJs("window.__mfNative && window.__mfNative.onMediaImportItemProgress && window.__mfNative.onMediaImportItemProgress($idLit, ${(frac * 99.0).toInt().coerceIn(0, 99)}, 'referencing');")
-                        }
+                        val importedObj = storageHelper.referenceUri(
+                            uri = uri,
+                            forcedCategory = forcedCategory,
+                            preAssignedId = probe.id,
+                            registerImmediately = true,
+                            onProgress = { doneBytes, totalBytes ->
+                                val frac = if (totalBytes > 0L) (doneBytes.toDouble() / totalBytes.toDouble()).coerceIn(0.0, 1.0) else 1.0
+                                val overallPct = (((idx.toDouble() + frac) / totalFiles.toDouble()) * 100.0).toInt().coerceIn(0, 99)
+                                evalJs("window.__mfNative && window.__mfNative.onMediaImportProgress && window.__mfNative.onMediaImportProgress(${idx + 1}, $totalFiles, $overallPct);")
+                            },
+                            onStageProgress = { stagePct, stageName ->
+                                val scaledPct = if (isVideoProbe) {
+                                    (stagePct * 0.25).toInt().coerceIn(0, 25)
+                                } else {
+                                    stagePct.coerceIn(0, 99)
+                                }
+                                val stageLit = JSONObject.quote(stageName)
+                                evalJs("window.__mfNative && window.__mfNative.onMediaImportItemProgress && window.__mfNative.onMediaImportItemProgress($idLit, $scaledPct, $stageLit);")
+                            },
+                            onFailureReason = { reason ->
+                                itemFailureReason = reason
+                            }
+                        )
                         if (importedObj != null) {
                             successCount++
+                            val mediaType = importedObj.optString("type", probe.type)
+                            val proxyStatus = if (mediaType == "video" && ::videoProxyWorker.isInitialized) {
+                                val mediaId = importedObj.optString("id", probe.id).trim()
+                                val fileName = importedObj.optString("fileName", "").trim()
+                                if (mediaId.isNotEmpty() && fileName.isNotEmpty()) {
+                                    videoProxyWorker.enqueue(
+                                        VideoProxyWorker.ProxyJob(
+                                            mediaId = mediaId,
+                                            fileName = fileName,
+                                            width = importedObj.optInt("width", 0),
+                                            height = importedObj.optInt("height", 0),
+                                            durationMs = importedObj.optLong("durationMs", 0L)
+                                        )
+                                    )
+                                } else {
+                                    "skipped"
+                                }
+                            } else if (mediaType == "video") {
+                                "skipped"
+                            } else {
+                                "none"
+                            }
+                            importedObj.put("proxyStatus", proxyStatus)
                             val itemLit = importedObj.toString()
                             evalJs("window.__mfNative && window.__mfNative.onMediaItemReady && window.__mfNative.onMediaItemReady($itemLit);")
                         } else {
-                            lastErrorText = "Gagal membaca ${probe.name}"
+                            lastErrorText = itemFailureReason ?: "Gagal membaca ${probe.name}"
                             val errLit = JSONObject.quote(lastErrorText)
                             evalJs("window.__mfNative && window.__mfNative.onMediaImportItemError && window.__mfNative.onMediaImportItemError($idLit, $errLit);")
                         }
                     } catch (t: Throwable) {
-                        lastErrorText = t.message ?: "Gagal membaca file"
-                        NativeRuntimeLogStore.log("import", "error", "Exception referensi URI: ${t.message}", "MainActivity")
+                        lastErrorText = itemFailureReason ?: t.message?.takeIf { it.isNotBlank() } ?: "Gagal membaca file (${t.javaClass.simpleName})"
+                        NativeRuntimeLogStore.log("import", "error", "Exception referensi URI: $lastErrorText", "MainActivity")
                         val errLit = JSONObject.quote(lastErrorText)
                         evalJs("window.__mfNative && window.__mfNative.onMediaImportItemError && window.__mfNative.onMediaImportItemError($idLit, $errLit);")
                     }

@@ -395,8 +395,15 @@ class MotionFlowApp {
     WasmBridge.tryInit();
     this.mediaItems = (await ProjectStorage.listMediaItems()).map((m) => {
       if (!m || typeof m !== 'object') return m;
-      if (m.importing) {
-        return { ...m, importing: false, progressPct: 100, importStage: 'ready' };
+      const staleProxy = m.type === 'video' && (m.proxyStatus === 'queued' || m.proxyStatus === 'processing');
+      if (m.importing || staleProxy) {
+        return {
+          ...m,
+          importing: false,
+          progressPct: 100,
+          importStage: m.importStage === 'error' ? 'error' : 'ready',
+          proxyStatus: staleProxy ? 'skipped' : (m.proxyStatus || 'none')
+        };
       }
       return m;
     });
@@ -6913,6 +6920,7 @@ class MotionFlowApp {
 
   isMediaItemReady(item) {
     if (!item) return false;
+    if (item.importStage === 'error') return false;
     if (item.importing === true) return false;
     if (Number.isFinite(Number(item.progressPct)) && Number(item.progressPct) < 100) return false;
     if (item.type === 'video' && (item.proxyStatus === 'queued' || item.proxyStatus === 'processing')) return false;
@@ -7504,7 +7512,7 @@ class MotionFlowApp {
   }
 
   async deleteMediaFromLibrary(mediaItem) {
-    if (!mediaItem || !this.isMediaItemReady(mediaItem)) {
+    if (!mediaItem || (!this.isMediaItemReady(mediaItem) && mediaItem.importStage !== 'error')) {
       this.showToast('Tidak dapat menghapus media yang sedang diproses');
       return;
     }
@@ -7567,6 +7575,10 @@ class MotionFlowApp {
     for (const r of refs) {
       if (!r || typeof r !== 'object' || !r.id) continue;
       const existing = byId.get(r.id);
+      const mergedProxy = (existing?.proxyStatus || r.proxyStatus || (r.type === 'video' ? 'skipped' : 'none'));
+      const sanitizedProxy = (r.type === 'video' && (mergedProxy === 'queued' || mergedProxy === 'processing'))
+        ? 'skipped'
+        : mergedProxy;
       const merged = existing
         ? {
             ...r,
@@ -7580,12 +7592,14 @@ class MotionFlowApp {
             width: Number(existing.width) || Number(r.width) || 0,
             height: Number(existing.height) || Number(r.height) || 0,
             durationMs: Number(existing.durationMs) || Number(r.durationMs) || 0,
+            proxyStatus: sanitizedProxy,
             importing: false,
             progressPct: 100,
             importStage: 'ready'
           }
         : {
             ...r,
+            proxyStatus: sanitizedProxy,
             importing: false,
             progressPct: 100,
             importStage: 'ready'
@@ -9114,8 +9128,10 @@ class MotionFlowApp {
             fileName: '',
             importing: true,
             progressPct: 0,
-            importStage: 'copying',
+            importStage: 'importing',
             proxyStatus: isVideo ? 'queued' : 'none',
+            importError: '',
+            proxyError: '',
             addedAt: Date.now()
           };
           const existingIdx = (this.mediaItems || []).findIndex((m) => m && m.id === q.id);
@@ -9136,13 +9152,15 @@ class MotionFlowApp {
         if (window.__mfNative._coverImportIds.has(mediaId)) return;
         const item = (this.mediaItems || []).find((m) => m && m.id === mediaId);
         if (!item) return;
+        if (item.importStage === 'proxy' || item.importStage === 'ready' || item.importStage === 'error') return;
         const cleanPct = Math.max(0, Math.min(99, Math.round(Number(pct) || 0)));
-        const stageName = String(stage || 'copying');
+        const stageName = String(stage || 'importing');
         if (item.progressPct === cleanPct && item.importStage === stageName) return;
+        item.importing = true;
         item.progressPct = cleanPct;
         item.importStage = stageName;
         const prevRenderPct = item._lastRenderedPct ?? -1;
-        if (Math.abs(cleanPct - prevRenderPct) >= 3 || stageName !== item._lastRenderedStage) {
+        if (Math.abs(cleanPct - prevRenderPct) >= 2 || stageName !== item._lastRenderedStage) {
           item._lastRenderedPct = cleanPct;
           item._lastRenderedStage = stageName;
           this.panels?.renderMediaLibrary?.(this.mediaItems);
@@ -9164,7 +9182,7 @@ class MotionFlowApp {
           ...(existing || {}),
           ...itemData,
           importing: true,
-          progressPct: 50,
+          progressPct: 25,
           importStage: 'proxy',
           proxyStatus: 'processing',
           addedAt: existing?.addedAt || Date.now()
@@ -9190,12 +9208,18 @@ class MotionFlowApp {
         }
         const idx = (this.mediaItems || []).findIndex((m) => m && m.id === itemData.id);
         const existing = idx >= 0 ? this.mediaItems[idx] : null;
+        const alreadyFinishedProxy = existing && (existing.proxyStatus === 'ready' || existing.proxyStatus === 'error');
+        const rawProxyStatus = itemData.proxyStatus || (itemData.type === 'video' ? 'skipped' : 'none');
+        const effectiveProxyStatus = alreadyFinishedProxy ? existing.proxyStatus : rawProxyStatus;
+        const awaitingProxy = itemData.type === 'video' && (effectiveProxyStatus === 'queued' || effectiveProxyStatus === 'processing');
         const readyItem = {
           ...(existing || {}),
           ...itemData,
-          importing: false,
-          progressPct: 100,
-          importStage: 'ready',
+          proxyStatus: effectiveProxyStatus,
+          importing: awaitingProxy,
+          progressPct: awaitingProxy ? Math.max(25, Math.min(99, Number(existing?.progressPct) || 25)) : 100,
+          importStage: awaitingProxy ? 'proxy' : 'ready',
+          importError: '',
           addedAt: existing?.addedAt || Date.now()
         };
         delete readyItem._lastRenderedPct;
@@ -9208,7 +9232,7 @@ class MotionFlowApp {
         this.rebuildMediaMap();
         this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
         this._updateProxySettingsStatusLabel();
-        if (readyItem.type === 'audio' || readyItem.type === 'video') {
+        if (!awaitingProxy && (readyItem.type === 'audio' || readyItem.type === 'video')) {
           setTimeout(() => {
             Promise.resolve(this.audioEngine.loadBuffer(readyItem)).then((buf) => {
               if (buf) this.refreshTimelineOnly();
@@ -9220,25 +9244,29 @@ class MotionFlowApp {
       onMediaProxyProgress: (mediaId, pct) => {
         if (!mediaId) return;
         const item = (this.mediaItems || []).find((m) => m && m.id === mediaId);
-        if (!item) return;
-        const combinedPct = Math.max(50, Math.min(99, 50 + Math.round((Number(pct) || 0) * 0.5)));
-        if (item.progressPct === combinedPct && item.importStage === 'proxy') return;
+        if (!item || item.importStage === 'error') return;
+        const rawProxyPct = Math.max(0, Math.min(100, Number(pct) || 0));
+        const combinedPct = Math.max(25, Math.min(99, 25 + Math.round(rawProxyPct * 0.74)));
+        const nextPct = Math.max(Number(item.progressPct) || 25, combinedPct);
+        const stageChanged = item.importStage !== 'proxy' || item.proxyStatus !== 'processing';
         item.importing = true;
         item.proxyStatus = 'processing';
         item.importStage = 'proxy';
-        item.progressPct = combinedPct;
+        item.progressPct = nextPct;
         const prevRenderPct = item._lastRenderedPct ?? -1;
-        if (Math.abs(combinedPct - prevRenderPct) >= 3) {
-          item._lastRenderedPct = combinedPct;
+        if (stageChanged || Math.abs(nextPct - prevRenderPct) >= 2) {
+          item._lastRenderedPct = nextPct;
           item._lastRenderedStage = 'proxy';
-          this.panels?.renderMediaLibrary?.(this.mediaItems);
+          this.panels?.renderMediaLibrary?.(this.mediaItems, { force: stageChanged });
         }
       },
       onMediaProxyError: async (mediaId, errMsg) => {
         if (!mediaId) return;
         const item = (this.mediaItems || []).find((m) => m && m.id === mediaId);
         if (!item) return;
+        const reason = String(errMsg || 'Pembuatan proxy gagal').trim();
         item.proxyStatus = 'error';
+        item.proxyError = reason;
         item.importing = false;
         item.progressPct = 100;
         item.importStage = 'ready';
@@ -9250,20 +9278,29 @@ class MotionFlowApp {
         this.rebuildMediaMap();
         this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
         this._updateProxySettingsStatusLabel();
-        if (errMsg) {
-          pushMfRuntimeLog('import', 'warn', `Proxy fallback untuk ${item.name}: ${errMsg}`, 'VideoProxyWorker');
-        }
+        pushMfRuntimeLog('import', 'warn', `Proxy gagal untuk ${item.name}: ${reason}`, 'VideoProxyWorker');
+        this.showToast(`Proxy dilewati (${item.name}): ${reason}`);
         await window.__mfNative._finalizeImportBatchIfReady(item.id);
       },
       onMediaImportItemError: (mediaId, errMsg) => {
         window.__mfNative._coverImportIds.delete(mediaId);
-        this.mediaItems = (this.mediaItems || []).filter((m) => m && m.id !== mediaId);
+        const reason = String(errMsg || 'Gagal mengimpor media').trim();
+        const existing = (this.mediaItems || []).find((m) => m && m.id === mediaId);
+        if (existing) {
+          existing.importing = false;
+          existing.importStage = 'error';
+          existing.importError = reason;
+          existing.proxyStatus = existing.type === 'video' ? 'error' : 'none';
+          delete existing._lastRenderedPct;
+          delete existing._lastRenderedStage;
+        }
         for (const b of (window.__mfNative._pendingImportBatches || [])) {
           b.itemIds = b.itemIds.filter((id) => id !== mediaId);
         }
+        pushMfRuntimeLog('import', 'error', `${existing?.name || mediaId}: ${reason}`, 'ImportMedia');
         this.rebuildMediaMap();
         this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
-        this.showToast(errMsg || 'Gagal mengimpor media');
+        this.showToast(reason);
       },
       onProxyWorkerStatus: (status) => {
         if (status && typeof status === 'object') {

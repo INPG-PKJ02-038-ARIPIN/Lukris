@@ -6106,6 +6106,56 @@ html.mf-theme-light .mf-all-log-cat {
   transition: width 0.15s linear;
 }
 
+.mf-media-card.is-error {
+  border-color: rgba(239, 68, 68, 0.72);
+}
+
+.mf-media-loading-overlay.is-error {
+  background: rgba(36, 10, 14, 0.9);
+  gap: 4px;
+}
+
+.mf-media-error-icon {
+  font-size: 1.2rem;
+  color: #f87171;
+  line-height: 1;
+}
+
+.mf-media-error-reason {
+  font-size: 0.62rem;
+  line-height: 1.25;
+  color: #fecaca;
+  text-align: center;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.mf-media-error-line {
+  font-size: 0.62rem;
+  line-height: 1.25;
+  color: #fca5a5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+
+.mf-media-proxy-fail-pill {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.56rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+}
+
 .mf-media-filter-chip {
   height: 32px;
   padding: 0 11px;

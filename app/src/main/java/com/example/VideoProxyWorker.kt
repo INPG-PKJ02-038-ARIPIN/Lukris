@@ -88,6 +88,14 @@ class VideoProxyWorker(
             return "proxy_${clean}.mp4"
         }
 
+        fun computeTranscodePercent(ptsUs: Long, durationUs: Long, renderedFrames: Int): Int {
+            return if (durationUs > 0L) {
+                ((ptsUs.coerceAtLeast(0L).toDouble() / durationUs.toDouble()) * 98.0).toInt().coerceIn(1, 99)
+            } else {
+                min(95, 4 + (renderedFrames.coerceAtLeast(0) / 3))
+            }
+        }
+
         fun findBestCodecName(mime: String, isEncoder: Boolean, wantHardware: Boolean): String? {
             return try {
                 val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
@@ -135,28 +143,30 @@ class VideoProxyWorker(
         start()
     }
 
-    fun enqueue(job: ProxyJob) {
-        if (!running.get() || job.mediaId.isBlank() || job.fileName.isBlank()) return
+    fun enqueue(job: ProxyJob): String {
+        if (!running.get() || job.mediaId.isBlank() || job.fileName.isBlank()) return "skipped"
         val cleanName = File(job.fileName).name
-        if (cleanName.startsWith("proxy_")) return
+        if (cleanName.startsWith("proxy_")) return "skipped"
 
         val proxyName = proxyFileNameForId(job.mediaId)
         val existingProxy = File(mediaDir, proxyName)
         if (existingProxy.exists() && existingProxy.length() > 1024L) {
             states[job.mediaId] = "ready"
             val dims = probeVideoDisplaySize(existingProxy) ?: computeProxyDimensions(job.width, job.height)
+            try { onProxyProgress(job.mediaId, 100) } catch (_: Exception) {}
             onProxyReady(
                 job.mediaId,
                 buildReadyJson(job.mediaId, proxyName, dims.first, dims.second, existingProxy.length(), hwDecoded = true)
             )
             emitStatus()
-            return
+            return "ready"
         }
 
-        if (!queuedOrActiveIds.add(job.mediaId)) return
+        if (!queuedOrActiveIds.add(job.mediaId)) return states[job.mediaId] ?: "queued"
         states[job.mediaId] = "queued"
         queue.offer(job)
         emitStatus()
+        return "queued"
     }
 
     fun setExporting(exporting: Boolean) {
@@ -290,6 +300,7 @@ class VideoProxyWorker(
                 activeMediaId = job.mediaId
                 states[job.mediaId] = "processing"
                 emitStatus()
+                try { onProxyProgress(job.mediaId, 1) } catch (_: Exception) {}
 
                 val sourceHandle = MediaStorageHelper.openResolvedMedia(mediaDir, job.fileName, job.mediaId)
                 if (sourceHandle == null) {
@@ -298,7 +309,9 @@ class VideoProxyWorker(
                     queuedOrActiveIds.remove(job.mediaId)
                     activeMediaId = null
                     emitStatus()
-                    try { onProxyError(job.mediaId, "File video tidak ditemukan") } catch (_: Exception) {}
+                    val msg = "File video asli tidak ditemukan atau izin baca hilang"
+                    NativeRuntimeLogStore.log("proxy", "error", "Proxy gagal (${job.mediaId}): $msg", "VideoProxyWorker")
+                    try { onProxyError(job.mediaId, msg) } catch (_: Exception) {}
                     continue
                 }
 
@@ -309,11 +322,12 @@ class VideoProxyWorker(
                     try { tmpFile.delete() } catch (_: Exception) {}
                 }
 
-                val result = try {
+                val outcome = try {
                     transcodeSurfaceToSurface(sourceHandle, tmpFile, job.mediaId, job.durationMs)
                 } finally {
                     try { sourceHandle.close() } catch (_: Exception) {}
                 }
+                val result = outcome.result
                 if (result != null && running.get() && tmpFile.exists() && tmpFile.length() > 1024L) {
                     if (finalFile.exists()) finalFile.delete()
                     if (tmpFile.renameTo(finalFile)) {
@@ -336,13 +350,17 @@ class VideoProxyWorker(
                         tmpFile.delete()
                         states[job.mediaId] = "error"
                         failedCount.incrementAndGet()
-                        try { onProxyError(job.mediaId, "Gagal menyimpan file proxy") } catch (_: Exception) {}
+                        val msg = "Gagal menyimpan file proxy ke penyimpanan"
+                        NativeRuntimeLogStore.log("proxy", "error", "Proxy gagal (${job.mediaId}): $msg", "VideoProxyWorker")
+                        try { onProxyError(job.mediaId, msg) } catch (_: Exception) {}
                     }
                 } else {
                     try { tmpFile.delete() } catch (_: Exception) {}
                     states[job.mediaId] = "error"
                     failedCount.incrementAndGet()
-                    try { onProxyError(job.mediaId, "Transkode proxy tidak menghasilkan frame") } catch (_: Exception) {}
+                    val msg = outcome.errorReason ?: "Transkode proxy tidak menghasilkan frame"
+                    NativeRuntimeLogStore.log("proxy", "error", "Proxy gagal (${job.mediaId}): $msg", "VideoProxyWorker")
+                    try { onProxyError(job.mediaId, msg) } catch (_: Exception) {}
                 }
             } catch (_: InterruptedException) {
                 break
@@ -351,7 +369,9 @@ class VideoProxyWorker(
                 val errId = activeMediaId
                 if (!errId.isNullOrBlank()) {
                     states[errId] = "error"
-                    try { onProxyError(errId, t.message ?: "Error proxy worker") } catch (_: Exception) {}
+                    val msg = t.message?.takeIf { it.isNotBlank() } ?: "Error proxy worker (${t.javaClass.simpleName})"
+                    NativeRuntimeLogStore.log("proxy", "error", "Proxy gagal ($errId): $msg", "VideoProxyWorker")
+                    try { onProxyError(errId, msg) } catch (_: Exception) {}
                 }
             } finally {
                 activeMediaId?.let { queuedOrActiveIds.remove(it) }
@@ -405,12 +425,17 @@ class VideoProxyWorker(
         val usedHardwareDecoder: Boolean
     )
 
+    private data class TranscodeOutcome(
+        val result: TranscodeResult? = null,
+        val errorReason: String? = null
+    )
+
     private fun transcodeSurfaceToSurface(
         sourceHandle: MediaStorageHelper.ResolvedMediaHandle,
         outFile: File,
         mediaId: String = "",
         durationMsHint: Long = 0L
-    ): TranscodeResult? {
+    ): TranscodeOutcome {
         var extractor: MediaExtractor? = null
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
@@ -436,10 +461,13 @@ class VideoProxyWorker(
                     break
                 }
             }
-            if (videoTrack < 0 || srcFormat == null) return null
+            if (videoTrack < 0 || srcFormat == null) {
+                return TranscodeOutcome(errorReason = "Track video tidak ditemukan di dalam file")
+            }
             extractor.selectTrack(videoTrack)
 
-            val srcMime = srcFormat.getString(MediaFormat.KEY_MIME) ?: return null
+            val srcMime = srcFormat.getString(MediaFormat.KEY_MIME)
+                ?: return TranscodeOutcome(errorReason = "Tipe codec video tidak dikenali")
             val rawW = if (srcFormat.containsKey(MediaFormat.KEY_WIDTH)) srcFormat.getInteger(MediaFormat.KEY_WIDTH) else 1280
             val rawH = if (srcFormat.containsKey(MediaFormat.KEY_HEIGHT)) srcFormat.getInteger(MediaFormat.KEY_HEIGHT) else 720
             var durationUs = if (srcFormat.containsKey(MediaFormat.KEY_DURATION)) {
@@ -479,6 +507,7 @@ class VideoProxyWorker(
                 swEncName to min(PROXY_BITRATE_BPS, 1_000_000)
             )
             var encoderInputSurface: Surface? = null
+            var lastEncErr: String? = null
             for ((candName, bitrate) in encCandidates) {
                 var cand: MediaCodec? = null
                 try {
@@ -498,18 +527,25 @@ class VideoProxyWorker(
                     cand.start()
                     encoder = cand
                     break
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    lastEncErr = e.message ?: e.javaClass.simpleName
                     try { encoderInputSurface?.release() } catch (_: Exception) {}
                     encoderInputSurface = null
                     try { cand?.release() } catch (_: Exception) {}
                 }
             }
-            val activeEncoder = encoder ?: return null
-            val activeEncoderSurface = encoderInputSurface ?: return null
+            val activeEncoder = encoder
+                ?: return TranscodeOutcome(errorReason = "Encoder H.264 (${encW}×${encH}) gagal: ${lastEncErr ?: "tidak didukung"}")
+            val activeEncoderSurface = encoderInputSurface
+                ?: return TranscodeOutcome(errorReason = "Input surface encoder proxy tidak tersedia")
 
             // 2. Setup EGL + OES SurfaceTexture on worker thread
-            eglHelper = SurfaceTranscodeEgl(activeEncoderSurface, encW, encH)
-            eglHelper.makeCurrent()
+            try {
+                eglHelper = SurfaceTranscodeEgl(activeEncoderSurface, encW, encH)
+                eglHelper.makeCurrent()
+            } catch (e: Exception) {
+                return TranscodeOutcome(errorReason = "Inisialisasi GPU EGL proxy gagal: ${e.message ?: e.javaClass.simpleName}")
+            }
 
             callbackThread = HandlerThread("MF-ProxyStCallback").apply { start() }
             val callbackHandler = Handler(callbackThread.looper)
@@ -531,6 +567,7 @@ class VideoProxyWorker(
             val hwDecName = findBestCodecName(srcMime, isEncoder = false, wantHardware = true)
             val swDecName = findBestCodecName(srcMime, isEncoder = false, wantHardware = false)
             val decCandidates = listOfNotNull(hwDecName to true, null to false, swDecName to false)
+            var lastDecErr: String? = null
 
             for ((candName, preferHw) in decCandidates) {
                 var cand: MediaCodec? = null
@@ -570,11 +607,13 @@ class VideoProxyWorker(
                     }
                     decoder = cand
                     break
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    lastDecErr = e.message ?: e.javaClass.simpleName
                     try { cand?.release() } catch (_: Exception) {}
                 }
             }
-            val activeDecoder = decoder ?: return null
+            val activeDecoder = decoder
+                ?: return TranscodeOutcome(errorReason = "Decoder $srcMime (${rawW}×${rawH}) gagal: ${lastDecErr ?: "codec tidak tersedia"}")
 
             // 4. Muxer (preserve source rotation cleanly in container metadata)
             val m = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -594,17 +633,21 @@ class VideoProxyWorker(
             var renderedFrames = 0
             val texMatrix = FloatArray(16)
             var lastProgressMs = android.os.SystemClock.elapsedRealtime()
-            var lastPctReported = -1
+            var lastPctReported = 1
             var lastPctEmitMs = 0L
 
             while (running.get() && !encodeDone) {
-                if (isExporting) return null
+                if (isExporting) {
+                    return TranscodeOutcome(errorReason = "Pembuatan proxy dijeda karena ekspor video berjalan")
+                }
                 if (isPaused()) {
-                    if (!waitWhilePaused()) return null
+                    if (!waitWhilePaused()) {
+                        return TranscodeOutcome(errorReason = "Pembuatan proxy dihentikan")
+                    }
                     lastProgressMs = android.os.SystemClock.elapsedRealtime()
                 }
                 if (android.os.SystemClock.elapsedRealtime() - lastProgressMs > 30_000L) {
-                    return null
+                    return TranscodeOutcome(errorReason = "Timeout 30 detik menunggu frame decoder ($srcMime)")
                 }
 
                 // Feed decoder input
@@ -663,10 +706,10 @@ class VideoProxyWorker(
                                 eglHelper.swapBuffers()
                                 lastEncodedPtsUs = ptsUs
                                 renderedFrames++
-                                if (mediaId.isNotEmpty() && durationUs > 0L) {
+                                if (mediaId.isNotEmpty()) {
                                     val nowMs = android.os.SystemClock.elapsedRealtime()
-                                    val pct = ((ptsUs.toDouble() / durationUs.toDouble()) * 99.0).toInt().coerceIn(0, 99)
-                                    if (pct != lastPctReported && (pct - lastPctReported >= 2 || nowMs - lastPctEmitMs >= 160L)) {
+                                    val pct = computeTranscodePercent(ptsUs, durationUs, renderedFrames)
+                                    if (pct > lastPctReported && (pct - lastPctReported >= 1 || nowMs - lastPctEmitMs >= 140L)) {
                                         lastPctReported = pct
                                         lastPctEmitMs = nowMs
                                         try { onProxyProgress(mediaId, pct) } catch (_: Exception) {}
@@ -717,12 +760,18 @@ class VideoProxyWorker(
                 }
             }
 
-            if (renderedFrames <= 0 || !muxerStarted) return null
+            if (!running.get()) {
+                return TranscodeOutcome(errorReason = "Worker proxy dihentikan")
+            }
+            if (renderedFrames <= 0 || !muxerStarted) {
+                return TranscodeOutcome(errorReason = "Transkode menghasilkan $renderedFrames frame (muxer=$muxerStarted) untuk $srcMime")
+            }
             val dispW = if (rotation == 90 || rotation == 270) encH else encW
             val dispH = if (rotation == 90 || rotation == 270) encW else encH
-            return TranscodeResult(dispW, dispH, usedHwDecoder)
-        } catch (_: Exception) {
-            return null
+            return TranscodeOutcome(result = TranscodeResult(dispW, dispH, usedHwDecoder))
+        } catch (e: Exception) {
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            return TranscodeOutcome(errorReason = "Error transkode proxy: $detail")
         } finally {
             try { decoder?.stop() } catch (_: Exception) {}
             try { decoder?.release() } catch (_: Exception) {}

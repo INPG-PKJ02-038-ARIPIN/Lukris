@@ -1276,28 +1276,47 @@ export class PanelsUI {
     filtered.forEach((item) => {
       const col = document.createElement('div');
       col.className = 'col-6 col-sm-4 col-md-3';
-      const isReady = this.app.isMediaItemReady ? this.app.isMediaItemReady(item) : true;
-      const isMissing = Boolean(item.mediaMissing);
+      const isErrored = item.importStage === 'error';
+      const isReady = !isErrored && (this.app.isMediaItemReady ? this.app.isMediaItemReady(item) : true);
+      const isMissing = !isErrored && Boolean(item.mediaMissing);
       const canUse = isReady && !isMissing;
+      const canDelete = isReady || isErrored;
       const isPreviewing = canUse && this.app.activeMediaPreviewId === item.id;
       const pct = Math.max(0, Math.min(100, Math.round(item.progressPct ?? (isReady ? 100 : 0))));
-      const stageLabel = item.importStage === 'proxy'
-        ? 'Proxy...'
-        : (item.importStage === 'copying' ? 'Menyalin...' : 'Memproses...');
+      let stageLabel = 'Memproses...';
+      if (isErrored) {
+        stageLabel = 'Impor gagal';
+      } else if (item.importStage === 'proxy') {
+        stageLabel = item.proxyStatus === 'queued' ? 'Antrean proxy...' : 'Membuat proxy...';
+      } else if (item.importStage === 'importing' || item.importStage === 'referencing') {
+        stageLabel = 'Importing...';
+      } else if (item.importStage === 'copying') {
+        stageLabel = 'Menyalin...';
+      }
+      const importErrText = isErrored ? String(item.importError || 'Gagal mengimpor file') : '';
+      const proxyErrText = !isErrored && item.type === 'video' && item.proxyStatus === 'error'
+        ? String(item.proxyError || 'Pembuatan proxy gagal')
+        : '';
       const typeIcon = item.type === 'video' ? 'bi-camera-video-fill' : (item.type === 'audio' ? 'bi-music-note-beamed' : 'bi-image');
       const durBadge = item.durationMs ? `<span class="mf-media-dur-pill">${formatDurationMs(item.durationMs)}</span>` : '';
       const typeBadge = `<span class="mf-media-type-pill"><i class="bi ${typeIcon}"></i></span>`;
       const thumbInner = item.thumbUrl
         ? `<img src="${item.thumbUrl}" class="mf-media-thumb" alt="${this.esc(item.name)}" loading="lazy" decoding="async" />`
         : `<div class="mf-media-thumb d-flex align-items-center justify-content-center"><i class="bi ${item.type === 'audio' ? 'bi-music-note-beamed text-warning' : 'bi-film text-info'} fs-2"></i></div>`;
-      const loadingOverlay = !isReady
-        ? `<div class="mf-media-loading-overlay">
-            <div class="mf-media-spinner" aria-hidden="true"></div>
-            <div class="mf-media-progress-pct">${pct}%</div>
-            <div class="mf-media-progress-stage">${stageLabel}</div>
-            <div class="mf-media-progress-track"><div class="mf-media-progress-fill" style="width:${pct}%"></div></div>
+      const loadingOverlay = isErrored
+        ? `<div class="mf-media-loading-overlay is-error">
+            <i class="bi bi-exclamation-octagon-fill mf-media-error-icon" aria-hidden="true"></i>
+            <div class="mf-media-progress-pct">Gagal</div>
+            <div class="mf-media-error-reason" title="${this.esc(importErrText)}">${this.esc(importErrText)}</div>
           </div>`
-        : '';
+        : (!isReady
+          ? `<div class="mf-media-loading-overlay">
+              <div class="mf-media-spinner" aria-hidden="true"></div>
+              <div class="mf-media-progress-pct">${pct}%</div>
+              <div class="mf-media-progress-stage">${stageLabel}</div>
+              <div class="mf-media-progress-track"><div class="mf-media-progress-fill" style="width:${pct}%"></div></div>
+            </div>`
+          : '');
       const missingPill = isReady && isMissing
         ? `<span class="mf-media-missing-pill"><i class="bi bi-exclamation-triangle-fill me-1"></i>${item.missingReason === 'permission_revoked' ? 'Izin Hilang' : 'Hilang / Dipindah'}</span>`
         : '';
@@ -1307,21 +1326,30 @@ export class PanelsUI {
         : ((item.width && item.height) ? `${item.width}×${item.height}` : stageLabel);
       const proxyBadge = canUse && item.type === 'video' && item.proxyStatus === 'ready'
         ? '<span class="mf-media-proxy-pill">PROXY</span>'
-        : '';
+        : (canUse && proxyErrText
+          ? `<span class="mf-media-proxy-fail-pill" title="${this.esc(proxyErrText)}">PROXY GAGAL</span>`
+          : '');
       const pathLabel = item.displayPath || item.sourcePath || '';
-      const addBtnTitle = !isReady
-        ? `${pct}%`
-        : (isReplace && sel ? 'Replace' : (isOverlay && item.type !== 'audio' ? 'Overlay' : 'Tambah'));
+      const errorDetailLine = importErrText
+        ? `<div class="mf-media-error-line" title="${this.esc(importErrText)}">${this.esc(importErrText)}</div>`
+        : (proxyErrText
+          ? `<div class="mf-media-error-line" title="${this.esc(proxyErrText)}">Proxy gagal: ${this.esc(proxyErrText)}</div>`
+          : '');
+      const addBtnTitle = isErrored
+        ? 'Gagal'
+        : (!isReady
+          ? `${pct}%`
+          : (isReplace && sel ? 'Replace' : (isOverlay && item.type !== 'audio' ? 'Overlay' : 'Tambah')));
       const primaryBtnHtml = isMissing
         ? `<button type="button" class="btn btn-xs btn-warning fw-bold flex-grow-1" data-act="relocate" title="Temukan dan identifikasi file asli">
             <i class="bi bi-search me-1"></i><span>Temukan File</span>
           </button>`
-        : `<button type="button" class="btn btn-xs mf-btn-accent mf-media-add-btn flex-grow-1" data-act="add" title="${isReady ? 'Tambahkan ke Timeline' : 'Menunggu proses selesai'}" ${!isReady ? 'disabled aria-disabled="true"' : ''}>
-            <i class="bi ${!isReady ? 'bi-hourglass-split' : (isReplace ? 'bi-arrow-left-right' : 'bi-plus-lg')}"></i><span>${addBtnTitle}</span>
+        : `<button type="button" class="btn btn-xs mf-btn-accent mf-media-add-btn flex-grow-1" data-act="add" title="${isErrored ? this.esc(importErrText) : (isReady ? 'Tambahkan ke Timeline' : 'Menunggu proses selesai')}" ${!isReady ? 'disabled aria-disabled="true"' : ''}>
+            <i class="bi ${isErrored ? 'bi-exclamation-circle' : (!isReady ? 'bi-hourglass-split' : (isReplace ? 'bi-arrow-left-right' : 'bi-plus-lg'))}"></i><span>${addBtnTitle}</span>
           </button>`;
 
       col.innerHTML = `
-        <div class="mf-media-card ${isPreviewing ? 'is-previewing' : ''} ${!isReady ? 'is-processing' : ''} ${isMissing ? 'is-missing' : ''} h-100 d-flex flex-column">
+        <div class="mf-media-card ${isPreviewing ? 'is-previewing' : ''} ${(!isReady && !isErrored) ? 'is-processing' : ''} ${isErrored ? 'is-error' : ''} ${isMissing ? 'is-missing' : ''} h-100 d-flex flex-column">
           <div class="mf-media-thumb-wrap" data-act="preview" role="button" tabindex="${isReady ? '0' : '-1'}" aria-disabled="${!isReady}" aria-label="${isMissing ? 'Temukan File ' : 'Preview '}${this.esc(item.name)}">
             ${thumbInner}
             ${typeBadge}
@@ -1331,14 +1359,15 @@ export class PanelsUI {
             ${loadingOverlay}
           </div>
           <div class="mf-media-body d-flex flex-column justify-content-between flex-grow-1">
-            <div data-act="preview" style="cursor:${isReady ? 'pointer' : 'wait'};">
+            <div data-act="preview" style="cursor:${isReady ? 'pointer' : (isErrored ? 'default' : 'wait')};">
               <div class="mf-media-name text-truncate" title="${this.esc(item.name)}">${this.esc(item.name)}</div>
               <div class="mf-media-meta">${resLabel} · ${formatBytes(item.sizeBytes)}${proxyBadge}</div>
-              ${pathLabel ? `<div class="mf-media-path-line" title="${this.esc(pathLabel)}">${this.esc(pathLabel)}</div>` : ''}
+              ${errorDetailLine}
+              ${!errorDetailLine && pathLabel ? `<div class="mf-media-path-line" title="${this.esc(pathLabel)}">${this.esc(pathLabel)}</div>` : ''}
             </div>
             <div class="d-flex align-items-center gap-1 mt-2">
               ${primaryBtnHtml}
-              <button type="button" class="btn btn-xs btn-outline-danger mf-media-del-btn" data-act="del" aria-label="Hapus Media" ${!isReady ? 'disabled aria-disabled="true"' : ''}><i class="bi bi-trash"></i></button>
+              <button type="button" class="btn btn-xs btn-outline-danger mf-media-del-btn" data-act="del" aria-label="Hapus Media" ${!canDelete ? 'disabled aria-disabled="true"' : ''}><i class="bi bi-trash"></i></button>
             </div>
           </div>
         </div>
@@ -1382,7 +1411,7 @@ export class PanelsUI {
       }
       col.querySelector('[data-act="del"]').onclick = (e) => {
         e.stopPropagation();
-        if (!isReady) return;
+        if (!canDelete) return;
         this.app.deleteMediaFromLibrary(item);
       };
       frag.appendChild(col);

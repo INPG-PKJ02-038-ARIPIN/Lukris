@@ -412,4 +412,42 @@ class ExampleUnitTest {
     val htmlGarbage = "<!DOCTYPE html>".toByteArray()
     assertNull(StickerLibraryManager.detectImageFormatFromBytes(htmlGarbage, htmlGarbage.size))
   }
+
+  @Test
+  fun videoProxyWorker_enqueueReturnsExplicitStatusAndProgressMath() {
+    val tmpDir = kotlin.io.path.createTempDirectory("mf_proxy_enqueue_test").toFile()
+    val worker = VideoProxyWorker(
+      mediaDir = tmpDir,
+      onProxyReady = { _, _ -> },
+      onStatusChanged = { _ -> }
+    )
+    try {
+      assertEquals(
+        "skipped",
+        worker.enqueue(VideoProxyWorker.ProxyJob("", "sample.mp4", 1280, 720, 3000L))
+      )
+      assertEquals(
+        "skipped",
+        worker.enqueue(VideoProxyWorker.ProxyJob("m1", "proxy_m1.mp4", 640, 360, 3000L))
+      )
+      worker.setPlaybackActive(true)
+      assertEquals(
+        "queued",
+        worker.enqueue(VideoProxyWorker.ProxyJob("m2", "orig.mp4", 1280, 720, 3000L))
+      )
+      assertEquals(
+        "queued",
+        worker.enqueue(VideoProxyWorker.ProxyJob("m2", "orig.mp4", 1280, 720, 3000L))
+      )
+
+      assertEquals(1, VideoProxyWorker.computeTranscodePercent(0L, 10_000_000L, 1))
+      assertEquals(49, VideoProxyWorker.computeTranscodePercent(5_000_000L, 10_000_000L, 150))
+      assertEquals(99, VideoProxyWorker.computeTranscodePercent(12_000_000L, 10_000_000L, 300))
+      assertEquals(14, VideoProxyWorker.computeTranscodePercent(0L, 0L, 30))
+      assertEquals(95, VideoProxyWorker.computeTranscodePercent(0L, 0L, 900))
+    } finally {
+      worker.release()
+      tmpDir.deleteRecursively()
+    }
+  }
 }

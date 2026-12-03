@@ -686,9 +686,12 @@ class MediaStorageHelper(private val context: Context) {
         forcedCategory: String? = null,
         preAssignedId: String? = null,
         registerImmediately: Boolean = true,
-        onProgress: ((doneBytes: Long, totalBytes: Long) -> Unit)? = null
+        onProgress: ((doneBytes: Long, totalBytes: Long) -> Unit)? = null,
+        onStageProgress: ((pct: Int, stage: String) -> Unit)? = null,
+        onFailureReason: ((reason: String) -> Unit)? = null
     ): JSONObject? {
         val t0 = System.currentTimeMillis()
+        onStageProgress?.invoke(5, "importing")
         takeReadPermissionQuietly(uri)
 
         val meta = queryUriMeta(uri)
@@ -714,18 +717,44 @@ class MediaStorageHelper(private val context: Context) {
         }
 
         // Verifikasi file bisa dibuka secara read-only langsung di folder target tanpa disalin
-        val (fingerprint, measuredSize) = computeFingerprintFromUri(uri, meta.sizeBytes)
+        var openErrorReason: String? = null
+        val (fingerprint, measuredSize) = try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                val actualSize = pfd.statSize.takeIf { it > 0L } ?: meta.sizeBytes
+                val fp = computeFingerprintFromFd(pfd.fileDescriptor, actualSize)
+                fp to actualSize
+            } ?: run {
+                openErrorReason = "File tidak dapat dibuka oleh sistem ($displayName)"
+                "" to meta.sizeBytes
+            }
+        } catch (e: SecurityException) {
+            openErrorReason = "Izin akses file ditolak ($displayName)"
+            "" to meta.sizeBytes
+        } catch (e: Exception) {
+            openErrorReason = e.message?.takeIf { it.isNotBlank() } ?: "Gagal membuka URI file ($displayName)"
+            "" to meta.sizeBytes
+        }
+
         if (measuredSize <= 0L && fingerprint.isEmpty()) {
             val canOpen = try {
                 context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
-            } catch (_: Exception) { false }
+            } catch (e: SecurityException) {
+                openErrorReason = "Izin akses file ditolak ($displayName)"
+                false
+            } catch (e: Exception) {
+                openErrorReason = openErrorReason ?: e.message ?: "File tidak dapat diakses ($displayName)"
+                false
+            }
             if (!canOpen) {
-                NativeRuntimeLogStore.log("import", "error", "Gagal membaca referensi file $displayName", "MediaStorageHelper")
+                val reason = openErrorReason ?: "File tidak dapat dibaca ($displayName)"
+                NativeRuntimeLogStore.log("import", "error", "Gagal membaca referensi file $displayName: $reason", "MediaStorageHelper")
+                onFailureReason?.invoke(reason)
                 return null
             }
         }
         val fileSize = max(meta.sizeBytes, measuredSize)
         onProgress?.invoke(fileSize, fileSize)
+        onStageProgress?.invoke(25, "importing")
 
         val targetFileName = "${id}.${ext}"
         var width = 0
@@ -736,24 +765,27 @@ class MediaStorageHelper(private val context: Context) {
         var hasAudio = mediaCategory == "audio"
 
         if (mediaCategory == "video") {
+            onStageProgress?.invoke(45, "importing")
             val retriever = MediaMetadataRetriever()
+            var retrieverFailedError: String? = null
             try {
                 retriever.setDataSource(context, uri)
-                width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 1280
-                height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 720
+                width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
                 val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                 if (rot == 90 || rot == 270) {
                     val tmp = width
                     width = height
                     height = tmp
                 }
-                durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 3000L
+                durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
 
                 val (probedFps, probedAudio) = probeVideoFpsAndAudioFromUri(uri, retriever, durationMs)
                 videoFps = probedFps
                 hasAudio = probedAudio
 
-                val frameBitmap = extractRepresentativeVideoFrame(retriever, durationMs)
+                onStageProgress?.invoke(72, "importing")
+                val frameBitmap = extractRepresentativeVideoFrame(retriever, durationMs.coerceAtLeast(1000L))
                 if (frameBitmap != null) {
                     val thumbName = "thumb_${id}.jpg"
                     val thumbFile = File(thumbsDir, thumbName)
@@ -766,14 +798,59 @@ class MediaStorageHelper(private val context: Context) {
                     }
                 }
             } catch (t: Throwable) {
-                width = 1280
-                height = 720
-                durationMs = 5000L
-                NativeRuntimeLogStore.log("import", "warn", "Fallback metadata video $displayName: ${t.message}", "MediaStorageHelper")
+                retrieverFailedError = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                NativeRuntimeLogStore.log("import", "warn", "Retriever gagal untuk $displayName ($retrieverFailedError), mencoba MediaExtractor", "MediaStorageHelper")
             } finally {
                 try { retriever.release() } catch (_: Exception) {}
             }
+
+            if (width <= 0 || height <= 0 || retrieverFailedError != null) {
+                val extractor = android.media.MediaExtractor()
+                var foundVideoTrack = false
+                try {
+                    extractor.setDataSource(context, uri, null)
+                    for (i in 0 until extractor.trackCount) {
+                        val fmt = extractor.getTrackFormat(i)
+                        val trackMime = fmt.getString(android.media.MediaFormat.KEY_MIME) ?: continue
+                        if (trackMime.startsWith("video/")) {
+                            foundVideoTrack = true
+                            if (width <= 0 && fmt.containsKey(android.media.MediaFormat.KEY_WIDTH)) {
+                                width = fmt.getInteger(android.media.MediaFormat.KEY_WIDTH)
+                            }
+                            if (height <= 0 && fmt.containsKey(android.media.MediaFormat.KEY_HEIGHT)) {
+                                height = fmt.getInteger(android.media.MediaFormat.KEY_HEIGHT)
+                            }
+                            if (durationMs <= 0L && fmt.containsKey(android.media.MediaFormat.KEY_DURATION)) {
+                                val durUs = try { fmt.getLong(android.media.MediaFormat.KEY_DURATION) } catch (_: Exception) { 0L }
+                                if (durUs > 0L) durationMs = durUs / 1000L
+                            }
+                        } else if (trackMime.startsWith("audio/")) {
+                            hasAudio = true
+                        }
+                    }
+                    if (!foundVideoTrack && width <= 0) {
+                        val reason = "Tidak ada track video valid di $displayName"
+                        NativeRuntimeLogStore.log("import", "error", reason, "MediaStorageHelper")
+                        onFailureReason?.invoke(reason)
+                        return null
+                    }
+                } catch (e: Throwable) {
+                    if (width <= 0 || height <= 0) {
+                        val reason = "Video tidak dapat dibaca (${retrieverFailedError ?: e.message ?: displayName})"
+                        NativeRuntimeLogStore.log("import", "error", reason, "MediaStorageHelper")
+                        onFailureReason?.invoke(reason)
+                        return null
+                    }
+                } finally {
+                    try { extractor.release() } catch (_: Exception) {}
+                }
+            }
+            if (width <= 0) width = 1280
+            if (height <= 0) height = 720
+            if (durationMs <= 0L) durationMs = 3000L
+            onStageProgress?.invoke(95, "importing")
         } else if (mediaCategory == "audio") {
+            onStageProgress?.invoke(50, "importing")
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(context, uri)
@@ -783,6 +860,7 @@ class MediaStorageHelper(private val context: Context) {
             } finally {
                 try { retriever.release() } catch (_: Exception) {}
             }
+            onStageProgress?.invoke(95, "importing")
         } else {
             try {
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }

@@ -822,6 +822,36 @@ test('Animated Stickers integrate Google Noto Animated Emoji + Openverse GIF wit
   assert.ok(appSrc.includes('onStickerBridgeResult'));
 });
 
+test('Video import and proxy progress report real stages and retain clear error reasons without looping at 100%', () => {
+  const appSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/app.js'), 'utf8');
+  const panelsSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/ui/panels.js'), 'utf8');
+  const studioCss = fs.readFileSync(path.resolve('app/src/main/assets/www/css/studio.css'), 'utf8');
+  const mainKt = fs.readFileSync(path.resolve('app/src/main/java/com/example/MainActivity.kt'), 'utf8');
+  const proxyKt = fs.readFileSync(path.resolve('app/src/main/java/com/example/VideoProxyWorker.kt'), 'utf8');
 
+  // Native importPickedUris must explicitly enqueue VideoProxyWorker and set proxyStatus
+  assert.ok(mainKt.includes('videoProxyWorker.enqueue('));
+  assert.ok(mainKt.includes('importedObj.put("proxyStatus", proxyStatus)'));
+  assert.ok(mainKt.includes('onStageProgress = { stagePct, stageName ->'));
 
+  // Proxy worker must return explicit status and capture exact failure messages
+  assert.ok(proxyKt.includes('fun enqueue(job: ProxyJob): String'));
+  assert.ok(proxyKt.includes('data class TranscodeOutcome'));
+  assert.ok(proxyKt.includes('onProxyProgress(job.mediaId, 1)'));
 
+  // JS state machine must prevent 100% spinner loop & retain detailed errors
+  assert.ok(appSrc.includes("if (item.importStage === 'error') return false;"));
+  assert.ok(appSrc.includes("const awaitingProxy = itemData.type === 'video' && (effectiveProxyStatus === 'queued' || effectiveProxyStatus === 'processing');"));
+  assert.ok(appSrc.includes('25 + Math.round(rawProxyPct * 0.74)'));
+  assert.ok(appSrc.includes('existing.importError = reason;'));
+  assert.ok(appSrc.includes('item.proxyError = reason;'));
+  assert.ok(appSrc.includes('staleProxy'));
+
+  // UI must display clear Importing / Membuat proxy / error text and allow deleting errored items
+  assert.ok(panelsSrc.includes("stageLabel = 'Importing...';"));
+  assert.ok(panelsSrc.includes("stageLabel = item.proxyStatus === 'queued' ? 'Antrean proxy...' : 'Membuat proxy...';"));
+  assert.ok(panelsSrc.includes('mf-media-loading-overlay is-error'));
+  assert.ok(panelsSrc.includes('mf-media-error-line'));
+  assert.ok(panelsSrc.includes('Proxy gagal:'));
+  assert.ok(studioCss.includes('.mf-media-card.is-error'));
+});

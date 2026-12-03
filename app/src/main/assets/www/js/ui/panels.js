@@ -1222,6 +1222,21 @@ export class PanelsUI {
     const isOverlay = this.app.mediaPickerContext === 'overlay';
     const sel = this.app.getSelectedLayer();
     const frag = document.createDocumentFragment();
+    const missingList = list.filter((m) => m && m.mediaMissing);
+    if (missingList.length > 0) {
+      const missingBanner = document.createElement('div');
+      missingBanner.className = 'col-12';
+      missingBanner.innerHTML = `
+        <div class="alert alert-warning py-1 px-2 mb-1 d-flex align-items-center justify-content-between gap-2 small">
+          <span class="min-w-0 text-truncate"><i class="bi bi-exclamation-triangle-fill me-1"></i><strong>${missingList.length} media</strong> hilang / diganti nama / dipindah dari folder asal</span>
+          <button type="button" id="btnMediaSheetFindMissing" class="btn btn-xs btn-warning fw-bold flex-shrink-0 py-0 px-2">Temukan File</button>
+        </div>
+      `;
+      missingBanner.querySelector('#btnMediaSheetFindMissing').onclick = () => {
+        this.app.startRelocateMissingMedia?.(missingList[0].id);
+      };
+      frag.appendChild(missingBanner);
+    }
     if (isReplace && sel) {
       const banner = document.createElement('div');
       banner.className = 'col-12';
@@ -1256,7 +1271,9 @@ export class PanelsUI {
       const col = document.createElement('div');
       col.className = 'col-6 col-sm-4 col-md-3';
       const isReady = this.app.isMediaItemReady ? this.app.isMediaItemReady(item) : true;
-      const isPreviewing = isReady && this.app.activeMediaPreviewId === item.id;
+      const isMissing = Boolean(item.mediaMissing);
+      const canUse = isReady && !isMissing;
+      const isPreviewing = canUse && this.app.activeMediaPreviewId === item.id;
       const pct = Math.max(0, Math.min(100, Math.round(item.progressPct ?? (isReady ? 100 : 0))));
       const stageLabel = item.importStage === 'proxy'
         ? 'Proxy...'
@@ -1275,34 +1292,46 @@ export class PanelsUI {
             <div class="mf-media-progress-track"><div class="mf-media-progress-fill" style="width:${pct}%"></div></div>
           </div>`
         : '';
+      const missingPill = isReady && isMissing
+        ? `<span class="mf-media-missing-pill"><i class="bi bi-exclamation-triangle-fill me-1"></i>${item.missingReason === 'permission_revoked' ? 'Izin Hilang' : 'Hilang / Dipindah'}</span>`
+        : '';
 
       const resLabel = item.type === 'audio'
         ? (item.durationMs ? formatDurationMs(item.durationMs) : 'Audio')
         : ((item.width && item.height) ? `${item.width}×${item.height}` : stageLabel);
-      const proxyBadge = isReady && item.type === 'video' && item.proxyStatus === 'ready'
+      const proxyBadge = canUse && item.type === 'video' && item.proxyStatus === 'ready'
         ? '<span class="mf-media-proxy-pill">PROXY</span>'
         : '';
+      const pathLabel = item.displayPath || item.sourcePath || '';
       const addBtnTitle = !isReady
         ? `${pct}%`
         : (isReplace && sel ? 'Replace' : (isOverlay && item.type !== 'audio' ? 'Overlay' : 'Tambah'));
+      const primaryBtnHtml = isMissing
+        ? `<button type="button" class="btn btn-xs btn-warning fw-bold flex-grow-1" data-act="relocate" title="Temukan dan identifikasi file asli">
+            <i class="bi bi-search me-1"></i><span>Temukan File</span>
+          </button>`
+        : `<button type="button" class="btn btn-xs mf-btn-accent mf-media-add-btn flex-grow-1" data-act="add" title="${isReady ? 'Tambahkan ke Timeline' : 'Menunggu proses selesai'}" ${!isReady ? 'disabled aria-disabled="true"' : ''}>
+            <i class="bi ${!isReady ? 'bi-hourglass-split' : (isReplace ? 'bi-arrow-left-right' : 'bi-plus-lg')}"></i><span>${addBtnTitle}</span>
+          </button>`;
+
       col.innerHTML = `
-        <div class="mf-media-card ${isPreviewing ? 'is-previewing' : ''} ${!isReady ? 'is-processing' : ''} h-100 d-flex flex-column">
-          <div class="mf-media-thumb-wrap" data-act="preview" role="button" tabindex="${isReady ? '0' : '-1'}" aria-disabled="${!isReady}" aria-label="Preview ${this.esc(item.name)}">
+        <div class="mf-media-card ${isPreviewing ? 'is-previewing' : ''} ${!isReady ? 'is-processing' : ''} ${isMissing ? 'is-missing' : ''} h-100 d-flex flex-column">
+          <div class="mf-media-thumb-wrap" data-act="preview" role="button" tabindex="${isReady ? '0' : '-1'}" aria-disabled="${!isReady}" aria-label="${isMissing ? 'Temukan File ' : 'Preview '}${this.esc(item.name)}">
             ${thumbInner}
             ${typeBadge}
             ${durBadge}
-            ${isReady && item.type === 'video' ? '<span class="mf-media-play-hint"><i class="bi bi-play-fill"></i></span>' : ''}
+            ${canUse && item.type === 'video' ? '<span class="mf-media-play-hint"><i class="bi bi-play-fill"></i></span>' : ''}
+            ${missingPill}
             ${loadingOverlay}
           </div>
           <div class="mf-media-body d-flex flex-column justify-content-between flex-grow-1">
             <div data-act="preview" style="cursor:${isReady ? 'pointer' : 'wait'};">
               <div class="mf-media-name text-truncate" title="${this.esc(item.name)}">${this.esc(item.name)}</div>
               <div class="mf-media-meta">${resLabel} · ${formatBytes(item.sizeBytes)}${proxyBadge}</div>
+              ${pathLabel ? `<div class="mf-media-path-line" title="${this.esc(pathLabel)}">${this.esc(pathLabel)}</div>` : ''}
             </div>
             <div class="d-flex align-items-center gap-1 mt-2">
-              <button type="button" class="btn btn-xs mf-btn-accent mf-media-add-btn flex-grow-1" data-act="add" title="${isReady ? 'Tambahkan ke Timeline' : 'Menunggu proses selesai'}" ${!isReady ? 'disabled aria-disabled="true"' : ''}>
-                <i class="bi ${!isReady ? 'bi-hourglass-split' : (isReplace ? 'bi-arrow-left-right' : 'bi-plus-lg')}"></i><span>${addBtnTitle}</span>
-              </button>
+              ${primaryBtnHtml}
               <button type="button" class="btn btn-xs btn-outline-danger mf-media-del-btn" data-act="del" aria-label="Hapus Media" ${!isReady ? 'disabled aria-disabled="true"' : ''}><i class="bi bi-trash"></i></button>
             </div>
           </div>
@@ -1310,6 +1339,10 @@ export class PanelsUI {
       `;
       const triggerPreview = () => {
         if (!isReady) return;
+        if (isMissing) {
+          this.app.startRelocateMissingMedia?.(item.id);
+          return;
+        }
         this.app.previewMediaLibraryItem?.(item);
       };
       col.querySelectorAll('[data-act="preview"]').forEach((el) => {
@@ -1322,15 +1355,25 @@ export class PanelsUI {
           }
         };
       });
-      col.querySelector('[data-act="add"]').onclick = (e) => {
-        e.stopPropagation();
-        if (!isReady) return;
-        if (this.app.mediaPickerContext === 'replace' && this.app.getSelectedLayer()) {
-          this.app.replaceSelectedWithMedia(item);
-        } else {
-          this.app.addMediaToTimeline(item, { asOverlay: isOverlay });
-        }
-      };
+      const relocateBtn = col.querySelector('[data-act="relocate"]');
+      if (relocateBtn) {
+        relocateBtn.onclick = (e) => {
+          e.stopPropagation();
+          this.app.startRelocateMissingMedia?.(item.id);
+        };
+      }
+      const addBtn = col.querySelector('[data-act="add"]');
+      if (addBtn) {
+        addBtn.onclick = (e) => {
+          e.stopPropagation();
+          if (!canUse) return;
+          if (this.app.mediaPickerContext === 'replace' && this.app.getSelectedLayer()) {
+            this.app.replaceSelectedWithMedia(item);
+          } else {
+            this.app.addMediaToTimeline(item, { asOverlay: isOverlay });
+          }
+        };
+      }
       col.querySelector('[data-act="del"]').onclick = (e) => {
         e.stopPropagation();
         if (!isReady) return;
@@ -7832,11 +7875,40 @@ export class PanelsUI {
               <button type="button" class="btn btn-xs ${textCase === 'upper' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'}" data-tkf-case="upper" title="UPPERCASE">AA</button>
               <button type="button" class="btn btn-xs ${textCase === 'lower' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'}" data-tkf-case="lower" title="lowercase">aa</button>
             </div>
-            <select id="tkfAlignSelect" class="form-select form-select-sm w-auto" style="height:34px;font-size:0.74rem;" aria-label="Text Alignment">
-              <option value="left" ${align === 'left' ? 'selected' : ''}>Align: Left</option>
-              <option value="center" ${align === 'center' ? 'selected' : ''}>Align: Center</option>
-              <option value="right" ${align === 'right' ? 'selected' : ''}>Align: Right</option>
-            </select>
+            <div id="tkfAlignGroup" class="mf-word-align-group" role="group" aria-label="Text Alignment">
+              <button type="button" class="mf-word-align-btn ${align === 'left' ? 'active' : ''}" data-tkf-align="left" title="Align Left (Rata Kiri)" aria-label="Align Left" aria-pressed="${align === 'left'}">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <rect x="1.5" y="2.5" width="13" height="1.6" rx="0.6"/>
+                  <rect x="1.5" y="5.8" width="8.5" height="1.6" rx="0.6"/>
+                  <rect x="1.5" y="9.1" width="13" height="1.6" rx="0.6"/>
+                  <rect x="1.5" y="12.4" width="7" height="1.6" rx="0.6"/>
+                </svg>
+              </button>
+              <button type="button" class="mf-word-align-btn ${align === 'center' ? 'active' : ''}" data-tkf-align="center" title="Center (Rata Tengah)" aria-label="Center" aria-pressed="${align === 'center'}">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <rect x="1.5" y="2.5" width="13" height="1.6" rx="0.6"/>
+                  <rect x="3.75" y="5.8" width="8.5" height="1.6" rx="0.6"/>
+                  <rect x="1.5" y="9.1" width="13" height="1.6" rx="0.6"/>
+                  <rect x="4.5" y="12.4" width="7" height="1.6" rx="0.6"/>
+                </svg>
+              </button>
+              <button type="button" class="mf-word-align-btn ${align === 'right' ? 'active' : ''}" data-tkf-align="right" title="Align Right (Rata Kanan)" aria-label="Align Right" aria-pressed="${align === 'right'}">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <rect x="1.5" y="2.5" width="13" height="1.6" rx="0.6"/>
+                  <rect x="6" y="5.8" width="8.5" height="1.6" rx="0.6"/>
+                  <rect x="1.5" y="9.1" width="13" height="1.6" rx="0.6"/>
+                  <rect x="7.5" y="12.4" width="7" height="1.6" rx="0.6"/>
+                </svg>
+              </button>
+              <button type="button" class="mf-word-align-btn ${align === 'justify' ? 'active' : ''}" data-tkf-align="justify" title="Justify (Rata Kanan-Kiri)" aria-label="Justify" aria-pressed="${align === 'justify'}">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <rect x="1.5" y="2.5" width="13" height="1.6" rx="0.6"/>
+                  <rect x="1.5" y="5.8" width="13" height="1.6" rx="0.6"/>
+                  <rect x="1.5" y="9.1" width="13" height="1.6" rx="0.6"/>
+                  <rect x="1.5" y="12.4" width="13" height="1.6" rx="0.6"/>
+                </svg>
+              </button>
+            </div>
           <div class="ms-auto d-flex align-items-center gap-2 px-2 py-1 rounded bg-dark">
               <label class="small fw-semibold mb-0 ${outlineActive ? 'text-info' : 'text-secondary'}" for="tkfOutlineToggle" style="font-size:0.72rem;">Outline</label>
               <div class="form-check form-switch mb-0">
@@ -8091,9 +8163,11 @@ export class PanelsUI {
           this.renderTextKeyframePanel({ force: true });
         });
       });
-      body.querySelector('#tkfAlignSelect')?.addEventListener('change', (e) => {
-        this.app.setTextInspectorProp(layer, 'align', e.target.value || 'center', true);
-        this.renderTextKeyframePanel({ force: true });
+      body.querySelectorAll('[data-tkf-align]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.app.setTextInspectorProp(layer, 'align', btn.dataset.tkfAlign || 'center', true);
+          this.renderTextKeyframePanel({ force: true });
+        });
       });
       body.querySelector('#tkfOutlineToggle')?.addEventListener('change', (e) => {
         this.app.setTextInspectorProp(layer, 'outlineEnabled', e.target.checked, true);

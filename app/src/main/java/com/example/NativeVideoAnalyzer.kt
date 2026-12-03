@@ -157,27 +157,28 @@ class NativeVideoAnalyzer(
         }
     }
 
-    private fun resolveVideoFile(params: JSONObject): Pair<File, Boolean> {
+    private fun resolveVideoHandle(params: JSONObject): Pair<MediaStorageHelper.ResolvedMediaHandle, Boolean> {
         val mediaId = params.optString("mediaId", "").trim()
         val proxyName = params.optString("proxyFileName", "").trim()
         val origName = params.optString("fileName", "").trim()
 
-        if (proxyName.isNotEmpty()) {
+        if (origName.isNotEmpty() || mediaId.isNotEmpty()) {
+            val h = MediaStorageHelper.openResolvedMedia(mediaDir, origName, mediaId, allowProxyFallback = false)
+            if (h != null) return h to h.isProxy
+        }
+        if (proxyName.isNotEmpty() && MediaStorageHelper.findSourceEntry(mediaId, origName) == null) {
             val pf = File(mediaDir, File(proxyName).name)
-            if (pf.exists() && pf.length() > 1024L) return pf to true
-        }
-        if (mediaId.isNotEmpty()) {
-            val autoProxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(mediaId))
-            if (autoProxy.exists() && autoProxy.length() > 1024L) return autoProxy to true
-        }
-        if (origName.isNotEmpty()) {
-            val of = File(mediaDir, File(origName).name)
-            if (of.exists() && of.length() > 128L) return of to false
+            if (pf.exists() && pf.length() > 1024L) {
+                return MediaStorageHelper.ResolvedMediaHandle(pf.name, pf, null, pf.length(), isProxy = true) to true
+            }
         }
         throw IllegalStateException("native_file_unavailable")
     }
 
-    private fun probeVideoRotation(file: File, trackFormat: MediaFormat): Int {
+    private fun probeVideoRotation(
+        handle: MediaStorageHelper.ResolvedMediaHandle,
+        trackFormat: MediaFormat
+    ): Int {
         val fmtRot = if (trackFormat.containsKey(MediaFormat.KEY_ROTATION)) {
             trackFormat.getInteger(MediaFormat.KEY_ROTATION)
         } else 0
@@ -185,7 +186,7 @@ class NativeVideoAnalyzer(
 
         val mmr = MediaMetadataRetriever()
         return try {
-            mmr.setDataSource(file.absolutePath)
+            handle.setDataSource(mmr)
             val raw = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             ((raw % 360) + 360) % 360
         } catch (_: Exception) {
@@ -474,7 +475,7 @@ class NativeVideoAnalyzer(
      * Supports strictly monotonic timestamps in O(1) memory, and handles reversed/arbitrary order cleanly.
      */
     private fun decodeTargetsSequentially(
-        file: File,
+        handle: MediaStorageHelper.ResolvedMediaHandle,
         targetTimesUs: LongArray,
         aw: Int,
         ah: Int,
@@ -491,7 +492,7 @@ class NativeVideoAnalyzer(
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
-            extractor.setDataSource(file.absolutePath)
+            handle.setDataSource(extractor)
             var videoTrackIndex = -1
             var trackFormat: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {
@@ -509,7 +510,7 @@ class NativeVideoAnalyzer(
 
             extractor.selectTrack(videoTrackIndex)
             val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: "video/avc"
-            detectedRot = probeVideoRotation(file, trackFormat)
+            detectedRot = probeVideoRotation(handle, trackFormat)
 
             codec = openConfiguredDecoder(extractor, videoTrackIndex, mime)
 
@@ -705,7 +706,7 @@ class NativeVideoAnalyzer(
         if (!cancelFlag.get() && emitted.any { !it }) {
             val mmr = MediaMetadataRetriever()
             try {
-                mmr.setDataSource(file.absolutePath)
+                handle.setDataSource(mmr)
                 val scratch = FloatArray(aw * ah)
                 for (i in targetTimesUs.indices) {
                     if (emitted[i] || cancelFlag.get()) continue
@@ -748,27 +749,28 @@ class NativeVideoAnalyzer(
         params: JSONObject,
         cancelFlag: AtomicBoolean
     ): JSONObject {
-        val (file, usedProxy) = resolveVideoFile(params)
-        val fps = max(1.0, params.optDouble("fps", 30.0))
-        val srcW = max(64.0, params.optDouble("srcW", 1280.0))
-        val srcH = max(64.0, params.optDouble("srcH", 720.0))
-        val aw = params.optInt("aw", 192).coerceIn(96, 320)
-        val ah = max(72, ((srcH / srcW) * aw).roundToInt())
+        val (handle, usedProxy) = resolveVideoHandle(params)
+        return handle.use { h ->
+            val fps = max(1.0, params.optDouble("fps", 30.0))
+            val srcW = max(64.0, params.optDouble("srcW", 1280.0))
+            val srcH = max(64.0, params.optDouble("srcH", 720.0))
+            val aw = params.optInt("aw", 192).coerceIn(96, 320)
+            val ah = max(72, ((srcH / srcW) * aw).roundToInt())
 
-        val sfArr = params.getJSONArray("sampleFrames")
-        val total = sfArr.length()
-        val sampleFrames = IntArray(total) { sfArr.getInt(it) }
-        val targetTimesUs = LongArray(total) { i ->
-            secondsToMicros(sampleFrames[i] / fps)
-        }
+            val sfArr = params.getJSONArray("sampleFrames")
+            val total = sfArr.length()
+            val sampleFrames = IntArray(total) { sfArr.getInt(it) }
+            val targetTimesUs = LongArray(total) { i ->
+                secondsToMicros(sampleFrames[i] / fps)
+            }
 
-        val scaleToSrcX = srcW / aw
-        val scaleToSrcY = srcH / ah
-        val motions = JSONArray()
-        var prevGray: FloatArray? = null
-        var lastEmitMs = 0L
+            val scaleToSrcX = srcW / aw
+            val scaleToSrcY = srcH / ah
+            val motions = JSONArray()
+            var prevGray: FloatArray? = null
+            var lastEmitMs = 0L
 
-        decodeTargetsSequentially(file, targetTimesUs, aw, ah, cancelFlag) { idx, gray, _, _ ->
+            decodeTargetsSequentially(h, targetTimesUs, aw, ah, cancelFlag) { idx, gray, _, _ ->
             val sf = sampleFrames[idx]
             if (prevGray == null || idx == 0) {
                 val zeroMesh = JSONArray()
@@ -814,11 +816,12 @@ class NativeVideoAnalyzer(
             }
         }
 
-        return JSONObject()
-            .put("usedProxy", usedProxy)
-            .put("srcW", srcW)
-            .put("srcH", srcH)
-            .put("motions", motions)
+            JSONObject()
+                .put("usedProxy", usedProxy)
+                .put("srcW", srcW)
+                .put("srcH", srcH)
+                .put("motions", motions)
+        }
     }
 
     private fun runSceneTrackInternal(
@@ -826,7 +829,8 @@ class NativeVideoAnalyzer(
         params: JSONObject,
         cancelFlag: AtomicBoolean
     ): JSONObject {
-        val (file, usedProxy) = resolveVideoFile(params)
+        val (handle, usedProxy) = resolveVideoHandle(params)
+        return handle.use { h ->
         val aw = params.optInt("aw", 224).coerceIn(120, 320)
         val ah = params.optInt("ah", 140).coerceIn(84, 320)
         val projW = params.optDouble("projWidth", 1080.0).toFloat()
@@ -871,7 +875,7 @@ class NativeVideoAnalyzer(
         val startedMs = System.currentTimeMillis()
         var lastEmitMs = 0L
 
-        decodeTargetsSequentially(file, targetTimesUs, aw, ah, cancelFlag) { idx, gray, img, rotDeg ->
+        decodeTargetsSequentially(h, targetTimesUs, aw, ah, cancelFlag) { idx, gray, img, rotDeg ->
             val fNum = sampleTimelineFrames[idx]
             val preview = runner.stepFrame(
                 sampleIdx = idx,
@@ -946,9 +950,10 @@ class NativeVideoAnalyzer(
             )
         }
 
-        return JSONObject()
-            .put("usedProxy", usedProxy)
-            .put("tracks", tracksJson)
+            JSONObject()
+                .put("usedProxy", usedProxy)
+                .put("tracks", tracksJson)
+        }
     }
 
     private fun runPointTrackInternal(
@@ -956,7 +961,8 @@ class NativeVideoAnalyzer(
         params: JSONObject,
         cancelFlag: AtomicBoolean
     ): JSONObject {
-        val (file, usedProxy) = resolveVideoFile(params)
+        val (handle, usedProxy) = resolveVideoHandle(params)
+        return handle.use { h ->
         val aw = params.optInt("aw", 224).coerceIn(120, 320)
         val ah = params.optInt("ah", 140).coerceIn(84, 320)
         val projW = params.optDouble("projWidth", 1080.0).toFloat()
@@ -992,7 +998,7 @@ class NativeVideoAnalyzer(
 
         val grays = Array(total) { FloatArray(0) }
         var lastDecodeEmitMs = 0L
-        decodeTargetsSequentially(file, targetTimesUs, aw, ah, cancelFlag) { idx, gray, _, _ ->
+        decodeTargetsSequentially(h, targetTimesUs, aw, ah, cancelFlag) { idx, gray, _, _ ->
             grays[idx] = gray.copyOf()
             val now = System.currentTimeMillis()
             if (now - lastDecodeEmitMs >= 85L || idx == total - 1) {
@@ -1072,9 +1078,10 @@ class NativeVideoAnalyzer(
                     .put("coasting", pt.coasting)
             )
         }
-        return JSONObject()
-            .put("usedProxy", usedProxy)
-            .put("anchorFrame", anchorFrame)
-            .put("points", ptsJson)
+            JSONObject()
+                .put("usedProxy", usedProxy)
+                .put("anchorFrame", anchorFrame)
+                .put("points", ptsJson)
+        }
     }
 }

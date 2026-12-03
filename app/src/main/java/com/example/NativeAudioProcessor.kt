@@ -41,31 +41,20 @@ class NativeAudioProcessor(
         const val TARGET_CHANNELS = 2
     }
 
-    private fun resolveMediaFile(fileName: String, mediaId: String): File? {
-        if (fileName.isNotBlank()) {
-            val clean = File(fileName).name
-            val f = File(mediaDir, clean)
-            if (f.exists() && f.isFile && f.length() > 0L) return f
-        }
-        if (mediaId.isNotBlank()) {
-            val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(mediaId))
-            if (proxy.exists() && proxy.isFile && proxy.length() > 0L) return proxy
-        }
-        return null
-    }
-
     private fun streamDecodePcmChunks(
-        file: File,
+        fileName: String,
+        mediaId: String,
         startUs: Long = 0L,
         endUs: Long = Long.MAX_VALUE,
         maxWallMs: Long = 12_000L,
         onFormat: (sampleRate: Int, channels: Int, durationUs: Long) -> Unit,
         onChunk: (samples: ShortArray, count: Int, ptsUs: Long, channels: Int) -> Boolean
     ): Boolean {
+        val handle = MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId) ?: return false
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
-            extractor.setDataSource(file.absolutePath)
+            handle.setDataSource(extractor)
             var audioTrack = -1
             var format: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {
@@ -196,6 +185,7 @@ class NativeAudioProcessor(
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}
             try { extractor.release() } catch (_: Exception) {}
+            try { handle.close() } catch (_: Exception) {}
         }
     }
 
@@ -203,8 +193,9 @@ class NativeAudioProcessor(
      * Streaming waveform extraction: constant O(numBins) memory even for 2-hour recordings.
      */
     fun extractWaveformPeaks(fileName: String, mediaId: String, reqBins: Int = 120): JSONObject {
-        val file = resolveMediaFile(fileName, mediaId)
+        val probe = MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId)
             ?: return JSONObject().put("ok", false).put("error", "file_not_found")
+        probe.close()
         val bins = reqBins.coerceIn(16, 480)
         val peaks = FloatArray(bins)
         var detectedSr = TARGET_SAMPLE_RATE
@@ -213,7 +204,8 @@ class NativeAudioProcessor(
         var sampleFramesProcessed = 0L
 
         val ok = streamDecodePcmChunks(
-            file = file,
+            fileName = fileName,
+            mediaId = mediaId,
             maxWallMs = 5_000L,
             onFormat = { sr, ch, durUs ->
                 detectedSr = sr
@@ -271,8 +263,9 @@ class NativeAudioProcessor(
         offsetSec: Double = 0.0,
         maxDurSec: Double = 300.0
     ): JSONObject {
-        val file = resolveMediaFile(fileName, mediaId)
+        val probe = MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId)
             ?: return JSONObject().put("ok", false).put("error", "file_not_found")
+        probe.close()
         val endLimitUs = if (maxDurSec > 0.0) (maxDurSec * 1_000_000.0).toLong() else Long.MAX_VALUE
         var sampleRate = TARGET_SAMPLE_RATE
         val energies = ArrayList<Double>(2048)
@@ -281,7 +274,8 @@ class NativeAudioProcessor(
         var hopSize = (TARGET_SAMPLE_RATE * 0.020).toInt() // ~20ms analysis window
 
         val ok = streamDecodePcmChunks(
-            file = file,
+            fileName = fileName,
+            mediaId = mediaId,
             startUs = 0L,
             endUs = endLimitUs,
             onFormat = { sr, _, _ ->
@@ -361,8 +355,9 @@ class NativeAudioProcessor(
         mediaId: String,
         maxDurSec: Double = 300.0
     ): JSONObject {
-        val file = resolveMediaFile(fileName, mediaId)
+        val probe = MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId)
             ?: return JSONObject().put("ok", false).put("error", "file_not_found")
+        probe.close()
         val endLimitUs = if (maxDurSec > 0.0) (maxDurSec * 1_000_000.0).toLong() else Long.MAX_VALUE
         var sampleRate = TARGET_SAMPLE_RATE
         var winSize = (TARGET_SAMPLE_RATE * 0.025).toInt()
@@ -375,7 +370,8 @@ class NativeAudioProcessor(
         var accCount = 0
 
         val ok = streamDecodePcmChunks(
-            file = file,
+            fileName = fileName,
+            mediaId = mediaId,
             startUs = 0L,
             endUs = endLimitUs,
             onFormat = { sr, _, _ ->
@@ -492,7 +488,8 @@ class NativeAudioProcessor(
 
             val fileName = c.optString("fileName", "")
             val mediaId = c.optString("mediaId", "")
-            val file = resolveMediaFile(fileName, mediaId) ?: continue
+            val probe = MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId) ?: continue
+            probe.close()
 
             val startSec = c.optDouble("startSec", 0.0).coerceAtLeast(0.0)
             val trimStartSec = c.optDouble("trimStartSec", 0.0).coerceAtLeast(0.0)
@@ -509,7 +506,7 @@ class NativeAudioProcessor(
             val voiceFx = c.optString("voiceFx", "none").lowercase(Locale.US)
 
             val srcSpanSec = durSec * speed + 0.15
-            var stereoFloat = decodeSegmentToStereo44k(file, trimStartSec, srcSpanSec) ?: continue
+            var stereoFloat = decodeSegmentToStereo44k(fileName, mediaId, trimStartSec, srcSpanSec) ?: continue
             if (stereoFloat.isEmpty()) continue
 
             if (reverse) {
@@ -594,7 +591,12 @@ class NativeAudioProcessor(
         }
     }
 
-    private fun decodeSegmentToStereo44k(file: File, trimStartSec: Double, durSec: Double): FloatArray? {
+    private fun decodeSegmentToStereo44k(
+        fileName: String,
+        mediaId: String,
+        trimStartSec: Double,
+        durSec: Double
+    ): FloatArray? {
         val startUs = max(0L, (trimStartSec * 1_000_000.0).toLong())
         val endUs = startUs + max(50_000L, (durSec * 1_000_000.0).toLong())
         var srcSr = TARGET_SAMPLE_RATE
@@ -602,7 +604,8 @@ class NativeAudioProcessor(
         val pcmAccumulator = ArrayList<Float>(TARGET_SAMPLE_RATE * 2)
 
         val ok = streamDecodePcmChunks(
-            file = file,
+            fileName = fileName,
+            mediaId = mediaId,
             startUs = startUs,
             endUs = endUs,
             onFormat = { sr, ch, _ ->

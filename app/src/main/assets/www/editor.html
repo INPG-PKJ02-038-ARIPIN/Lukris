@@ -165,6 +165,17 @@
       <span id="lbl3DHudReadout" class="badge mf-hud-pill text-info flex-shrink-0 ms-auto">3D · 1F Orbit · 2F Zoom/Pan</span>
     </div>
 
+    <!-- MISSING MEDIA ALERT BANNER -->
+    <div id="mfMissingMediaBanner" class="mf-missing-media-banner d-none" role="alert">
+      <div class="d-flex align-items-center gap-2 min-w-0 flex-grow-1">
+        <i class="bi bi-exclamation-triangle-fill text-warning flex-shrink-0"></i>
+        <span id="lblMissingMediaBanner" class="small text-truncate fw-semibold">Media tidak ditemukan di lokasi asal</span>
+      </div>
+      <button id="btnBannerFindMissingMedia" type="button" class="btn btn-xs btn-warning fw-bold flex-shrink-0 px-2 py-1">
+        <i class="bi bi-search me-1"></i>Temukan File
+      </button>
+    </div>
+
     <div id="previewStage" class="mf-preview-stage position-relative d-flex align-items-center justify-content-center">
       <canvas id="previewCanvas" class="mf-preview-canvas"></canvas>
       <canvas id="overlayCanvas" class="mf-overlay-canvas"></canvas>
@@ -482,6 +493,7 @@
     </div>
     <div class="offcanvas-body py-2">
       <input id="fallbackFileInput" type="file" multiple accept="video/*,image/*,audio/*" class="d-none" />
+      <input id="inpRelocateMediaFallback" type="file" accept="video/*,image/*,audio/*" class="d-none" />
       <input id="coverImageFileInput" type="file" accept="image/*" class="d-none" />
       <input id="coverVideoFileInput" type="file" accept="video/*" class="d-none" />
       <div id="mediaFilterBar" class="d-flex align-items-start justify-content-between gap-2 mb-2">
@@ -1711,6 +1723,58 @@
             <i class="bi bi-arrow-counterclockwise me-1"></i>Reset Default
           </button>
           <button type="button" class="btn btn-sm btn-outline-secondary ms-auto" data-bs-dismiss="modal">Tutup</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- RELOCATE / IDENTIFY MISSING MEDIA MODAL -->
+  <div class="modal fade" id="modalRelocateMediaResult" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-content mf-relocate-modal-sheet border-secondary-subtle">
+        <div class="modal-header py-2 px-3 border-bottom border-secondary-subtle">
+          <div class="d-flex align-items-center gap-2 min-w-0">
+            <i class="bi bi-file-earmark-check-fill text-warning flex-shrink-0"></i>
+            <h6 class="modal-title mb-0 fw-bold text-truncate">Temukan File — Identifikasi Media</h6>
+          </div>
+          <button type="button" class="btn-close flex-shrink-0" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body p-3">
+          <div id="relocateMatchAlert" class="mf-relocate-status-box mb-3">
+            <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
+              <span id="relocateMatchBadge" class="badge">Memeriksa...</span>
+              <span id="relocateMatchSub" class="small text-secondary font-monospace"></span>
+            </div>
+            <div id="relocateMatchTitle" class="small fw-bold mb-1">Identifikasi File</div>
+            <ul id="relocateReasonsList" class="mf-relocate-reasons mb-0 ps-3 small"></ul>
+          </div>
+
+          <div class="row g-2">
+            <div class="col-12 col-sm-6">
+              <div class="mf-relocate-compare-card">
+                <div class="mf-relocate-card-kicker text-secondary">FILE ASLI DI PROJECT</div>
+                <div id="relocateOrigName" class="small fw-bold text-truncate mt-1">-</div>
+                <div id="relocateOrigPath" class="mf-relocate-path text-break mt-1">-</div>
+                <div id="relocateOrigMeta" class="mf-relocate-meta mt-1">-</div>
+              </div>
+            </div>
+            <div class="col-12 col-sm-6">
+              <div class="mf-relocate-compare-card is-candidate">
+                <div class="mf-relocate-card-kicker text-info">FILE YANG DIPILIH</div>
+                <div id="relocateCandName" class="small fw-bold text-truncate mt-1">-</div>
+                <div id="relocateCandPath" class="mf-relocate-path text-break mt-1">-</div>
+                <div id="relocateCandMeta" class="mf-relocate-meta mt-1">-</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer py-2 px-3 border-top border-secondary-subtle d-flex align-items-center gap-2">
+          <button type="button" id="btnRelocatePickAgain" class="btn btn-sm btn-outline-info">
+            <i class="bi bi-folder2-open me-1"></i>Pilih File Lain
+          </button>
+          <button type="button" id="btnRelocateConfirm" class="btn btn-sm mf-btn-accent fw-bold ms-auto">
+            <i class="bi bi-link-45deg me-1"></i>Hubungkan Kembali
+          </button>
         </div>
       </div>
     </div>

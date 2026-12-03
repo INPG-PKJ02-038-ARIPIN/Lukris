@@ -353,26 +353,9 @@ export class HomeDialogs {
           </div>
         </div>
         <div class="mb-3">
-          <label class="form-label lk-muted-xs">Workspace Directory</label>
-          <input type="text" class="form-control form-control-sm lk-input" data-setting="storage.workspacePath" value="${escapeHtml(s.storage.workspacePath)}" />
-        </div>
-        <div class="lk-setting-row mb-3">
-          <div class="min-w-0 flex-grow-1">
-            <div class="small fw-semibold">Folder Backup &amp; Pulihkan Project (Penyimpanan HP)</div>
-            <div class="lk-muted-xs">
-              ${this.app?.state?.externalFolder?.connected
-                ? `Terhubung: ${escapeHtml(this.app.state.externalFolder.folderLabel || 'Folder HP')}`
-                : `Auto-mirror default: ${escapeHtml(this.app?.state?.externalFolder?.defaultMirrorPath || 'Download/LUKRIS Studio')} · Hubungkan folder agar project lama muncul otomatis setelah instal ulang.`}
-            </div>
-          </div>
-          <div class="d-flex align-items-center gap-2 flex-shrink-0">
-            <button type="button" id="btnSettingsSyncFolder" class="btn btn-sm lk-btn-secondary">
-              <i class="bi bi-arrow-repeat me-1"></i>Sinkronkan
-            </button>
-            <button type="button" id="btnSettingsConnectFolder" class="btn btn-sm lk-btn-primary">
-              <i class="bi bi-folder2-open me-1"></i>${this.app?.state?.externalFolder?.connected ? 'Ganti' : 'Pilih Folder'}
-            </button>
-          </div>
+          <label class="form-label lk-muted-xs">Project Directory (Otomatis)</label>
+          <input type="text" class="form-control form-control-sm lk-input" value="Internal/Documents/Lukris" readonly />
+          <div class="lk-muted-2xs mt-1">Project JSON disimpan &amp; dimuat otomatis dari folder <code>Documents/Lukris</code> tanpa menggandakan file media.</div>
         </div>
         <button type="button" id="btnSettingsCleanupMedia" class="btn btn-sm lk-btn-secondary">
           <i class="bi bi-stars me-1 text-warning"></i>Cleanup Unused Native Files
@@ -561,14 +544,6 @@ export class HomeDialogs {
 
     body.querySelector('#btnGeneralClearCache')?.addEventListener('click', (e) => {
       handleSafeClearCache(e.currentTarget);
-    });
-
-    body.querySelector('#btnSettingsConnectFolder')?.addEventListener('click', () => {
-      this.app.connectProjectStorageFolder?.();
-    });
-
-    body.querySelector('#btnSettingsSyncFolder')?.addEventListener('click', () => {
-      this.app.syncExternalProjectsNow?.(true);
     });
 
     body.querySelector('#btnSettingsCleanupMedia')?.addEventListener('click', async (e) => {

@@ -46,7 +46,6 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -148,6 +147,7 @@ class MainActivity : ComponentActivity() {
     private var selectedExportUri: Uri? = null
     private var selectedExportDisplayName: String = ""
     private var pendingInternalSavePath: String? = null
+    private var pendingRelocateExpectedJson: String? = null
     private var pendingMicPurpose: String = "voiceover"
     private var pendingSpeechLang: String = "id-ID"
     private val isRecordingVoiceover = AtomicBoolean(false)
@@ -192,7 +192,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val pickVisualMediaLauncher = registerForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(10)
+        ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
             importPickedUris(uris, null)
@@ -254,24 +254,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val pickProjectSyncFolderLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
+    private val relocateMissingMediaLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
     ) { uri ->
+        val expectedJson = pendingRelocateExpectedJson ?: "{}"
+        pendingRelocateExpectedJson = null
         if (uri != null) {
             ioScope.launch {
-                val statusJson = withContext(Dispatchers.IO) {
-                    projectFolderSync.onTreeUriPicked(uri)
+                val resJson = withContext(Dispatchers.IO) {
+                    storageHelper.probeAndCompareRelocatedUri(uri, expectedJson)
                 }
-                val syncPayload = withContext(Dispatchers.IO) {
-                    projectFolderSync.scanAndRestoreExternalProjects()
-                }
-                val statusLit = statusJson.toString()
-                val syncLit = syncPayload.toString()
-                evalJs("window.__mfNative && window.__mfNative.onProjectFolderConnected && window.__mfNative.onProjectFolderConnected($statusLit);")
-                evalJs("window.__mfNative && window.__mfNative.onExternalProjectsSynced && window.__mfNative.onExternalProjectsSynced($syncLit);")
+                val literal = resJson.toString()
+                evalJs("window.__mfNative && window.__mfNative.onRelocateMediaProbed && window.__mfNative.onRelocateMediaProbed($literal);")
             }
         } else {
-            evalJs("window.__mfNative && window.__mfNative.onProjectFolderCancelled && window.__mfNative.onProjectFolderCancelled();")
+            evalJs("window.__mfNative && window.__mfNative.onRelocateMediaCancelled && window.__mfNative.onRelocateMediaCancelled();")
         }
     }
 
@@ -403,6 +400,9 @@ class MainActivity : ComponentActivity() {
 
         storageHelper = MediaStorageHelper(applicationContext)
         projectFolderSync = ProjectFolderSyncHelper(applicationContext, storageHelper)
+        ioScope.launch(Dispatchers.IO) {
+            projectFolderSync.ensureLukrisFolderExists()
+        }
         nativeAudioProcessor = NativeAudioProcessor(applicationContext, storageHelper.mediaDir)
         nativeAudioPlayer = NativeAudioPreviewPlayer(storageHelper.mediaDir)
         nativeAiProcessor = NativeAiProcessor(
@@ -599,10 +599,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun importPickedUris(uris: List<Uri>, forcedCategory: String?) {
-        if (::videoProxyWorker.isInitialized) {
-            videoProxyWorker.deferForImport(2_200L)
-        }
-        NativeRuntimeLogStore.log("import", "info", "Memulai impor native ${uris.size} file (chunked 64KB)", "MainActivity")
+        NativeRuntimeLogStore.log("import", "info", "Memulai referensi langsung ${uris.size} file media (tanpa duplikasi)", "MainActivity")
         evalJs("window.__mfNative && window.__mfNative.onMediaImportStarted && window.__mfNative.onMediaImportStarted(${uris.size});")
         ioScope.launch {
             val totalFiles = uris.size.coerceAtLeast(1)
@@ -628,46 +625,16 @@ class MainActivity : ComponentActivity() {
                     val probe = probes[idx]
                     val idLit = JSONObject.quote(probe.id)
                     try {
-                        var lastOverallPct = -1
-                        var lastItemPct = -1
-                        val importedObj = storageHelper.importUri(uri, forcedCategory, probe.id) { copiedBytes, totalBytes ->
-                            val fileFrac = if (totalBytes > 0L) {
-                                (copiedBytes.toDouble() / totalBytes.toDouble()).coerceIn(0.0, 1.0)
-                            } else {
-                                (copiedBytes.toDouble() / (copiedBytes.toDouble() + 1_048_576.0)).coerceIn(0.05, 0.96)
-                            }
-                            val overallPct = (((idx.toDouble() + fileFrac) / totalFiles.toDouble()) * 100.0)
-                                .toInt()
-                                .coerceIn(0, 99)
-                            if (overallPct != lastOverallPct) {
-                                lastOverallPct = overallPct
-                                evalJs("window.__mfNative && window.__mfNative.onMediaImportProgress && window.__mfNative.onMediaImportProgress(${idx + 1}, $totalFiles, $overallPct);")
-                            }
-                            val itemPct = if (probe.type == "video") {
-                                (fileFrac * 50.0).toInt().coerceIn(0, 49)
-                            } else {
-                                (fileFrac * 99.0).toInt().coerceIn(0, 99)
-                            }
-                            if (itemPct != lastItemPct) {
-                                lastItemPct = itemPct
-                                evalJs("window.__mfNative && window.__mfNative.onMediaImportItemProgress && window.__mfNative.onMediaImportItemProgress($idLit, $itemPct, 'copying');")
-                            }
+                        val importedObj = storageHelper.referenceUri(uri, forcedCategory, probe.id, registerImmediately = true) { doneBytes, totalBytes ->
+                            val frac = if (totalBytes > 0L) (doneBytes.toDouble() / totalBytes.toDouble()).coerceIn(0.0, 1.0) else 1.0
+                            val overallPct = (((idx.toDouble() + frac) / totalFiles.toDouble()) * 100.0).toInt().coerceIn(0, 99)
+                            evalJs("window.__mfNative && window.__mfNative.onMediaImportProgress && window.__mfNative.onMediaImportProgress(${idx + 1}, $totalFiles, $overallPct);")
+                            evalJs("window.__mfNative && window.__mfNative.onMediaImportItemProgress && window.__mfNative.onMediaImportItemProgress($idLit, ${(frac * 99.0).toInt().coerceIn(0, 99)}, 'referencing');")
                         }
                         if (importedObj != null) {
                             successCount++
                             val itemLit = importedObj.toString()
-                            if (importedObj.optString("type") == "video") {
-                                evalJs("window.__mfNative && window.__mfNative.onMediaItemCopyDone && window.__mfNative.onMediaItemCopyDone($itemLit);")
-                                if (::videoProxyWorker.isInitialized) {
-                                    videoProxyWorker.clearImportDefer()
-                                    val arr = JSONArray().apply { put(importedObj) }
-                                    enqueueHdVideosFromJsonArray(arr)
-                                } else {
-                                    evalJs("window.__mfNative && window.__mfNative.onMediaItemReady && window.__mfNative.onMediaItemReady($itemLit);")
-                                }
-                            } else {
-                                evalJs("window.__mfNative && window.__mfNative.onMediaItemReady && window.__mfNative.onMediaItemReady($itemLit);")
-                            }
+                            evalJs("window.__mfNative && window.__mfNative.onMediaItemReady && window.__mfNative.onMediaItemReady($itemLit);")
                         } else {
                             lastErrorText = "Gagal membaca ${probe.name}"
                             val errLit = JSONObject.quote(lastErrorText)
@@ -675,7 +642,7 @@ class MainActivity : ComponentActivity() {
                         }
                     } catch (t: Throwable) {
                         lastErrorText = t.message ?: "Gagal membaca file"
-                        NativeRuntimeLogStore.log("import", "error", "Exception impor URI: ${t.message}", "MainActivity")
+                        NativeRuntimeLogStore.log("import", "error", "Exception referensi URI: ${t.message}", "MainActivity")
                         val errLit = JSONObject.quote(lastErrorText)
                         evalJs("window.__mfNative && window.__mfNative.onMediaImportItemError && window.__mfNative.onMediaImportItemError($idLit, $errLit);")
                     }
@@ -1040,12 +1007,12 @@ class MainActivity : ComponentActivity() {
         fun pickVisualMedia(mode: String) {
             runOnUiThread {
                 try {
-                    val mediaType = when (mode) {
-                        "video" -> ActivityResultContracts.PickVisualMedia.VideoOnly
-                        "image" -> ActivityResultContracts.PickVisualMedia.ImageOnly
-                        else -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                    val mimeTypes = when (mode) {
+                        "video" -> arrayOf("video/*")
+                        "image" -> arrayOf("image/*")
+                        else -> arrayOf("image/*", "video/*")
                     }
-                    pickVisualMediaLauncher.launch(PickVisualMediaRequest(mediaType))
+                    pickVisualMediaLauncher.launch(mimeTypes)
                 } catch (e: Exception) {
                     NativeRuntimeLogStore.log("import", "error", "pickVisualMedia gagal: ${e.message}", "MainActivity")
                     val msgLit = JSONObject.quote(e.message ?: "Gagal membuka pemilih media")
@@ -1192,32 +1159,54 @@ class MainActivity : ComponentActivity() {
             return try {
                 projectFolderSync.getStatusJson().toString()
             } catch (_: Exception) {
-                "{\"connected\":false,\"folderUri\":\"\",\"folderLabel\":\"\",\"defaultMirrorPath\":\"Download/LUKRIS Studio\"}"
+                "{\"folderPresent\":false,\"folderLabel\":\"Documents/Lukris\",\"defaultMirrorPath\":\"Documents/Lukris\"}"
             }
         }
 
         @JavascriptInterface
-        fun pickProjectStorageFolder() {
+        fun registerProjectMediaSources(mediaArrayJson: String) {
+            try {
+                val arr = JSONArray(mediaArrayJson)
+                MediaStorageHelper.registerSourcesFromJsonArray(arr)
+            } catch (_: Exception) {}
+        }
+
+        @JavascriptInterface
+        fun checkMediaAvailability(mediaArrayJson: String): String {
+            return try {
+                storageHelper.checkMediaAvailabilityJson(mediaArrayJson).toString()
+            } catch (_: Exception) {
+                "{\"results\":[],\"missingIds\":[],\"missingCount\":0}"
+            }
+        }
+
+        @JavascriptInterface
+        fun relocateMissingMedia(expectedItemJson: String) {
             runOnUiThread {
                 try {
-                    pickProjectSyncFolderLauncher.launch(projectFolderSync.getSuggestedInitialUri())
-                } catch (_: Exception) {
-                    try {
-                        pickProjectSyncFolderLauncher.launch(null)
-                    } catch (e: Exception) {
-                        val msgLit = JSONObject.quote(e.message ?: "Gagal membuka pemilih folder")
-                        evalJs("window.__mfNative && window.__mfNative.onMediaImportError && window.__mfNative.onMediaImportError($msgLit);")
+                    pendingRelocateExpectedJson = expectedItemJson
+                    val expected = try { JSONObject(expectedItemJson) } catch (_: Exception) { JSONObject() }
+                    val mimeFilter = when (expected.optString("type", "").lowercase()) {
+                        "video" -> arrayOf("video/*")
+                        "image" -> arrayOf("image/*")
+                        "audio" -> arrayOf("audio/*")
+                        else -> arrayOf("video/*", "image/*", "audio/*")
                     }
+                    relocateMissingMediaLauncher.launch(mimeFilter)
+                } catch (e: Exception) {
+                    pendingRelocateExpectedJson = null
+                    val msgLit = JSONObject.quote(e.message ?: "Gagal membuka pemilih file")
+                    evalJs("window.__mfNative && window.__mfNative.onRelocateMediaProbed && window.__mfNative.onRelocateMediaProbed({ok:false,error:$msgLit});")
                 }
             }
         }
 
         @JavascriptInterface
-        fun clearProjectStorageFolder(): String {
+        fun confirmRelocateMedia(itemJson: String): Boolean {
             return try {
-                projectFolderSync.clearFolderConnection().toString()
+                storageHelper.confirmRelocatedMediaJson(itemJson)
             } catch (_: Exception) {
-                "{\"connected\":false,\"folderUri\":\"\",\"folderLabel\":\"\"}"
+                false
             }
         }
 

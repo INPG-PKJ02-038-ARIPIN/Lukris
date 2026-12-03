@@ -333,11 +333,50 @@ export const ProjectStorage = {
         this.listMediaItems().catch(() => []),
         this.listFontItems().catch(() => [])
       ]);
-      const matchedMedia = mediaItems.filter((m) =>
-        m && (refMediaIds.has(m.id) || (m.fileName && refFileNames.has(String(m.fileName))))
-      );
-      if (matchedMedia.length > 0) {
-        payload._externalMediaManifest = matchedMedia.map((m) => ({ ...m }));
+      const existingRefsById = new Map();
+      if (Array.isArray(payload.mediaRefs)) {
+        for (const r of payload.mediaRefs) {
+          if (r && typeof r === 'object' && r.id) existingRefsById.set(r.id, r);
+        }
+      }
+
+      const normalizeMediaRef = (m) => {
+        if (!m || !m.id) return null;
+        return {
+          id: m.id,
+          name: m.name || m.fileName || 'Media',
+          type: m.type || 'video',
+          mimeType: m.mimeType || '',
+          fileName: m.fileName || '',
+          url: m.url || '',
+          thumbUrl: typeof m.thumbUrl === 'string' && !m.thumbUrl.startsWith('blob:') ? m.thumbUrl : '',
+          sourceUri: m.sourceUri || '',
+          sourcePath: m.sourcePath || '',
+          displayPath: m.displayPath || m.sourcePath || '',
+          sizeBytes: Number(m.sizeBytes) || 0,
+          lastModified: Number(m.lastModified) || 0,
+          fileFingerprint: m.fileFingerprint || '',
+          width: Number(m.width) || 0,
+          height: Number(m.height) || 0,
+          durationMs: Number(m.durationMs) || 0,
+          fps: Number(m.fps) || 0,
+          hasAudio: Boolean(m.hasAudio),
+          isGif: Boolean(m.isGif),
+          origin: m.origin || ''
+        };
+      };
+
+      const matchedMap = new Map(existingRefsById);
+      for (const m of mediaItems) {
+        if (!m || !m.id) continue;
+        if (refMediaIds.has(m.id) || (m.fileName && refFileNames.has(String(m.fileName))) || existingRefsById.has(m.id)) {
+          matchedMap.set(m.id, normalizeMediaRef(m));
+        }
+      }
+      const normalizedRefs = [...matchedMap.values()].filter(Boolean);
+      if (normalizedRefs.length > 0) {
+        payload.mediaRefs = normalizedRefs;
+        payload._externalMediaManifest = normalizedRefs;
       }
       if (Array.isArray(fontItems) && fontItems.length > 0) {
         payload._externalFontManifest = fontItems.map((f) => ({ ...f }));

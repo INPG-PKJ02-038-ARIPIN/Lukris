@@ -419,7 +419,7 @@ export class ProjectManager {
       } catch {}
     }
 
-    const folderUri = syncPayload.folderUri || (syncPayload.source && syncPayload.source !== 'none' ? syncPayload.source : null);
+    const folderTag = syncPayload.folderLabel || syncPayload.folderUri || (syncPayload.source && syncPayload.source !== 'none' ? syncPayload.source : 'Documents/Lukris');
     const extProjects = Array.isArray(syncPayload.projects) ? syncPayload.projects : [];
     const extIds = new Set((Array.isArray(syncPayload.externalIds) ? syncPayload.externalIds : []).filter(Boolean));
     for (const p of extProjects) {
@@ -443,7 +443,7 @@ export class ProjectManager {
       normalized.createdAt = rawProj.createdAt || normalized.createdAt || Date.now();
       normalized.updatedAt = Number(rawProj.updatedAt) || normalized.updatedAt || Date.now();
       normalized.deletedAt = rawProj.deletedAt || null;
-      if (folderUri) normalized.externalFolderUri = folderUri;
+      if (folderTag) normalized.externalFolderUri = folderTag;
 
       const existingMeta = metaMap.get(normalized.id);
       let existingFull = null;
@@ -462,18 +462,16 @@ export class ProjectManager {
         await ProjectStorage.saveProjectLocalOnly(normalized);
         metaMap.set(normalized.id, this._toMeta(normalized));
         updatedCount++;
-      } else if (folderUri && existingMeta && existingMeta.externalFolderUri !== folderUri) {
-        metaMap.set(normalized.id, { ...existingMeta, externalFolderUri: folderUri });
+      } else if (folderTag && existingMeta && existingMeta.externalFolderUri !== folderTag) {
+        metaMap.set(normalized.id, { ...existingMeta, externalFolderUri: folderTag });
       }
     }
 
-    // Jika folder SAF terhubung, project yang sebelumnya disinkronkan ke folder tersebut
-    // namun file .mfproj.json-nya sudah dihapus dari penyimpanan HP akan ikut terhapus.
     const pendingUploadIds = [];
-    if (syncPayload.connected && syncPayload.source === 'saf' && syncPayload.folderUri) {
+    if (syncPayload.folderPresent) {
       for (const [id, meta] of Array.from(metaMap.entries())) {
         if (!extIds.has(id)) {
-          if (meta.externalFolderUri === syncPayload.folderUri) {
+          if (meta.externalFolderUri === folderTag || meta.externalFolderUri === 'Documents/Lukris') {
             metaMap.delete(id);
             try { await ProjectStorage.deleteProjectLocalOnly(id); } catch {}
             removedCount++;
@@ -545,9 +543,9 @@ export class ProjectManager {
     const p = this.getById(id);
     if (!p) return null;
     return {
-      folderName: p.folder || 'My Projects',
-      virtualPath: `Internal/LUKRIS/${p.folder || 'My Projects'}/${p.name}.lukris`,
-      storageBackend: 'IndexedDB (MotionFlowDB) + Local Metadata Cache',
+      folderName: 'Documents/Lukris',
+      virtualPath: `Internal/Documents/Lukris/${p.name}.mfproj.json`,
+      storageBackend: 'Internal/Documents/Lukris (JSON Project) + IndexedDB Cache',
       projectId: p.id
     };
   }

@@ -192,7 +192,10 @@ class DirectGlExportEngine(
         val uBgGrad1 = GLES20.glGetUniformLocation(prog, "uBgGrad1")
     }
 
-    private inner class DirectVideoDecoder(val file: File) {
+    private inner class DirectVideoDecoder(
+        private val mediaId: String,
+        private val fileName: String
+    ) {
         val texId: Int
         val surfaceTexture: SurfaceTexture
         val surface: Surface
@@ -200,6 +203,7 @@ class DirectGlExportEngine(
         private val frameLock = Object()
         private var frameAvailable = false
         private val extractor = MediaExtractor()
+        private var mediaHandle: MediaStorageHelper.ResolvedMediaHandle? = null
         private var codec: MediaCodec? = null
         private val reusableBufferInfo = MediaCodec.BufferInfo()
         private var curPtsUs = -1L
@@ -230,7 +234,9 @@ class DirectGlExportEngine(
         }
 
         private fun openDecoder() {
-            extractor.setDataSource(file.absolutePath)
+            val handle = MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId) ?: return
+            mediaHandle = handle
+            handle.setDataSource(extractor)
             var vTrack = -1
             var vFmt: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {
@@ -352,6 +358,8 @@ class DirectGlExportEngine(
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}
             try { extractor.release() } catch (_: Exception) {}
+            try { mediaHandle?.close() } catch (_: Exception) {}
+            mediaHandle = null
             try { surface.release() } catch (_: Exception) {}
             try { surfaceTexture.release() } catch (_: Exception) {}
             if (texId != 0) {
@@ -626,46 +634,36 @@ class DirectGlExportEngine(
     }
 
     private fun resolveVideoTexture(l: LayerSpec): Triple<Int, FloatArray, Boolean>? {
-        val clean = File(l.fileName).name
-        val orig = if (clean.isNotBlank()) File(mediaDir, clean) else null
-        val target = if (orig != null && orig.exists()) orig else File(mediaDir, VideoProxyWorker.proxyFileNameForId(l.mediaId))
-        if (!target.exists()) return null
-        val key = "${l.mediaId}_${target.name}"
-        val dec = videoDecoders.getOrPut(key) { DirectVideoDecoder(target) }
+        val probe = MediaStorageHelper.openResolvedMedia(mediaDir, l.fileName, l.mediaId) ?: return null
+        val key = "${l.mediaId}_${probe.key}"
+        probe.close()
+        val dec = videoDecoders.getOrPut(key) { DirectVideoDecoder(l.mediaId, l.fileName) }
         if (!dec.stepToTimeMs(l.timeMs)) return null
         return Triple(dec.texId, dec.texMatrix, true)
     }
 
     private fun resolveImageTexture(l: LayerSpec): Int? {
         imageTextures[l.mediaId]?.let { return it }
-        val clean = File(l.fileName).name
-        val f = File(mediaDir, clean)
-        if (!f.exists()) return null
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(f.absolutePath, bounds)
-        val maxSide = max(width, height).coerceIn(1080, 3840)
-        var sample = 1
-        while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) sample *= 2
-        val raw = BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
-        val rot = try {
-            val exif = ExifInterface(f.absolutePath)
-            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                else -> 0f
-            }
-        } catch (_: Exception) { 0f }
-        val finalBmp = if (rot != 0f) {
-            val m = Matrix().apply { postRotate(rot) }
-            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also { if (it !== raw) raw.recycle() }
-        } else raw
-        val texId = genLinearTexture2D()
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
-        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, finalBmp, 0)
-        if (!finalBmp.isRecycled) finalBmp.recycle()
-        imageTextures[l.mediaId] = texId
-        return texId
+        val handle = MediaStorageHelper.openResolvedMedia(mediaDir, l.fileName, l.mediaId) ?: return null
+        return handle.use { h ->
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            h.decodeBitmap(bounds)
+            val maxSide = max(width, height).coerceIn(1080, 3840)
+            var sample = 1
+            while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) sample *= 2
+            val raw = h.decodeBitmap(BitmapFactory.Options().apply { inSampleSize = sample }) ?: return@use null
+            val rot = h.readExifRotation()
+            val finalBmp = if (rot != 0f) {
+                val m = Matrix().apply { postRotate(rot) }
+                Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also { if (it !== raw) raw.recycle() }
+            } else raw
+            val texId = genLinearTexture2D()
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, finalBmp, 0)
+            if (!finalBmp.isRecycled) finalBmp.recycle()
+            imageTextures[l.mediaId] = texId
+            texId
+        }
     }
 
     private fun resolveAiMaskTexture(l: LayerSpec): Int? {

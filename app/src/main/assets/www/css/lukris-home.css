@@ -260,12 +260,16 @@ body.lk-sidebar-collapsed .lk-nav-item {
   align-items: stretch;
 }
 
+.lk-project-search-row {
+  width: 100%;
+}
+
 .lk-search-wrap {
   position: relative;
   display: flex;
   align-items: center;
   width: 100%;
-  max-width: 420px;
+  max-width: 100%;
 }
 
 .lk-search-icon {
@@ -1510,35 +1514,6 @@ html.lk-theme-light .lk-hero-card {
   box-shadow: var(--lk-shadow);
   font-size: 0.78rem;
   font-weight: 600;
-}
-
-.lk-folder-sync-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 14px;
-  padding: 12px 14px;
-  border-radius: var(--lk-radius);
-  background: var(--lk-surface);
-  border: 1px dashed var(--lk-border-strong);
-}
-
-.lk-folder-sync-bar.is-connected {
-  border-style: solid;
-  border-color: color-mix(in srgb, var(--lk-accent) 34%, var(--lk-border));
-}
-
-.lk-folder-sync-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  background: var(--lk-surface-2);
-  border: 1px solid var(--lk-border);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 1rem;
 }
 
 /* ELEGANT DEFAULT LUKRIS STARRY THUMBNAIL */

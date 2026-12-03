@@ -380,6 +380,7 @@ class MotionFlowApp {
         this.mutateProject(() => TimelineEngine.resizeTransitionJunction(this.project, leftId, rightId, totalDurFrames));
       },
       onClickMarker: (markerObj, x, y) => this.openMarkerColorPopover(markerObj, x, y),
+      onRelocateMissingMedia: (mediaId) => this.startRelocateMissingMedia(mediaId),
       getPlayheadFrame: () => this.currentFrame
     });
 
@@ -469,9 +470,13 @@ class MotionFlowApp {
       this.selectedLayerIds = new Set([this.selectedLayerId]);
     }
 
+    await this._hydrateMediaItemsFromProject(this.project);
+
     this.bindUIEvents();
     this.bindOverlayGestures();
     this.bindNativeBridgeCallbacks();
+
+    await this._syncMediaAvailability({ silent: false });
 
     this.applyThemeMode(this._getStoredThemeMode() || this.project?.settings?.themeMode || 'dark');
     this.applyThemePalette(this._getStoredThemePalette() || this.project?.settings?.themePalette || DEFAULT_THEME_PALETTE, false);
@@ -537,7 +542,7 @@ class MotionFlowApp {
       }
       if (this.audioEngine.buffers.has(mid) || this.audioEngine.failedIds.has(mid)) continue;
       const item = this.mediaMap.get(mid);
-      if (!item) continue;
+      if (!item || item.mediaMissing) continue;
       const buf = await this.audioEngine.loadBuffer(item);
       if (buf) loadedAny = true;
     }
@@ -1282,28 +1287,9 @@ class MotionFlowApp {
   }
 
   _enqueueProjectVideoProxies(extraItems = null) {
-    if (typeof window === 'undefined' || !window.AndroidBridge?.enqueueVideoProxies) return;
-    try {
-      const pool = Array.isArray(extraItems) && extraItems.length > 0 ? extraItems : (this.mediaItems || []);
-      const jobs = [];
-      const seen = new Set();
-      for (const m of pool) {
-        if (!m || m.type !== 'video' || !m.id || !m.fileName || seen.has(m.id)) continue;
-        if (m.proxyStatus === 'ready' && m.proxyFileName) continue;
-        seen.add(m.id);
-        jobs.push({
-          id: m.id,
-          type: 'video',
-          fileName: m.fileName,
-          width: Number(m.width) || 0,
-          height: Number(m.height) || 0,
-          durationMs: Number(m.durationMs) || 0
-        });
-      }
-      if (jobs.length > 0) {
-        window.AndroidBridge.enqueueVideoProxies(JSON.stringify(jobs));
-      }
-    } catch {}
+    // Zero-duplication mode (CapCut-style): play & export directly from the target media source
+    // without transcoding/duplicating video files into app-internal storage.
+    void extraItems;
   }
 
   _updateProxySettingsStatusLabel() {
@@ -7446,6 +7432,8 @@ class MotionFlowApp {
       if (!found) return;
       this.pause();
       this.project = deserializeProject(found);
+      await this._hydrateMediaItemsFromProject(this.project);
+      await this._syncMediaAvailability({ silent: false });
       this.pruneAllUnusedCaches();
       this.history.clear();
       this.currentFrame = 0;
@@ -7461,6 +7449,399 @@ class MotionFlowApp {
       report(100, 'Proyek siap');
       this.showToast(`Opened "${this.project.name}"`);
     }, 'Memuat timeline...');
+  }
+
+  async _hydrateMediaItemsFromProject(proj) {
+    if (!proj || typeof proj !== 'object') return;
+    const byId = new Map((this.mediaItems || []).filter(Boolean).map((m) => [m.id, m]));
+    const refs = Array.isArray(proj.mediaRefs) ? proj.mediaRefs : [];
+    const changed = [];
+
+    for (const r of refs) {
+      if (!r || typeof r !== 'object' || !r.id) continue;
+      const existing = byId.get(r.id);
+      const merged = existing
+        ? {
+            ...r,
+            ...existing,
+            sourceUri: existing.sourceUri || r.sourceUri || '',
+            sourcePath: existing.sourcePath || r.sourcePath || '',
+            displayPath: existing.displayPath || r.displayPath || r.sourcePath || '',
+            fileFingerprint: existing.fileFingerprint || r.fileFingerprint || '',
+            sizeBytes: Number(existing.sizeBytes) || Number(r.sizeBytes) || 0,
+            lastModified: Number(existing.lastModified) || Number(r.lastModified) || 0,
+            width: Number(existing.width) || Number(r.width) || 0,
+            height: Number(existing.height) || Number(r.height) || 0,
+            durationMs: Number(existing.durationMs) || Number(r.durationMs) || 0,
+            importing: false,
+            progressPct: 100,
+            importStage: 'ready'
+          }
+        : {
+            ...r,
+            importing: false,
+            progressPct: 100,
+            importStage: 'ready'
+          };
+      byId.set(r.id, merged);
+      changed.push(merged);
+    }
+
+    for (const l of (proj.layers || [])) {
+      if (!l || !l.mediaId) continue;
+      if (!byId.has(l.mediaId) && (l.type === 'video' || l.type === 'image' || l.type === 'audio')) {
+        const synthesized = {
+          id: l.mediaId,
+          name: l.name || l.fileName || 'Media',
+          type: l.type,
+          fileName: l.fileName || '',
+          url: l.mediaUrl || '',
+          thumbUrl: '',
+          sourceUri: l.sourceUri || '',
+          sourcePath: l.sourcePath || '',
+          displayPath: l.displayPath || l.sourcePath || '',
+          fileFingerprint: l.fileFingerprint || '',
+          sizeBytes: Number(l.sizeBytes) || 0,
+          lastModified: Number(l.lastModified) || 0,
+          width: Number(l.width) || 0,
+          height: Number(l.height) || 0,
+          durationMs: Number(l.durationMs) || 0,
+          fps: Number(l.fps) || 0,
+          importing: false,
+          progressPct: 100,
+          importStage: 'ready'
+        };
+        byId.set(l.mediaId, synthesized);
+        changed.push(synthesized);
+      }
+    }
+
+    if (changed.length > 0) {
+      this.mediaItems = [...byId.values()];
+      this.rebuildMediaMap();
+      for (const item of changed) {
+        try { await ProjectStorage.saveMediaItem(item); } catch {}
+      }
+    }
+  }
+
+  async _syncMediaAvailability(opts = {}) {
+    const list = Array.isArray(this.mediaItems) ? this.mediaItems : [];
+    if (list.length === 0) {
+      this._updateMissingMediaBanner();
+      return;
+    }
+
+    try {
+      if (window.AndroidBridge?.registerProjectMediaSources) {
+        window.AndroidBridge.registerProjectMediaSources(JSON.stringify(list));
+      }
+    } catch {}
+
+    let availabilityMap = null;
+    if (window.AndroidBridge?.checkMediaAvailability) {
+      try {
+        const res = JSON.parse(window.AndroidBridge.checkMediaAvailability(JSON.stringify(list)) || '{}');
+        if (Array.isArray(res.results)) {
+          availabilityMap = new Map(res.results.map((r) => [r.id, r]));
+        }
+      } catch {}
+    }
+
+    let missingChanged = false;
+    for (const item of list) {
+      if (!item || !item.id) continue;
+      let found = true;
+      let reason = '';
+      if (availabilityMap && availabilityMap.has(item.id)) {
+        const r = availabilityMap.get(item.id);
+        found = Boolean(r.found);
+        reason = r.reason || '';
+      } else if (typeof item.url === 'string' && !item.url && (item.sourcePath || item.fileName || item.sizeBytes > 0)) {
+        found = false;
+        reason = 'missing';
+      }
+      const nextMissing = !found;
+      if (Boolean(item.mediaMissing) !== nextMissing || (item.missingReason || '') !== (found ? '' : reason)) {
+        missingChanged = true;
+      }
+      item.mediaMissing = nextMissing;
+      item.missingReason = found ? '' : reason;
+      if (nextMissing) {
+        this.audioEngine?.purgeMediaCache?.(item.id);
+        this.renderer?.purgeMediaCache?.(item.id);
+        this.timelineView?.filmstripCache?.delete?.(item.id);
+      }
+    }
+
+    this.rebuildMediaMap();
+    this._updateMissingMediaBanner();
+    this.panels?.renderMediaLibrary?.(this.mediaItems);
+    if (missingChanged) {
+      this.renderer?.invalidateNativeStaticScene?.();
+      this.refreshTimelineOnly();
+      this.renderPreview();
+    }
+
+    if (!opts.silent) {
+      const usedMissing = this._getUsedMissingMediaItems();
+      if (usedMissing.length > 0) {
+        this.showToast(`${usedMissing.length} file media pada project tidak ditemukan — ketuk Temukan File`);
+      }
+    }
+  }
+
+  _getUsedMissingMediaItems() {
+    const usedIds = new Set((this.project?.layers || []).map((l) => l?.mediaId).filter(Boolean));
+    const missing = (this.mediaItems || []).filter((m) => m && m.mediaMissing);
+    const usedMissing = missing.filter((m) => usedIds.has(m.id));
+    return usedMissing.length > 0 ? usedMissing : missing;
+  }
+
+  _updateMissingMediaBanner() {
+    if (typeof document === 'undefined') return;
+    const banner = document.getElementById('mfMissingMediaBanner');
+    const lbl = document.getElementById('lblMissingMediaBanner');
+    if (!banner || !lbl) return;
+    const missingUsed = this._getUsedMissingMediaItems();
+    if (missingUsed.length === 0) {
+      banner.classList.add('d-none');
+      return;
+    }
+    const firstName = missingUsed[0]?.name || 'file';
+    lbl.textContent = missingUsed.length === 1
+      ? `"${firstName}" tidak ditemukan di folder target`
+      : `${missingUsed.length} file media hilang / diubah / dipindah`;
+    banner.classList.remove('d-none');
+  }
+
+  startRelocateMissingMedia(mediaId = null) {
+    const candidates = this._getUsedMissingMediaItems();
+    const targetId = mediaId || candidates[0]?.id;
+    if (!targetId) {
+      this.showToast('Semua file media project tersedia');
+      return;
+    }
+    const item = this.mediaMap.get(targetId) || (this.mediaItems || []).find((m) => m && m.id === targetId);
+    if (!item) return;
+
+    const matchingLayer = (this.project?.layers || []).find((l) => l && l.mediaId === item.id);
+    const refFromProj = Array.isArray(this.project?.mediaRefs)
+      ? this.project.mediaRefs.find((r) => r && r.id === item.id)
+      : null;
+
+    const expectedPayload = {
+      ...refFromProj,
+      ...item,
+      id: item.id,
+      name: item.name || refFromProj?.name || matchingLayer?.name || 'Media',
+      type: item.type || refFromProj?.type || matchingLayer?.type || 'video',
+      sizeBytes: Number(item.sizeBytes) || Number(refFromProj?.sizeBytes) || 0,
+      fileFingerprint: item.fileFingerprint || refFromProj?.fileFingerprint || '',
+      width: Number(item.width) || Number(refFromProj?.width) || Number(matchingLayer?.width) || 0,
+      height: Number(item.height) || Number(refFromProj?.height) || Number(matchingLayer?.height) || 0,
+      durationMs: Number(item.durationMs) || Number(refFromProj?.durationMs) || 0,
+      displayPath: item.displayPath || item.sourcePath || refFromProj?.displayPath || refFromProj?.sourcePath || ''
+    };
+
+    this._pendingRelocateMediaId = item.id;
+    this._pendingRelocateExpected = expectedPayload;
+
+    if (window.AndroidBridge?.relocateMissingMedia) {
+      window.AndroidBridge.relocateMissingMedia(JSON.stringify(expectedPayload));
+      return;
+    }
+    const inp = document.getElementById('inpRelocateMediaFallback');
+    if (inp) {
+      inp.value = '';
+      inp.click();
+    }
+  }
+
+  async _computeWebPartialFingerprint(file) {
+    if (!file || typeof crypto === 'undefined' || !crypto.subtle) return '';
+    try {
+      const size = Number(file.size) || 0;
+      const chunkLen = 16384;
+      const offsets = size <= chunkLen * 3
+        ? [[0, size]]
+        : [
+            [0, chunkLen],
+            [Math.max(0, Math.floor((size - chunkLen) / 2)), Math.max(0, Math.floor((size - chunkLen) / 2)) + chunkLen],
+            [Math.max(0, size - chunkLen), size]
+          ];
+      const parts = [];
+      let totalLen = 0;
+      for (const [start, end] of offsets) {
+        const ab = await file.slice(start, end).arrayBuffer();
+        const u8 = new Uint8Array(ab);
+        parts.push(u8);
+        totalLen += u8.length;
+      }
+      const joined = new Uint8Array(totalLen);
+      let cursor = 0;
+      for (const p of parts) {
+        joined.set(p, cursor);
+        cursor += p.length;
+      }
+      const digest = await crypto.subtle.digest('SHA-256', joined);
+      const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+      return `v1:${size}:${hex}`;
+    } catch {
+      return '';
+    }
+  }
+
+  handleRelocateProbeResult(res) {
+    if (!res || !res.ok || !res.candidate) {
+      this.showToast(res?.error || 'Gagal membaca file yang dipilih');
+      return;
+    }
+    this._pendingRelocateProbe = res;
+    const expected = res.expected || this._pendingRelocateExpected || {};
+    const cand = res.candidate || {};
+
+    const alertBox = document.getElementById('relocateMatchAlert');
+    const badgeEl = document.getElementById('relocateMatchBadge');
+    const subEl = document.getElementById('relocateMatchSub');
+    const titleEl = document.getElementById('relocateMatchTitle');
+    const reasonsEl = document.getElementById('relocateReasonsList');
+
+    if (alertBox) {
+      alertBox.classList.remove('is-match', 'is-renamed', 'is-mismatch');
+      if (res.matchStatus === 'same_content_renamed') alertBox.classList.add('is-renamed');
+      else if (res.isSameFile) alertBox.classList.add('is-match');
+      else alertBox.classList.add('is-mismatch');
+    }
+    if (badgeEl) {
+      badgeEl.className = `badge ${res.matchStatus === 'same_content_renamed' ? 'text-bg-info' : (res.isSameFile ? 'text-bg-success' : 'text-bg-warning')}`;
+      badgeEl.textContent = res.matchStatus === 'exact'
+        ? 'Sama Persis (100%)'
+        : res.matchStatus === 'same_content_renamed'
+          ? 'File Sama (Ganti Nama/Lokasi)'
+          : res.isSameFile
+            ? 'Teridentifikasi Sama'
+            : 'File Berbeda';
+    }
+    if (subEl) {
+      subEl.textContent = cand.type ? String(cand.type).toUpperCase() : '';
+    }
+    if (titleEl) {
+      titleEl.textContent = res.matchLabel || (res.isSameFile ? 'File cocok dengan referensi project' : 'File berbeda dengan file asli');
+    }
+    if (reasonsEl) {
+      const reasons = Array.isArray(res.reasons) ? res.reasons : [];
+      reasonsEl.innerHTML = reasons.map((r) => `<li>${this.panels ? this.panels.esc(String(r)) : String(r)}</li>`).join('');
+    }
+
+    const fmtMeta = (obj) => {
+      const bits = [];
+      if (obj.width && obj.height) bits.push(`${obj.width}×${obj.height}`);
+      if (obj.durationMs) bits.push(`${(Number(obj.durationMs) / 1000).toFixed(1)}d`);
+      if (obj.sizeBytes) bits.push(formatBytes(Number(obj.sizeBytes)));
+      return bits.join(' · ') || '-';
+    };
+
+    const setTxt = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = val;
+    };
+    setTxt('relocateOrigName', expected.name || 'Media Asli');
+    setTxt('relocateOrigPath', expected.displayPath || expected.sourcePath || expected.fileName || 'Lokasi asal tidak tercatat');
+    setTxt('relocateOrigMeta', fmtMeta(expected));
+    setTxt('relocateCandName', cand.name || 'File Dipilih');
+    setTxt('relocateCandPath', cand.displayPath || cand.sourcePath || cand.sourceUri || '-');
+    setTxt('relocateCandMeta', fmtMeta(cand));
+
+    const confirmBtn = document.getElementById('btnRelocateConfirm');
+    if (confirmBtn) {
+      confirmBtn.className = res.isSameFile
+        ? 'btn btn-sm mf-btn-accent fw-bold ms-auto'
+        : 'btn btn-sm btn-warning fw-bold ms-auto';
+      confirmBtn.innerHTML = res.isSameFile
+        ? '<i class="bi bi-link-45deg me-1"></i>Hubungkan Kembali'
+        : '<i class="bi bi-exclamation-circle me-1"></i>Tetap Gunakan (Ganti)';
+    }
+
+    const modalEl = document.getElementById('modalRelocateMediaResult');
+    if (modalEl && typeof bootstrap !== 'undefined') {
+      bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    }
+  }
+
+  async confirmRelocateProbeResult() {
+    const probe = this._pendingRelocateProbe;
+    const cand = probe?.candidate;
+    const targetId = probe?.targetMediaId || this._pendingRelocateMediaId;
+    if (!cand || !targetId) return;
+
+    try {
+      if (window.AndroidBridge?.confirmRelocateMedia) {
+        window.AndroidBridge.confirmRelocateMedia(JSON.stringify(cand));
+      }
+    } catch {}
+
+    const idx = (this.mediaItems || []).findIndex((m) => m && m.id === targetId);
+    const prev = idx >= 0 ? this.mediaItems[idx] : (this._pendingRelocateExpected || {});
+    const updatedItem = {
+      ...prev,
+      ...cand,
+      id: targetId,
+      mediaMissing: false,
+      missingReason: '',
+      importing: false,
+      progressPct: 100,
+      importStage: 'ready'
+    };
+    if (idx >= 0) this.mediaItems[idx] = updatedItem;
+    else this.mediaItems.unshift(updatedItem);
+
+    this.renderer?.purgeMediaCache?.(targetId);
+    this.audioEngine?.purgeMediaCache?.(targetId);
+    this.colorMatchEngine?.purgeMediaCache?.(targetId);
+    this.timelineView?.filmstripCache?.delete?.(targetId);
+    this.renderer?._missingMediaCanvasCache?.clear?.();
+
+    for (const l of (this.project?.layers || [])) {
+      if (!l || l.mediaId !== targetId) continue;
+      l.mediaUrl = updatedItem.url || l.mediaUrl;
+      l.fileName = updatedItem.fileName || l.fileName;
+      l.sourceUri = updatedItem.sourceUri || '';
+      l.sourcePath = updatedItem.sourcePath || '';
+      l.displayPath = updatedItem.displayPath || updatedItem.sourcePath || '';
+      l.fileFingerprint = updatedItem.fileFingerprint || '';
+      if (updatedItem.name && probe?.matchStatus === 'same_content_renamed') {
+        l.name = updatedItem.name;
+      }
+    }
+    if (Array.isArray(this.project?.mediaRefs)) {
+      const rIdx = this.project.mediaRefs.findIndex((r) => r && r.id === targetId);
+      const refEntry = { ...updatedItem };
+      if (rIdx >= 0) this.project.mediaRefs[rIdx] = refEntry;
+      else this.project.mediaRefs.push(refEntry);
+    }
+
+    this.rebuildMediaMap();
+    try { await ProjectStorage.saveMediaItem(updatedItem); } catch {}
+    try { await ProjectStorage.saveProject(this.project); } catch {}
+    this.setSaveState(true);
+
+    if (updatedItem.type === 'audio' || updatedItem.type === 'video') {
+      Promise.resolve(this.audioEngine.loadBuffer(updatedItem)).then((buf) => {
+        if (buf) this.refreshTimelineOnly();
+      }).catch(() => {});
+    }
+
+    const modalEl = document.getElementById('modalRelocateMediaResult');
+    if (modalEl && typeof bootstrap !== 'undefined') {
+      bootstrap.Modal.getInstance(modalEl)?.hide();
+    }
+    this._pendingRelocateProbe = null;
+    this._lastNativeSceneJsonSent = '';
+    await this._syncMediaAvailability({ silent: true });
+    this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
+    this.updateAllUI();
+    this.showToast(`"${updatedItem.name}" berhasil dihubungkan kembali`);
   }
 
   async renameProjectById(id, newName) {
@@ -9060,8 +9441,9 @@ class MotionFlowApp {
           try {
             report(35, 'Memvalidasi data timeline...');
             const imported = deserializeProject(jsonText);
-            await ProjectStorage.saveProject(imported);
             this.project = imported;
+            await this._hydrateMediaItemsFromProject(this.project);
+            await ProjectStorage.saveProject(imported);
             this.pruneAllUnusedCaches();
             this.history.clear();
             this.currentFrame = 0;
@@ -9069,6 +9451,7 @@ class MotionFlowApp {
             this.hideOpenSheets();
             this.applyThemeMode(this.project?.settings?.themeMode || this._getStoredThemeMode());
             this.applyThemePalette(this._getStoredThemePalette() || this.project?.settings?.themePalette || DEFAULT_THEME_PALETTE, false);
+            await this._syncMediaAvailability({ silent: false });
             report(80, 'Memuat layer & font...');
             this.updateAllUI();
             this._preloadProjectAudioBuffers();
@@ -9125,6 +9508,15 @@ class MotionFlowApp {
       },
       onDiagnosticReportExported: (ok) => {
         this.showToast(ok ? 'Diagnostic Report berhasil disimpan' : 'Export Diagnostic Report dibatalkan');
+      },
+      onRelocateMediaProbed: (probeResult) => {
+        this.handleRelocateProbeResult(probeResult);
+      },
+      onRelocateMediaCancelled: () => {
+        this.showToast('Pencarian file dibatalkan');
+      },
+      onAppResumed: () => {
+        this._syncMediaAvailability({ silent: true });
       },
       onMemoryTrim: (level) => this.handleMemoryTrim(level)
     };
@@ -10095,6 +10487,8 @@ class MotionFlowApp {
         this.stopSettingsTelemetryMonitor();
         try { window.AndroidBridge?.pauseNativePreviewDecoders?.(); } catch {}
         this.handleMemoryTrim(40);
+      } else {
+        this._syncMediaAvailability({ silent: true });
       }
     });
     window.addEventListener('pagehide', () => {
@@ -11258,6 +11652,77 @@ class MotionFlowApp {
       e.target.value = '';
       window.__mfNative.onMediaImported(imported);
     };
+
+    document.getElementById('btnBannerFindMissingMedia')?.addEventListener('click', () => {
+      this.startRelocateMissingMedia();
+    });
+    document.getElementById('btnRelocatePickAgain')?.addEventListener('click', () => {
+      const modalEl = document.getElementById('modalRelocateMediaResult');
+      if (modalEl && typeof bootstrap !== 'undefined') {
+        bootstrap.Modal.getInstance(modalEl)?.hide();
+      }
+      this.startRelocateMissingMedia(this._pendingRelocateMediaId);
+    });
+    document.getElementById('btnRelocateConfirm')?.addEventListener('click', () => {
+      this.confirmRelocateProbeResult();
+    });
+    document.getElementById('inpRelocateMediaFallback')?.addEventListener('change', async (e) => {
+      const f = e.target.files?.[0];
+      e.target.value = '';
+      if (!f) return;
+      const expected = this._pendingRelocateExpected || {};
+      const url = await readFileAsObjectUrlChunked(f, { chunkBytes: 256 * 1024 });
+      const fp = await this._computeWebPartialFingerprint(f);
+      const type = f.type.startsWith('video/') ? 'video' : f.type.startsWith('audio/') ? 'audio' : 'image';
+      const fpMatch = Boolean(expected.fileFingerprint && fp && expected.fileFingerprint === fp);
+      const sizeMatch = Boolean(expected.sizeBytes && f.size === Number(expected.sizeBytes));
+      const nameMatch = Boolean(expected.name && f.name === expected.name);
+      const matchStatus = fpMatch && sizeMatch && nameMatch
+        ? 'exact'
+        : (fpMatch && sizeMatch ? 'same_content_renamed' : (nameMatch && sizeMatch && !expected.fileFingerprint ? 'likely_match' : 'mismatch'));
+      const isSameFile = matchStatus !== 'mismatch';
+      const reasons = [];
+      if (fpMatch && sizeMatch && nameMatch) {
+        reasons.push('Sidik jari isi file & ukuran identik dengan file asli');
+        reasons.push(`Nama file sama: ${f.name}`);
+      } else if (fpMatch && sizeMatch) {
+        reasons.push(`Isi file identik meskipun nama berubah (${expected.name || '-'} → ${f.name})`);
+      } else if (isSameFile) {
+        reasons.push(`Nama & ukuran file cocok (${f.name})`);
+      } else {
+        if (expected.fileFingerprint && fp && expected.fileFingerprint !== fp) reasons.push('Sidik jari isi file berbeda');
+        if (expected.name && !nameMatch) reasons.push(`Nama berbeda (${expected.name} vs ${f.name})`);
+        if (expected.sizeBytes && !sizeMatch) reasons.push(`Ukuran berbeda (${formatBytes(Number(expected.sizeBytes))} vs ${formatBytes(f.size)})`);
+      }
+      this.handleRelocateProbeResult({
+        ok: true,
+        targetMediaId: this._pendingRelocateMediaId,
+        matchStatus,
+        isSameFile,
+        matchLabel: matchStatus === 'exact'
+          ? 'File Teridentifikasi SAMA (Cocok 100%)'
+          : matchStatus === 'same_content_renamed'
+            ? 'File Teridentifikasi SAMA (Nama Berubah)'
+            : isSameFile
+              ? 'File Cocok dengan Referensi Asli'
+              : 'File TIDAK SAMA dengan File Asli',
+        reasons,
+        expected,
+        candidate: {
+          id: this._pendingRelocateMediaId,
+          name: f.name,
+          type,
+          mimeType: f.type,
+          fileName: f.name,
+          url,
+          thumbUrl: type === 'image' ? url : '',
+          sizeBytes: f.size,
+          lastModified: Number(f.lastModified) || 0,
+          fileFingerprint: fp,
+          displayPath: f.name
+        }
+      });
+    });
 
     document.getElementById('coverImageFileInput')?.addEventListener('change', async (e) => {
       const f = e.target.files?.[0];

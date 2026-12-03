@@ -1,4 +1,4 @@
-import { renderProjectControls } from '../components/projects/ProjectControls.js';
+import { renderProjectSearchBar, renderProjectControls } from '../components/projects/ProjectControls.js';
 import { mountProjectsList } from '../components/projects/ProjectList.js';
 
 export function renderProjectsPage(container, state) {
@@ -44,6 +44,7 @@ export function renderProjectsPage(container, state) {
       </div>
 
       <section class="lk-section">
+        ${renderProjectSearchBar(searchQuery)}
         ${renderProjectControls({
           title,
           totalCount: projects.length,

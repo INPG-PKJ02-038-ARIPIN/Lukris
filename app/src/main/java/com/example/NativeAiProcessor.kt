@@ -192,19 +192,6 @@ class NativeAiProcessor(
         return maskBmp
     }
 
-    private fun resolveMediaFile(fileName: String, mediaId: String): File? {
-        if (mediaId.isNotBlank()) {
-            val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(mediaId))
-            if (proxy.exists() && proxy.isFile && proxy.length() > 1024L) return proxy
-        }
-        if (fileName.isNotBlank()) {
-            val clean = File(fileName).name
-            val f = File(mediaDir, clean)
-            if (f.exists() && f.isFile && f.length() > 0L) return f
-        }
-        return null
-    }
-
     private fun downscaleBitmap(bmp: Bitmap, maxSide: Int): Bitmap {
         val w = bmp.width
         val h = bmp.height
@@ -222,33 +209,35 @@ class NativeAiProcessor(
         isImage: Boolean,
         maxSide: Int
     ): Bitmap? {
-        val file = resolveMediaFile(fileName, mediaId) ?: return null
-        return if (isImage) {
-            try {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(file.absolutePath, bounds)
-                var sample = 1
-                while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
-                    sample *= 2
+        val handle = MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId) ?: return null
+        return handle.use { h ->
+            if (isImage) {
+                try {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    h.decodeBitmap(bounds)
+                    var sample = 1
+                    while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
+                        sample *= 2
+                    }
+                    h.decodeBitmap(BitmapFactory.Options().apply { inSampleSize = sample })
+                } catch (_: Exception) {
+                    null
                 }
-                BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
-            } catch (_: Exception) {
-                null
-            }
-        } else {
-            val mmr = MediaMetadataRetriever()
-            try {
-                mmr.setDataSource(file.absolutePath)
-                val raw = mmr.getFrameAtTime(max(0L, timeMs) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: mmr.getFrameAtTime(max(0L, timeMs) * 1000L)
-                    ?: return null
-                val scaled = downscaleBitmap(raw, maxSide)
-                if (scaled !== raw && !raw.isRecycled) raw.recycle()
-                scaled
-            } catch (_: Exception) {
-                null
-            } finally {
-                try { mmr.release() } catch (_: Exception) {}
+            } else {
+                val mmr = MediaMetadataRetriever()
+                try {
+                    h.setDataSource(mmr)
+                    val raw = mmr.getFrameAtTime(max(0L, timeMs) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: mmr.getFrameAtTime(max(0L, timeMs) * 1000L)
+                        ?: return@use null
+                    val scaled = downscaleBitmap(raw, maxSide)
+                    if (scaled !== raw && !raw.isRecycled) raw.recycle()
+                    scaled
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    try { mmr.release() } catch (_: Exception) {}
+                }
             }
         }
     }

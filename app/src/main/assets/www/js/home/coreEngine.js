@@ -35,7 +35,7 @@ export const DEFAULT_SETTINGS = {
     maxCacheMb: 512
   },
   storage: {
-    workspacePath: 'Internal/LUKRIS/Projects',
+    workspacePath: 'Internal/Documents/Lukris',
     autoCleanupDays: 30
   }
 };

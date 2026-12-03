@@ -1863,10 +1863,17 @@ export class TimelineView {
     mediaBg.className = 'mf-clip-media-bg';
     clip.appendChild(mediaBg);
 
+    const mItem = (layer.mediaId && mediaMap && typeof mediaMap.get === 'function')
+      ? mediaMap.get(layer.mediaId)
+      : null;
+    const isMediaMissing = Boolean(mItem?.mediaMissing);
+    if (isMediaMissing) {
+      clip.classList.add('is-media-missing');
+    }
+
     let filmEntry = null;
     let filmCanvas = null;
-    if ((layer.type === 'video' || layer.type === 'image') && layer.mediaId && mediaMap) {
-      const mItem = typeof mediaMap?.get === 'function' ? mediaMap.get(layer.mediaId) : null;
+    if ((layer.type === 'video' || layer.type === 'image') && layer.mediaId && mediaMap && !isMediaMissing) {
       const tiles = mItem ? this._ensureFilmstripTile(mItem) : null;
       if (tiles && tiles.length > 0) {
         filmCanvas = document.createElement('canvas');
@@ -1880,8 +1887,7 @@ export class TimelineView {
 
     let waveEntry = null;
     let waveCanvas = null;
-    if ((layer.type === 'audio' || layer.type === 'video') && layer.mediaId) {
-      const mItem = typeof mediaMap?.get === 'function' ? mediaMap.get(layer.mediaId) : null;
+    if ((layer.type === 'audio' || layer.type === 'video') && layer.mediaId && !isMediaMissing) {
       if (audioEngine && mItem && !audioEngine.hasBuffer?.(layer.mediaId) && !audioEngine.getPeaks?.(layer.mediaId)?.length && !audioEngine.failedIds?.has?.(layer.mediaId)) {
         if (typeof audioEngine.loadNativeWaveformPeaks === 'function' && (window.AndroidBridge?.extractAudioWaveformAsync || window.AndroidBridge?.extractAudioWaveformNative)) {
           audioEngine.loadNativeWaveformPeaks(mItem, 160).then((peaks) => {
@@ -1931,7 +1937,24 @@ export class TimelineView {
     label.textContent = layer.name || 'Clip';
     contentRow.appendChild(label);
 
-    if (isSelected && layer.type === 'video' && widthPx >= 64 && !layer.audioDetached) {
+    if (isMediaMissing) {
+      const relocateBtn = document.createElement('button');
+      relocateBtn.type = 'button';
+      relocateBtn.className = 'mf-clip-relocate-btn';
+      relocateBtn.dataset.act = 'relocate-missing';
+      relocateBtn.title = 'File tidak ditemukan — ketuk untuk menemukan & identifikasi ulang';
+      relocateBtn.setAttribute('aria-label', 'Temukan File');
+      relocateBtn.innerHTML = `<i class="bi bi-search"></i><span>${widthPx >= 116 ? 'Hilang · Temukan File' : 'Temukan'}</span>`;
+      const stopEvt = (ev) => ev.stopPropagation();
+      relocateBtn.addEventListener('pointerdown', stopEvt);
+      relocateBtn.addEventListener('mousedown', stopEvt);
+      relocateBtn.addEventListener('touchstart', stopEvt, { passive: true });
+      relocateBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this.cb.onRelocateMissingMedia?.(layer.mediaId);
+      });
+      contentRow.appendChild(relocateBtn);
+    } else if (isSelected && layer.type === 'video' && widthPx >= 64 && !layer.audioDetached) {
       const detachBtn = document.createElement('button');
       detachBtn.type = 'button';
       detachBtn.className = 'mf-clip-detach-btn';

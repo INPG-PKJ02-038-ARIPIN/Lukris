@@ -1,3 +1,25 @@
+import { escapeHtml } from '../../coreEngine.js';
+
+export function renderProjectSearchBar(searchQuery = '') {
+  return `
+    <div class="lk-project-search-row mb-2">
+      <div class="lk-search-wrap">
+        <i class="bi bi-search lk-search-icon" aria-hidden="true"></i>
+        <input
+          id="inpHeaderSearch"
+          type="search"
+          class="lk-search-input"
+          placeholder="Search projects..."
+          value="${escapeHtml(searchQuery || '')}"
+          aria-label="Search projects"
+          autocomplete="off" />
+        <button type="button" id="btnClearHeaderSearch" class="lk-search-clear ${searchQuery ? '' : 'd-none'}" aria-label="Clear search"><i class="bi bi-x"></i></button>
+        <kbd id="kbdHeaderSearch" class="lk-search-kbd d-none ${searchQuery ? '' : 'd-lg-inline-flex'}">/</kbd>
+      </div>
+    </div>
+  `;
+}
+
 export function renderProjectControls({
   title = 'Recent Projects',
   totalCount = 0,

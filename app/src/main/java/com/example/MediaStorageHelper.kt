@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -10,35 +11,446 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.util.Base64
 import android.webkit.MimeTypeMap
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
-import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 class MediaStorageHelper(private val context: Context) {
 
     val mediaDir: File = File(context.filesDir, "media").apply { mkdirs() }
+    val thumbsDir: File = File(context.cacheDir, "thumbs").apply { mkdirs() }
     val exportsDir: File = File(context.filesDir, "exports").apply { mkdirs() }
     val fontsDir: File = File(context.filesDir, "fonts").apply { mkdirs() }
+
+    init {
+        initRegistry(context)
+    }
+
+    data class SourceEntry(
+        val mediaId: String,
+        val fileName: String,
+        val name: String,
+        val sourceUri: String,
+        val sourcePath: String,
+        val displayPath: String,
+        val sizeBytes: Long,
+        val lastModified: Long,
+        val fileFingerprint: String,
+        val mimeType: String
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("mediaId", mediaId)
+            put("fileName", fileName)
+            put("name", name)
+            put("sourceUri", sourceUri)
+            put("sourcePath", sourcePath)
+            put("displayPath", displayPath)
+            put("sizeBytes", sizeBytes)
+            put("lastModified", lastModified)
+            put("fileFingerprint", fileFingerprint)
+            put("mimeType", mimeType)
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject): SourceEntry? {
+                val id = obj.optString("mediaId", obj.optString("id", "")).trim()
+                val fn = obj.optString("fileName", "").trim()
+                val sUri = obj.optString("sourceUri", "").trim()
+                val sPath = obj.optString("sourcePath", "").trim()
+                if (id.isEmpty() && fn.isEmpty()) return null
+                if (sUri.isEmpty() && sPath.isEmpty()) return null
+                return SourceEntry(
+                    mediaId = id,
+                    fileName = fn,
+                    name = obj.optString("name", ""),
+                    sourceUri = sUri,
+                    sourcePath = sPath,
+                    displayPath = obj.optString("displayPath", sPath),
+                    sizeBytes = obj.optLong("sizeBytes", 0L),
+                    lastModified = obj.optLong("lastModified", 0L),
+                    fileFingerprint = obj.optString("fileFingerprint", ""),
+                    mimeType = obj.optString("mimeType", "")
+                )
+            }
+        }
+    }
+
+    class ResolvedMediaHandle(
+        val key: String,
+        val file: File?,
+        val pfd: ParcelFileDescriptor?,
+        val lengthBytes: Long,
+        val isProxy: Boolean = false
+    ) : Closeable {
+        val displayName: String get() = file?.name ?: key.substringAfterLast('/')
+
+        fun setDataSource(extractor: MediaExtractor) {
+            if (file != null) {
+                extractor.setDataSource(file.absolutePath)
+            } else if (pfd != null) {
+                val fd = pfd.fileDescriptor
+                if (lengthBytes > 0L) {
+                    extractor.setDataSource(fd, 0L, lengthBytes)
+                } else {
+                    extractor.setDataSource(fd)
+                }
+            }
+        }
+
+        fun setDataSource(retriever: MediaMetadataRetriever) {
+            if (file != null) {
+                retriever.setDataSource(file.absolutePath)
+            } else if (pfd != null) {
+                retriever.setDataSource(pfd.fileDescriptor)
+            }
+        }
+
+        fun decodeBitmap(opts: BitmapFactory.Options): Bitmap? {
+            return if (file != null) {
+                BitmapFactory.decodeFile(file.absolutePath, opts)
+            } else if (pfd != null) {
+                val fd: FileDescriptor = pfd.fileDescriptor
+                try {
+                    FileInputStream(fd).channel.position(0L)
+                } catch (_: Exception) {}
+                BitmapFactory.decodeFileDescriptor(fd, null, opts)
+            } else null
+        }
+
+        fun readExifRotation(): Float {
+            return try {
+                val exif = if (file != null) {
+                    ExifInterface(file.absolutePath)
+                } else if (pfd != null) {
+                    val fd = pfd.fileDescriptor
+                    try { FileInputStream(fd).channel.position(0L) } catch (_: Exception) {}
+                    ExifInterface(fd)
+                } else return 0f
+                when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    else -> 0f
+                }
+            } catch (_: Throwable) {
+                0f
+            }
+        }
+
+        override fun close() {
+            try {
+                pfd?.close()
+            } catch (_: Exception) {}
+        }
+    }
 
     companion object {
         const val APP_HOST = "appassets.androidplatform.net"
         const val BASE_URL = "https://$APP_HOST/index.html"
+        private const val SOURCE_PREFS = "lukris_media_sources_v1"
+        private const val SOURCE_PREFS_KEY = "entries_json"
+        private const val FINGERPRINT_CHUNK_BYTES = 16 * 1024
 
         private val STANDARD_FPS = intArrayOf(12, 15, 24, 25, 30, 48, 50, 60, 72, 90, 120, 144, 240)
+
+        @Volatile
+        private var appContext: Context? = null
+        private val registryLock = Any()
+        private val entriesById = ConcurrentHashMap<String, SourceEntry>()
+        private val entriesByFileName = ConcurrentHashMap<String, SourceEntry>()
+        @Volatile
+        private var registryLoaded = false
+
+        fun initRegistry(ctx: Context) {
+            val app = ctx.applicationContext ?: ctx
+            appContext = app
+            if (registryLoaded) return
+            synchronized(registryLock) {
+                if (registryLoaded) return
+                try {
+                    val prefs = app.getSharedPreferences(SOURCE_PREFS, Context.MODE_PRIVATE)
+                    val raw = prefs.getString(SOURCE_PREFS_KEY, null)
+                    if (!raw.isNullOrBlank()) {
+                        val arr = JSONArray(raw)
+                        for (i in 0 until arr.length()) {
+                            val e = SourceEntry.fromJson(arr.optJSONObject(i) ?: continue) ?: continue
+                            if (e.mediaId.isNotEmpty()) entriesById[e.mediaId] = e
+                            if (e.fileName.isNotEmpty()) entriesByFileName[File(e.fileName).name] = e
+                        }
+                    }
+                } catch (_: Exception) {}
+                registryLoaded = true
+            }
+        }
+
+        private fun persistRegistryLocked() {
+            val ctx = appContext ?: return
+            try {
+                val unique = LinkedHashMap<String, SourceEntry>()
+                for (e in entriesById.values) unique[e.mediaId.ifBlank { e.fileName }] = e
+                for (e in entriesByFileName.values) unique.putIfAbsent(e.mediaId.ifBlank { e.fileName }, e)
+                val arr = JSONArray()
+                for (e in unique.values) arr.put(e.toJson())
+                ctx.getSharedPreferences(SOURCE_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(SOURCE_PREFS_KEY, arr.toString())
+                    .apply()
+            } catch (_: Exception) {}
+        }
+
+        fun registerSourceEntry(entry: SourceEntry) {
+            synchronized(registryLock) {
+                if (entry.mediaId.isNotEmpty()) entriesById[entry.mediaId] = entry
+                if (entry.fileName.isNotEmpty()) entriesByFileName[File(entry.fileName).name] = entry
+                persistRegistryLocked()
+            }
+        }
+
+        fun findSourceEntry(mediaId: String, fileName: String): SourceEntry? {
+            if (mediaId.isNotBlank()) {
+                entriesById[mediaId.trim()]?.let { return it }
+            }
+            if (fileName.isNotBlank()) {
+                val clean = File(fileName).name
+                entriesByFileName[clean]?.let { return it }
+            }
+            return null
+        }
+
+        fun registerSourcesFromJsonArray(arr: JSONArray) {
+            synchronized(registryLock) {
+                var changed = false
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", obj.optString("mediaId", "")).trim()
+                    val fn = obj.optString("fileName", "").trim().ifEmpty {
+                        val u = obj.optString("url", obj.optString("mediaUrl", ""))
+                        if (u.contains("/media/")) File(u.substringBefore('?')).name else ""
+                    }
+                    val sUri = obj.optString("sourceUri", "").trim()
+                    val sPath = obj.optString("sourcePath", "").trim()
+                    if (sUri.isEmpty() && sPath.isEmpty()) continue
+                    if (id.isEmpty() && fn.isEmpty()) continue
+                    val entry = SourceEntry(
+                        mediaId = id,
+                        fileName = fn,
+                        name = obj.optString("name", ""),
+                        sourceUri = sUri,
+                        sourcePath = sPath,
+                        displayPath = obj.optString("displayPath", sPath),
+                        sizeBytes = obj.optLong("sizeBytes", 0L),
+                        lastModified = obj.optLong("lastModified", 0L),
+                        fileFingerprint = obj.optString("fileFingerprint", ""),
+                        mimeType = obj.optString("mimeType", "")
+                    )
+                    if (entry.mediaId.isNotEmpty()) entriesById[entry.mediaId] = entry
+                    if (entry.fileName.isNotEmpty()) entriesByFileName[File(entry.fileName).name] = entry
+                    changed = true
+                }
+                if (changed) persistRegistryLocked()
+            }
+        }
+
+        private fun checkEntryAvailabilityInternal(
+            ctx: Context,
+            entry: SourceEntry
+        ): Pair<Boolean, String> {
+            // Check direct sourcePath existence if parent directory is readable (catches rename/move/delete immediately)
+            if (entry.sourcePath.isNotBlank()) {
+                val f = File(entry.sourcePath)
+                val parent = f.parentFile
+                if (parent != null && parent.exists() && parent.canRead()) {
+                    if (!f.exists() || !f.isFile || f.length() <= 0L) {
+                        return false to "renamed_or_moved"
+                    }
+                }
+            }
+
+            if (entry.sourceUri.isNotBlank()) {
+                val uri = try { Uri.parse(entry.sourceUri) } catch (_: Exception) { null }
+                if (uri != null) {
+                    var queriedName: String? = null
+                    var queriedSize: Long? = null
+                    try {
+                        ctx.contentResolver.query(
+                            uri,
+                            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                            null,
+                            null,
+                            null
+                        )?.use { c ->
+                            if (c.moveToFirst()) {
+                                val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                                if (nIdx >= 0) queriedName = c.getString(nIdx)
+                                if (sIdx >= 0 && !c.isNull(sIdx)) queriedSize = c.getLong(sIdx)
+                            } else {
+                                return false to "deleted"
+                            }
+                        }
+                    } catch (_: SecurityException) {
+                        return false to "permission_lost"
+                    } catch (_: Exception) {}
+
+                    if (!queriedName.isNullOrBlank() && entry.name.isNotBlank() &&
+                        !queriedName.equals(entry.name, ignoreCase = false)
+                    ) {
+                        return false to "renamed"
+                    }
+                    if (queriedSize != null && queriedSize!! <= 0L && entry.sizeBytes > 0L) {
+                        return false to "empty_or_deleted"
+                    }
+                    try {
+                        val pfd = ctx.contentResolver.openFileDescriptor(uri, "r")
+                        if (pfd != null) {
+                            val statSize = pfd.statSize
+                            pfd.close()
+                            if (statSize == 0L && entry.sizeBytes > 0L) {
+                                return false to "deleted"
+                            }
+                            return true to "ok"
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+
+            if (entry.sourcePath.isNotBlank()) {
+                val f = File(entry.sourcePath)
+                if (f.exists() && f.isFile && f.canRead() && f.length() > 0L) {
+                    return true to "ok"
+                }
+            }
+
+            return false to "missing"
+        }
+
+        fun openResolvedMedia(
+            mediaDir: File,
+            fileName: String,
+            mediaId: String = "",
+            allowProxyFallback: Boolean = false
+        ): ResolvedMediaHandle? {
+            val ctx = appContext
+            val entry = findSourceEntry(mediaId, fileName)
+            if (entry != null) {
+                if (ctx != null) {
+                    // Verify name/path wasn't renamed or removed before opening
+                    if (entry.sourcePath.isNotBlank()) {
+                        val f = File(entry.sourcePath)
+                        val parent = f.parentFile
+                        if (parent != null && parent.exists() && parent.canRead() && (!f.exists() || !f.isFile || f.length() <= 0L)) {
+                            return null
+                        }
+                    }
+                    if (entry.sourceUri.isNotBlank()) {
+                        val uri = try { Uri.parse(entry.sourceUri) } catch (_: Exception) { null }
+                        if (uri != null) {
+                            try {
+                                var renamedOut = false
+                                ctx.contentResolver.query(
+                                    uri,
+                                    arrayOf(OpenableColumns.DISPLAY_NAME),
+                                    null,
+                                    null,
+                                    null
+                                )?.use { c ->
+                                    if (c.moveToFirst()) {
+                                        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                        val curName = if (idx >= 0) c.getString(idx) else null
+                                        if (!curName.isNullOrBlank() && entry.name.isNotBlank() &&
+                                            !curName.equals(entry.name, ignoreCase = false)
+                                        ) {
+                                            renamedOut = true
+                                        }
+                                    }
+                                }
+                                if (renamedOut) return null
+                            } catch (_: Exception) {}
+
+                            try {
+                                val pfd = ctx.contentResolver.openFileDescriptor(uri, "r")
+                                if (pfd != null) {
+                                    val len = pfd.statSize.takeIf { it > 0L } ?: entry.sizeBytes
+                                    return ResolvedMediaHandle(
+                                        key = "${entry.mediaId}_${entry.sourceUri.hashCode()}",
+                                        file = null,
+                                        pfd = pfd,
+                                        lengthBytes = len,
+                                        isProxy = false
+                                    )
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+                if (entry.sourcePath.isNotBlank()) {
+                    val f = File(entry.sourcePath)
+                    if (f.exists() && f.isFile && f.canRead() && f.length() > 0L) {
+                        return ResolvedMediaHandle(
+                            key = "${entry.mediaId}_${f.absolutePath.hashCode()}",
+                            file = f,
+                            pfd = null,
+                            lengthBytes = f.length(),
+                            isProxy = false
+                        )
+                    }
+                }
+                // External user-referenced file is missing: do NOT fall back to any duplicate/proxy!
+                return null
+            }
+
+            // App-generated internal media (e.g. voiceover/TTS) or explicit proxy
+            if (fileName.isNotBlank()) {
+                val clean = File(fileName).name
+                val f = File(mediaDir, clean)
+                if (f.exists() && f.isFile && f.length() > 0L) {
+                    return ResolvedMediaHandle(
+                        key = f.name,
+                        file = f,
+                        pfd = null,
+                        lengthBytes = f.length(),
+                        isProxy = f.name.startsWith("proxy_")
+                    )
+                }
+            }
+            if (allowProxyFallback && mediaId.isNotBlank()) {
+                val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(mediaId))
+                if (proxy.exists() && proxy.isFile && proxy.length() > 0L) {
+                    return ResolvedMediaHandle(
+                        key = proxy.name,
+                        file = proxy,
+                        pfd = null,
+                        lengthBytes = proxy.length(),
+                        isProxy = true
+                    )
+                }
+            }
+            return null
+        }
 
         fun normalizeVideoFps(rawFps: Double): Int {
             if (!rawFps.isFinite() || rawFps <= 0.5) return 0
@@ -59,37 +471,200 @@ class MediaStorageHelper(private val context: Context) {
         val sizeBytes: Long
     )
 
-    fun probeUriQuick(uri: Uri, forcedCategory: String? = null): PickProbeResult {
+    private data class UriMeta(
+        val displayName: String,
+        val sizeBytes: Long,
+        val lastModified: Long,
+        val mimeType: String,
+        val sourcePath: String,
+        val displayPath: String
+    )
+
+    private fun takeReadPermissionQuietly(uri: Uri) {
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: Exception) {}
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryUriMeta(uri: Uri): UriMeta {
         val resolver = context.contentResolver
         val rawMime = try { resolver.getType(uri) } catch (_: Exception) { null } ?: "application/octet-stream"
-        var displayName = "media_${System.currentTimeMillis()}"
+        var displayName = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
+            ?.takeIf { it.isNotBlank() } ?: "media_${System.currentTimeMillis()}"
         var fileSize = 0L
+        var lastMod = 0L
+
         try {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                        if (nameIdx >= 0) {
-                            cursor.getString(nameIdx)?.let { if (it.isNotBlank()) displayName = it }
-                        }
-                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                            fileSize = cursor.getLong(sizeIdx)
+            resolver.query(
+                uri,
+                arrayOf(
+                    OpenableColumns.DISPLAY_NAME,
+                    OpenableColumns.SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) fileSize = cursor.getLong(sizeIdx)
+                    if (modIdx >= 0 && !cursor.isNull(modIdx)) lastMod = cursor.getLong(modIdx)
+                }
+            }
+        } catch (_: Exception) {
+            try {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                    ?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) fileSize = cursor.getLong(sizeIdx)
                         }
                     }
+            } catch (_: Exception) {}
+        }
+
+        if (fileSize <= 0L) {
+            try {
+                resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    if (pfd.statSize > 0L) fileSize = pfd.statSize
                 }
-        } catch (_: Exception) {}
-        val ext = displayName.substringAfterLast('.', "").lowercase()
+            } catch (_: Exception) {}
+        }
+
+        val (sourcePath, displayPath) = resolveFriendlyPaths(uri, displayName)
+        return UriMeta(
+            displayName = displayName,
+            sizeBytes = fileSize,
+            lastModified = lastMod,
+            mimeType = rawMime,
+            sourcePath = sourcePath,
+            displayPath = displayPath
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveFriendlyPaths(uri: Uri, displayName: String): Pair<String, String> {
+        val docId = try {
+            if (DocumentsContract.isDocumentUri(context, uri)) DocumentsContract.getDocumentId(uri) else ""
+        } catch (_: Exception) { "" }
+
+        if (docId.startsWith("primary:")) {
+            val rel = docId.removePrefix("primary:").trimStart('/')
+            val abs = "${Environment.getExternalStorageDirectory().absolutePath}/$rel"
+            return abs to "Internal/$rel"
+        }
+        if (docId.contains(':') && !docId.startsWith("msf:") && !docId.startsWith("raw:")) {
+            val rel = docId.substringAfter(':').trimStart('/')
+            val vol = docId.substringBefore(':')
+            return "" to "$vol/$rel"
+        }
+        if (docId.startsWith("raw:")) {
+            val raw = docId.removePrefix("raw:")
+            val extRoot = Environment.getExternalStorageDirectory().absolutePath
+            val friendly = if (raw.startsWith(extRoot)) "Internal/" + raw.removePrefix(extRoot).trimStart('/') else raw
+            return raw to friendly
+        }
+        if (uri.scheme == "file") {
+            val p = uri.path ?: ""
+            return p to p
+        }
+        return "" to "Penyimpanan HP/$displayName"
+    }
+
+    private fun computeFingerprintFromUri(uri: Uri, knownSize: Long): Pair<String, Long> {
+        return try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                val actualSize = pfd.statSize.takeIf { it > 0L } ?: knownSize
+                val fp = computeFingerprintFromFd(pfd.fileDescriptor, actualSize)
+                fp to actualSize
+            } ?: ("" to knownSize)
+        } catch (_: Exception) {
+            "" to knownSize
+        }
+    }
+
+    private fun computeFingerprintFromFile(file: File): String {
+        return try {
+            FileInputStream(file).use { fis ->
+                computeFingerprintFromChannel(fis.channel, file.length())
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun computeFingerprintFromFd(fd: FileDescriptor, totalSize: Long): String {
+        val fis = FileInputStream(fd)
+        return computeFingerprintFromChannel(fis.channel, totalSize)
+    }
+
+    private fun computeFingerprintFromChannel(ch: java.nio.channels.FileChannel, totalSize: Long): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val sizeBytes = ByteBuffer.allocate(8).putLong(totalSize).array()
+        md.update(sizeBytes)
+        if (totalSize <= 0L) {
+            val d = md.digest()
+            return "v1:0:${d.take(16).joinToString("") { "%02x".format(it) }}"
+        }
+
+        val chunkBuf = ByteArray(FINGERPRINT_CHUNK_BYTES)
+        fun readSlice(offset: Long, len: Int) {
+            if (len <= 0) return
+            ch.position(offset)
+            val bb = ByteBuffer.wrap(chunkBuf, 0, len)
+            while (bb.hasRemaining()) {
+                val n = ch.read(bb)
+                if (n <= 0) break
+            }
+            val readLen = bb.position()
+            if (readLen > 0) md.update(chunkBuf, 0, readLen)
+        }
+
+        val firstLen = min(FINGERPRINT_CHUNK_BYTES.toLong(), totalSize).toInt()
+        readSlice(0L, firstLen)
+
+        if (totalSize > FINGERPRINT_CHUNK_BYTES * 3L) {
+            val midOffset = ((totalSize - FINGERPRINT_CHUNK_BYTES) / 2L).coerceAtLeast(0L)
+            readSlice(midOffset, FINGERPRINT_CHUNK_BYTES)
+        }
+        if (totalSize > FINGERPRINT_CHUNK_BYTES.toLong()) {
+            val tailLen = min(FINGERPRINT_CHUNK_BYTES.toLong(), totalSize - firstLen).toInt()
+            val tailOffset = (totalSize - tailLen).coerceAtLeast(firstLen.toLong())
+            readSlice(tailOffset, tailLen)
+        }
+
+        val digest = md.digest()
+        val hex = digest.take(16).joinToString("") { "%02x".format(it) }
+        return "v1:$totalSize:$hex"
+    }
+
+    fun probeUriQuick(uri: Uri, forcedCategory: String? = null): PickProbeResult {
+        val meta = queryUriMeta(uri)
+        val ext = meta.displayName.substringAfterLast('.', "").lowercase()
         val mediaCategory = when {
             forcedCategory != null -> forcedCategory
-            rawMime.startsWith("video/") || ext in setOf("mp4", "mov", "webm", "mkv", "3gp") -> "video"
-            rawMime.startsWith("audio/") || ext in setOf("mp3", "wav", "aac", "m4a", "ogg", "flac", "opus") -> "audio"
+            meta.mimeType.startsWith("video/") || ext in setOf("mp4", "mov", "webm", "mkv", "3gp") -> "video"
+            meta.mimeType.startsWith("audio/") || ext in setOf("mp3", "wav", "aac", "m4a", "ogg", "flac", "opus") -> "audio"
             else -> "image"
         }
         val id = UUID.randomUUID().toString().replace("-", "").take(12)
-        return PickProbeResult(id = id, name = displayName, type = mediaCategory, sizeBytes = fileSize)
+        return PickProbeResult(id = id, name = meta.displayName, type = mediaCategory, sizeBytes = meta.sizeBytes)
     }
 
+    /**
+     * Impor gaya CapCut (tanpa duplikasi file & tanpa mengubah file asli):
+     * Mereferensikan URI/path file di folder target langsung + merekam fingerprint untuk deteksi rename/move.
+     */
     @JvmOverloads
     fun importUri(
         uri: Uri,
@@ -97,29 +672,30 @@ class MediaStorageHelper(private val context: Context) {
         preAssignedId: String? = null,
         onChunkProgress: ((copiedBytes: Long, totalBytes: Long) -> Unit)? = null
     ): JSONObject? {
+        return referenceUri(
+            uri = uri,
+            forcedCategory = forcedCategory,
+            preAssignedId = preAssignedId,
+            registerImmediately = true,
+            onProgress = onChunkProgress
+        )
+    }
+
+    fun referenceUri(
+        uri: Uri,
+        forcedCategory: String? = null,
+        preAssignedId: String? = null,
+        registerImmediately: Boolean = true,
+        onProgress: ((doneBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): JSONObject? {
         val t0 = System.currentTimeMillis()
-        val resolver = context.contentResolver
-        val rawMime = try { resolver.getType(uri) } catch (_: Exception) { null } ?: "application/octet-stream"
-        var displayName = "media_${System.currentTimeMillis()}"
-        var fileSize = 0L
+        takeReadPermissionQuietly(uri)
 
-        try {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                        if (nameIdx >= 0) {
-                            cursor.getString(nameIdx)?.let { if (it.isNotBlank()) displayName = it }
-                        }
-                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                            fileSize = cursor.getLong(sizeIdx)
-                        }
-                    }
-                }
-        } catch (_: Exception) {}
-
+        val meta = queryUriMeta(uri)
+        val displayName = meta.displayName
+        val rawMime = meta.mimeType
         val id = preAssignedId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().replace("-", "").take(12)
+
         val extFromName = displayName.substringAfterLast('.', "").lowercase()
         val extFromMime = MimeTypeMap.getSingleton().getExtensionFromMimeType(rawMime)?.lowercase()
         val ext = when {
@@ -137,53 +713,21 @@ class MediaStorageHelper(private val context: Context) {
             else -> "image"
         }
 
-        val targetFileName = "${id}.${ext}"
-        val targetFile = File(mediaDir, targetFileName)
-
-        try {
-            val copied = resolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(targetFile).use { output ->
-                    val chunkSize = 64 * 1024
-                    val buffer = ByteArray(chunkSize)
-                    var totalCopied = 0L
-                    var yieldAccum = 0L
-                    var lastReportMs = 0L
-                    onChunkProgress?.invoke(0L, fileSize)
-                    while (true) {
-                        val readCount = input.read(buffer, 0, chunkSize)
-                        if (readCount <= 0) break
-                        output.write(buffer, 0, readCount)
-                        totalCopied += readCount
-                        yieldAccum += readCount
-                        if (yieldAccum >= 512 * 1024) {
-                            yieldAccum = 0L
-                            Thread.yield()
-                        }
-                        val nowMs = System.currentTimeMillis()
-                        if (nowMs - lastReportMs >= 64L) {
-                            lastReportMs = nowMs
-                            onChunkProgress?.invoke(totalCopied, fileSize)
-                        }
-                    }
-                    output.flush()
-                    onChunkProgress?.invoke(totalCopied, maxOf(totalCopied, fileSize))
-                }
-                true
-            } ?: false
-            if (!copied) {
-                NativeRuntimeLogStore.log("import", "error", "Gagal membuka stream untuk $displayName", "MediaStorageHelper")
+        // Verifikasi file bisa dibuka secara read-only langsung di folder target tanpa disalin
+        val (fingerprint, measuredSize) = computeFingerprintFromUri(uri, meta.sizeBytes)
+        if (measuredSize <= 0L && fingerprint.isEmpty()) {
+            val canOpen = try {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
+            } catch (_: Exception) { false }
+            if (!canOpen) {
+                NativeRuntimeLogStore.log("import", "error", "Gagal membaca referensi file $displayName", "MediaStorageHelper")
                 return null
             }
-        } catch (t: Throwable) {
-            try { targetFile.delete() } catch (_: Exception) {}
-            NativeRuntimeLogStore.log("import", "error", "Salin media gagal ($displayName): ${t.message}", "MediaStorageHelper")
-            return null
         }
+        val fileSize = max(meta.sizeBytes, measuredSize)
+        onProgress?.invoke(fileSize, fileSize)
 
-        if (fileSize <= 0L) {
-            fileSize = targetFile.length()
-        }
-
+        val targetFileName = "${id}.${ext}"
         var width = 0
         var height = 0
         var durationMs = 0L
@@ -194,7 +738,7 @@ class MediaStorageHelper(private val context: Context) {
         if (mediaCategory == "video") {
             val retriever = MediaMetadataRetriever()
             try {
-                retriever.setDataSource(targetFile.absolutePath)
+                retriever.setDataSource(context, uri)
                 width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 1280
                 height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 720
                 val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
@@ -205,19 +749,18 @@ class MediaStorageHelper(private val context: Context) {
                 }
                 durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 3000L
 
-                val (probedFps, probedAudio) = probeVideoFpsAndAudio(targetFile, retriever, durationMs)
+                val (probedFps, probedAudio) = probeVideoFpsAndAudioFromUri(uri, retriever, durationMs)
                 videoFps = probedFps
                 hasAudio = probedAudio
 
                 val frameBitmap = extractRepresentativeVideoFrame(retriever, durationMs)
                 if (frameBitmap != null) {
                     val thumbName = "thumb_${id}.jpg"
-                    val thumbFile = File(mediaDir, thumbName)
+                    val thumbFile = File(thumbsDir, thumbName)
                     try {
                         saveScaledThumbnail(frameBitmap, thumbFile)
-                        thumbUrl = "https://$APP_HOST/media/$thumbName"
+                        thumbUrl = "https://$APP_HOST/thumbs/$thumbName"
                     } catch (_: Exception) {
-                        // Thumbnail optional; continue with video metadata
                     } finally {
                         try { frameBitmap.recycle() } catch (_: Exception) {}
                     }
@@ -228,39 +771,38 @@ class MediaStorageHelper(private val context: Context) {
                 durationMs = 5000L
                 NativeRuntimeLogStore.log("import", "warn", "Fallback metadata video $displayName: ${t.message}", "MediaStorageHelper")
             } finally {
-                try {
-                    retriever.release()
-                } catch (_: Exception) {}
+                try { retriever.release() } catch (_: Exception) {}
             }
         } else if (mediaCategory == "audio") {
             val retriever = MediaMetadataRetriever()
             try {
-                retriever.setDataSource(targetFile.absolutePath)
+                retriever.setDataSource(context, uri)
                 durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
             } catch (_: Throwable) {
                 durationMs = 5000L
             } finally {
-                try {
-                    retriever.release()
-                } catch (_: Exception) {}
+                try { retriever.release() } catch (_: Exception) {}
             }
         } else {
-            // Image or GIF
             try {
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(targetFile.absolutePath, opts)
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, opts)
+                }
                 val validBounds = opts.outWidth > 0 && opts.outHeight > 0
                 width = opts.outWidth.coerceAtLeast(1)
                 height = opts.outHeight.coerceAtLeast(1)
 
                 val exifRot = try {
-                    val exif = ExifInterface(targetFile.absolutePath)
-                    when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                        ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                        ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                        ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                        else -> 0f
-                    }
+                    context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                        val exif = ExifInterface(pfd.fileDescriptor)
+                        when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                            else -> 0f
+                        }
+                    } ?: 0f
                 } catch (_: Throwable) { 0f }
 
                 if (exifRot == 90f || exifRot == 270f) {
@@ -273,7 +815,9 @@ class MediaStorageHelper(private val context: Context) {
                     val sampleOpts = BitmapFactory.Options().apply {
                         inSampleSize = calculateInSampleSize(opts.outWidth.coerceAtLeast(1), opts.outHeight.coerceAtLeast(1), 320, 320)
                     }
-                    BitmapFactory.decodeFile(targetFile.absolutePath, sampleOpts)?.let { rawBmp ->
+                    context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                        BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, sampleOpts)
+                    }?.let { rawBmp ->
                         val bmp = if (exifRot != 0f) {
                             val m = Matrix().apply { postRotate(exifRot) }
                             Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true).also {
@@ -281,10 +825,10 @@ class MediaStorageHelper(private val context: Context) {
                             }
                         } else rawBmp
                         val thumbName = "thumb_${id}.jpg"
-                        val thumbFile = File(mediaDir, thumbName)
+                        val thumbFile = File(thumbsDir, thumbName)
                         saveScaledThumbnail(bmp, thumbFile)
                         bmp.recycle()
-                        thumbUrl = "https://$APP_HOST/media/$thumbName"
+                        thumbUrl = "https://$APP_HOST/thumbs/$thumbName"
                     }
                 } else {
                     width = 1280
@@ -298,11 +842,28 @@ class MediaStorageHelper(private val context: Context) {
             durationMs = 5000L
         }
 
+        if (registerImmediately) {
+            registerSourceEntry(
+                SourceEntry(
+                    mediaId = id,
+                    fileName = targetFileName,
+                    name = displayName,
+                    sourceUri = uri.toString(),
+                    sourcePath = meta.sourcePath,
+                    displayPath = meta.displayPath,
+                    sizeBytes = fileSize,
+                    lastModified = meta.lastModified,
+                    fileFingerprint = fingerprint,
+                    mimeType = rawMime
+                )
+            )
+        }
+
         val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
         NativeRuntimeLogStore.log(
             "import",
             "ok",
-            "Impor native selesai: $displayName ($mediaCategory, ${width}x${height}, ${fileSize / 1024} KB) dalam ${elapsed} ms",
+            "Referensi langsung (tanpa duplikasi): $displayName ($mediaCategory, ${width}x${height}, ${fileSize / 1024} KB) dalam ${elapsed} ms",
             "MediaStorageHelper"
         )
 
@@ -315,16 +876,188 @@ class MediaStorageHelper(private val context: Context) {
             put("fileName", targetFileName)
             put("url", mediaUrl)
             put("thumbUrl", thumbUrl)
+            put("sourceUri", uri.toString())
+            put("sourcePath", meta.sourcePath)
+            put("displayPath", meta.displayPath)
+            put("sizeBytes", fileSize)
+            put("lastModified", meta.lastModified)
+            put("fileFingerprint", fingerprint)
             put("width", width)
             put("height", height)
             put("durationMs", durationMs)
-            put("sizeBytes", fileSize)
             put("isGif", ext == "gif" || rawMime == "image/gif")
             put("hasAudio", hasAudio)
             if (mediaCategory == "video" && videoFps > 0) {
                 put("fps", videoFps)
             }
         }
+    }
+
+    fun checkMediaAvailabilityJson(mediaListJson: String): JSONObject {
+        val arr = try { JSONArray(mediaListJson) } catch (_: Exception) { JSONArray() }
+        val resultsArr = JSONArray()
+        val missingIds = JSONArray()
+
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val id = item.optString("id", "").trim()
+            if (id.isEmpty()) continue
+            val origin = item.optString("origin", "")
+            val url = item.optString("url", "")
+            // Generated internal audio/TTS or built-in procedural assets
+            if (origin == "generated" || url.startsWith("data:") || url.startsWith("blob:")) {
+                resultsArr.put(JSONObject().put("id", id).put("found", true).put("reason", "internal"))
+                continue
+            }
+
+            val fileName = item.optString("fileName", "").trim().ifEmpty {
+                if (url.contains("/media/")) File(url.substringBefore('?')).name else ""
+            }
+            val sUri = item.optString("sourceUri", "").trim()
+            val sPath = item.optString("sourcePath", "").trim()
+
+            if (sUri.isNotEmpty() || sPath.isNotEmpty()) {
+                val entry = SourceEntry(
+                    mediaId = id,
+                    fileName = fileName,
+                    name = item.optString("name", ""),
+                    sourceUri = sUri,
+                    sourcePath = sPath,
+                    displayPath = item.optString("displayPath", sPath),
+                    sizeBytes = item.optLong("sizeBytes", 0L),
+                    lastModified = item.optLong("lastModified", 0L),
+                    fileFingerprint = item.optString("fileFingerprint", ""),
+                    mimeType = item.optString("mimeType", "")
+                )
+                val (found, reason) = checkEntryAvailabilityInternal(context, entry)
+                resultsArr.put(JSONObject().put("id", id).put("found", found).put("reason", reason))
+                if (!found) missingIds.put(id)
+            } else {
+                // Legacy app-local file check if no external URI/path was stored
+                val localFile = if (fileName.isNotEmpty()) File(mediaDir, File(fileName).name) else null
+                val found = localFile != null && localFile.exists() && localFile.isFile && localFile.length() > 0L
+                val reason = if (found) "local_ok" else "missing"
+                resultsArr.put(JSONObject().put("id", id).put("found", found).put("reason", reason))
+                if (!found) missingIds.put(id)
+            }
+        }
+
+        return JSONObject().apply {
+            put("results", resultsArr)
+            put("missingIds", missingIds)
+            put("missingCount", missingIds.length())
+        }
+    }
+
+    fun probeAndCompareRelocatedUri(uri: Uri, expectedJson: String): JSONObject {
+        val expected = try { JSONObject(expectedJson) } catch (_: Exception) { JSONObject() }
+        val expectedId = expected.optString("id", "").trim()
+        val expectedType = expected.optString("type", "").trim().ifBlank { null }
+        val expectedName = expected.optString("name", "").trim()
+        val expectedSize = expected.optLong("sizeBytes", 0L)
+        val expectedFp = expected.optString("fileFingerprint", "").trim()
+        val expectedW = expected.optInt("width", 0)
+        val expectedH = expected.optInt("height", 0)
+        val expectedDur = expected.optLong("durationMs", 0L)
+
+        val candidate = referenceUri(
+            uri = uri,
+            forcedCategory = expectedType,
+            preAssignedId = expectedId.ifBlank { null },
+            registerImmediately = false
+        ) ?: return JSONObject()
+            .put("ok", false)
+            .put("error", "File yang dipilih tidak dapat dibaca")
+
+        val candName = candidate.optString("name", "").trim()
+        val candSize = candidate.optLong("sizeBytes", 0L)
+        val candFp = candidate.optString("fileFingerprint", "").trim()
+        val candW = candidate.optInt("width", 0)
+        val candH = candidate.optInt("height", 0)
+        val candDur = candidate.optLong("durationMs", 0L)
+
+        val fpMatch = expectedFp.isNotEmpty() && candFp.isNotEmpty() && expectedFp == candFp
+        val sizeMatch = expectedSize > 0L && candSize > 0L && expectedSize == candSize
+        val nameMatch = expectedName.isNotEmpty() && candName.equals(expectedName, ignoreCase = false)
+        val dimMatch = expectedW > 0 && expectedH > 0 && candW == expectedW && candH == expectedH
+        val durMatch = expectedDur > 0L && candDur > 0L && abs(expectedDur - candDur) <= 350L
+
+        val reasons = JSONArray()
+        val matchStatus: String
+        val isSameFile: Boolean
+        val matchLabel: String
+
+        when {
+            fpMatch && sizeMatch && nameMatch -> {
+                matchStatus = "exact"
+                isSameFile = true
+                matchLabel = "File Teridentifikasi SAMA (Cocok 100%)"
+                reasons.put("Sidik jari isi file & ukuran identik dengan file asli")
+                reasons.put("Nama file sama: $candName")
+            }
+            fpMatch && sizeMatch -> {
+                matchStatus = "same_content_renamed"
+                isSameFile = true
+                matchLabel = "File Teridentifikasi SAMA (Nama Berubah)"
+                reasons.put("Sidik jari isi file & ukuran identik meskipun nama berubah ($expectedName → $candName)")
+            }
+            expectedFp.isEmpty() && nameMatch && sizeMatch && (expectedType != "video" || durMatch) -> {
+                matchStatus = "likely_match"
+                isSameFile = true
+                matchLabel = "File Cocok dengan Referensi Asli"
+                reasons.put("Nama file & ukuran sama ($candName)")
+            }
+            else -> {
+                matchStatus = "mismatch"
+                isSameFile = false
+                matchLabel = "File TIDAK SAMA dengan File Asli"
+                if (expectedFp.isNotEmpty() && candFp.isNotEmpty() && expectedFp != candFp) {
+                    reasons.put("Sidik jari isi file berbeda")
+                }
+                if (expectedName.isNotEmpty() && !nameMatch) {
+                    reasons.put("Nama berbeda ($expectedName vs $candName)")
+                }
+                if (expectedSize > 0L && candSize > 0L && !sizeMatch) {
+                    reasons.put("Ukuran berbeda (${formatBytesReadable(expectedSize)} vs ${formatBytesReadable(candSize)})")
+                }
+                if (expectedW > 0 && expectedH > 0 && !dimMatch && expectedType != "audio") {
+                    reasons.put("Resolusi berbeda (${expectedW}×${expectedH} vs ${candW}×${candH})")
+                }
+                if (expectedDur > 0L && candDur > 0L && !durMatch && expectedType != "image") {
+                    reasons.put("Durasi berbeda (${expectedDur / 1000}d vs ${candDur / 1000}d)")
+                }
+            }
+        }
+
+        return JSONObject().apply {
+            put("ok", true)
+            put("targetMediaId", expectedId)
+            put("matchStatus", matchStatus)
+            put("isSameFile", isSameFile)
+            put("matchLabel", matchLabel)
+            put("reasons", reasons)
+            put("expected", expected)
+            put("candidate", candidate)
+        }
+    }
+
+    fun confirmRelocatedMediaJson(itemJson: String): Boolean {
+        val obj = try { JSONObject(itemJson) } catch (_: Exception) { return false }
+        val entry = SourceEntry.fromJson(obj) ?: return false
+        if (entry.sourceUri.isNotBlank()) {
+            try { takeReadPermissionQuietly(Uri.parse(entry.sourceUri)) } catch (_: Exception) {}
+        }
+        registerSourceEntry(entry)
+        return true
+    }
+
+    private fun formatBytesReadable(bytes: Long): String {
+        if (bytes < 1024L) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format("%.1f KB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024.0) return String.format("%.1f MB", mb)
+        return String.format("%.2f GB", mb / 1024.0)
     }
 
     private fun readFormatDouble(fmt: MediaFormat, key: String): Double? {
@@ -347,8 +1080,8 @@ class MediaStorageHelper(private val context: Context) {
         }
     }
 
-    private fun probeVideoFpsAndAudio(
-        file: File,
+    private fun probeVideoFpsAndAudioFromUri(
+        uri: Uri,
         retriever: MediaMetadataRetriever,
         durationMs: Long
     ): Pair<Int, Boolean> {
@@ -356,7 +1089,7 @@ class MediaStorageHelper(private val context: Context) {
         var rawFps = 0.0
         val extractor = MediaExtractor()
         try {
-            extractor.setDataSource(file.absolutePath)
+            extractor.setDataSource(context, uri, null)
             var videoTrack = -1
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
@@ -402,32 +1135,24 @@ class MediaStorageHelper(private val context: Context) {
                     val deltas = ArrayList<Long>(timestamps.size - 1)
                     for (k in 1 until timestamps.size) {
                         val d = timestamps[k] - timestamps[k - 1]
-                        if (d in 2_000L..500_000L) {
-                            deltas.add(d)
-                        }
+                        if (d in 2_000L..500_000L) deltas.add(d)
                     }
                     if (deltas.isNotEmpty()) {
                         deltas.sort()
                         val medianUs = deltas[deltas.size / 2]
-                        if (medianUs > 0L) {
-                            rawFps = 1_000_000.0 / medianUs.toDouble()
-                        }
+                        if (medianUs > 0L) rawFps = 1_000_000.0 / medianUs.toDouble()
                     }
                 }
             }
         } catch (_: Throwable) {
         } finally {
-            try {
-                extractor.release()
-            } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
         }
 
         if (!detectedAudio) {
             val mmrAudio = try {
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
-            } catch (_: Exception) {
-                null
-            }
+            } catch (_: Exception) { null }
             if (mmrAudio.equals("yes", ignoreCase = true) || mmrAudio == "1") {
                 detectedAudio = true
             }
@@ -477,56 +1202,43 @@ class MediaStorageHelper(private val context: Context) {
         for (probeUs in probesUs) {
             val candidate = try {
                 retriever.getFrameAtTime(probeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            } catch (_: Exception) {
-                null
-            } ?: continue
+            } catch (_: Exception) { null } ?: continue
             if (!isBitmapMostlyBlack(candidate)) {
                 fallbackBmp?.let { try { it.recycle() } catch (_: Exception) {} }
                 return candidate
             }
-            if (fallbackBmp == null) {
-                fallbackBmp = candidate
-            } else {
-                try { candidate.recycle() } catch (_: Exception) {}
-            }
+            if (fallbackBmp == null) fallbackBmp = candidate
+            else try { candidate.recycle() } catch (_: Exception) {}
         }
         if (fallbackBmp != null) return fallbackBmp
-        return try {
-            retriever.getFrameAtTime(-1L)
-        } catch (_: Exception) {
-            null
-        }
+        return try { retriever.getFrameAtTime(-1L) } catch (_: Exception) { null }
     }
 
     fun extractVideoFilmstrip(fileName: String, proxyFileName: String?, maxFrames: Int = 6): JSONObject {
-        val cleanProxy = proxyFileName?.trim()?.takeIf { it.isNotEmpty() }?.let { File(it).name }
-        val cleanOrig = File(fileName).name
-        val sourceFile = listOfNotNull(
-            cleanProxy?.let { File(mediaDir, it) }?.takeIf { it.exists() && it.isFile && it.length() > 1024L },
-            File(mediaDir, cleanOrig).takeIf { it.exists() && it.isFile && it.length() > 0L }
-        ).firstOrNull() ?: return JSONObject().put("ok", false).put("error", "file_not_found")
+        val mediaIdHint = File(fileName).name.substringBeforeLast('.')
+        val handle = openResolvedMedia(mediaDir, fileName, mediaIdHint, allowProxyFallback = false)
+            ?: proxyFileName?.takeIf { it.isNotBlank() }?.let {
+                openResolvedMedia(mediaDir, it, mediaIdHint, allowProxyFallback = false)
+            }
+            ?: return JSONObject().put("ok", false).put("error", "file_not_found")
 
         val count = maxFrames.coerceIn(3, 8)
         val retriever = MediaMetadataRetriever()
         val tiles = JSONArray()
         try {
-            retriever.setDataSource(sourceFile.absolutePath)
+            handle.setDataSource(retriever)
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 3000L
             val durUs = (durationMs.coerceAtLeast(200L) * 1000L)
             for (i in 0 until count) {
                 val baseTimeUs = ((durUs * (i + 0.5)) / count).toLong().coerceIn(0L, (durUs - 50_000L).coerceAtLeast(0L))
                 var bmp = try {
                     retriever.getFrameAtTime(baseTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                } catch (_: Exception) {
-                    null
-                }
+                } catch (_: Exception) { null }
                 if (i == 0 && (bmp == null || isBitmapMostlyBlack(bmp))) {
                     val altUs = minOf(750_000L, (durUs * 0.14).toLong()).coerceAtLeast(180_000L)
                     val altBmp = try {
                         retriever.getFrameAtTime(altUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    } catch (_: Exception) {
-                        null
-                    }
+                    } catch (_: Exception) { null }
                     if (altBmp != null) {
                         if (!isBitmapMostlyBlack(altBmp) || bmp == null) {
                             bmp?.let { try { it.recycle() } catch (_: Exception) {} }
@@ -561,6 +1273,7 @@ class MediaStorageHelper(private val context: Context) {
             return JSONObject().put("ok", false).put("error", t.message ?: "filmstrip_failed")
         } finally {
             try { retriever.release() } catch (_: Exception) {}
+            handle.close()
         }
         return JSONObject()
             .put("ok", tiles.length() > 0)
@@ -569,6 +1282,7 @@ class MediaStorageHelper(private val context: Context) {
 
     private fun saveScaledThumbnail(src: Bitmap, outFile: File) {
         if (src.width <= 0 || src.height <= 0) return
+        outFile.parentFile?.mkdirs()
         val maxDim = 240
         val scale = minOf(maxDim.toFloat() / src.width, maxDim.toFloat() / src.height, 1f)
         val targetW = (src.width * scale).toInt().coerceAtLeast(1)
@@ -598,11 +1312,18 @@ class MediaStorageHelper(private val context: Context) {
 
     fun deleteMediaFile(fileName: String) {
         val safeName = File(fileName).name
-        File(mediaDir, safeName).delete()
         val id = safeName.substringBeforeLast('.')
+        // Only remove app cache/internal generated files; NEVER delete user's original file!
+        File(mediaDir, safeName).delete()
+        File(thumbsDir, "thumb_${id}.jpg").delete()
         File(mediaDir, "thumb_${id}.jpg").delete()
         File(mediaDir, "proxy_${id}.mp4").delete()
         File(mediaDir, "proxy_${id}.mp4.tmp").delete()
+        synchronized(registryLock) {
+            entriesByFileName.remove(safeName)
+            entriesById.remove(id)
+            persistRegistryLocked()
+        }
     }
 
     private fun dirSize(dir: File?): Long {
@@ -672,7 +1393,7 @@ class MediaStorageHelper(private val context: Context) {
         }
         val appCacheBytes = dirSize(context.cacheDir) + dirSize(context.codeCacheDir)
         return JSONObject().apply {
-            put("mediaCount", mediaCount)
+            put("mediaCount", mediaCount + entriesById.size)
             put("mediaBytes", mediaBytes)
             put("proxyCount", proxyCount)
             put("proxyBytes", proxyBytes)
@@ -688,7 +1409,7 @@ class MediaStorageHelper(private val context: Context) {
         var deletedCount = 0
         var freedBytes = 0L
 
-        val (cacheDel, cacheBytes) = deleteDirContents(context.cacheDir, setOf("WebView"))
+        val (cacheDel, cacheBytes) = deleteDirContents(context.cacheDir, setOf("WebView", "thumbs"))
         deletedCount += cacheDel
         freedBytes += cacheBytes
 
@@ -741,6 +1462,18 @@ class MediaStorageHelper(private val context: Context) {
                 else -> usedFileNames.contains(name)
             }
             if (!keep) {
+                val len = f.length()
+                if (f.delete()) {
+                    deletedCount++
+                    freedBytes += len
+                }
+            }
+        }
+
+        thumbsDir.listFiles()?.forEach { f ->
+            if (!f.isFile) return@forEach
+            val thumbId = f.name.removePrefix("thumb_").removeSuffix(".jpg")
+            if (!keptIds.contains(thumbId) && (now - f.lastModified() > 60_000L)) {
                 val len = f.length()
                 if (f.delete()) {
                     deletedCount++
@@ -812,13 +1545,30 @@ class MediaStorageHelper(private val context: Context) {
         if (url.host != APP_HOST) return null
         val path = (url.path ?: "/").trimStart('/')
 
-        if (path.startsWith("media/")) {
-            val fileName = path.removePrefix("media/").substringBefore('?')
-            val file = File(mediaDir, File(fileName).name)
+        if (path.startsWith("thumbs/")) {
+            val fileName = path.removePrefix("thumbs/").substringBefore('?')
+            val file = File(thumbsDir, File(fileName).name)
             if (file.exists() && file.isFile) {
                 return serveFileWithRange(file, request.requestHeaders, "public, max-age=3600")
             }
             return notFoundResponse()
+        }
+
+        if (path.startsWith("media/")) {
+            val fileName = path.removePrefix("media/").substringBefore('?')
+            val cleanName = File(fileName).name
+            val idHint = cleanName.substringBeforeLast('.')
+            val handle = openResolvedMedia(mediaDir, cleanName, idHint, allowProxyFallback = false)
+                ?: return notFoundResponse()
+            return if (handle.file != null) {
+                handle.close()
+                serveFileWithRange(handle.file, request.requestHeaders, "no-cache")
+            } else if (handle.pfd != null) {
+                servePfdWithRange(handle.pfd, cleanName, handle.lengthBytes, request.requestHeaders, "no-cache")
+            } else {
+                handle.close()
+                notFoundResponse()
+            }
         }
 
         if (path.startsWith("userfonts/")) {
@@ -876,6 +1626,84 @@ class MediaStorageHelper(private val context: Context) {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun servePfdWithRange(
+        pfd: ParcelFileDescriptor,
+        fileNameForMime: String,
+        knownTotalSize: Long,
+        requestHeaders: Map<String, String>,
+        cacheControl: String = "no-cache"
+    ): WebResourceResponse {
+        val totalSize = pfd.statSize.takeIf { it > 0L } ?: knownTotalSize
+        val mime = guessMimeType(fileNameForMime)
+        val rangeHeader = requestHeaders.entries
+            .firstOrNull { it.key.equals("Range", ignoreCase = true) }
+            ?.value
+
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=") && totalSize > 0) {
+            val rangeSpec = rangeHeader.removePrefix("bytes=").split(',')[0].trim()
+            val parts = rangeSpec.split('-')
+            val startRaw = parts.getOrNull(0)?.trim()?.toLongOrNull()
+            val endRaw = parts.getOrNull(1)?.trim()?.toLongOrNull()
+            val start: Long
+            val end: Long
+            if (startRaw == null && endRaw != null) {
+                start = (totalSize - endRaw).coerceAtLeast(0L)
+                end = totalSize - 1
+            } else {
+                start = (startRaw ?: 0L).coerceAtLeast(0L)
+                if (start >= totalSize) {
+                    try { pfd.close() } catch (_: Exception) {}
+                    val headers = mapOf(
+                        "Accept-Ranges" to "bytes",
+                        "Content-Range" to "bytes */$totalSize",
+                        "Access-Control-Allow-Origin" to "*"
+                    )
+                    return WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        416,
+                        "Range Not Satisfiable",
+                        headers,
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+                end = (endRaw ?: (totalSize - 1)).coerceIn(start, totalSize - 1)
+            }
+            val length = (end - start + 1).coerceAtLeast(0L)
+            val fis = FileInputStream(pfd.fileDescriptor)
+            if (start > 0L) {
+                try {
+                    fis.channel.position(start)
+                } catch (_: Exception) {
+                    var skipped = 0L
+                    while (skipped < start) {
+                        val s = fis.skip(start - skipped)
+                        if (s <= 0) break
+                        skipped += s
+                    }
+                }
+            }
+            val bounded = BoundedInputStream(fis, length, pfd)
+            val headers = mapOf(
+                "Accept-Ranges" to "bytes",
+                "Content-Range" to "bytes $start-$end/$totalSize",
+                "Content-Length" to length.toString(),
+                "Cache-Control" to cacheControl,
+                "Access-Control-Allow-Origin" to "*"
+            )
+            return WebResourceResponse(mime, null, 206, "Partial Content", headers, bounded)
+        }
+
+        val fis = BufferedInputStream(PfdClosingInputStream(pfd), 32 * 1024)
+        val headers = LinkedHashMap<String, String>().apply {
+            put("Accept-Ranges", "bytes")
+            if (totalSize > 0L) put("Content-Length", totalSize.toString())
+            put("Cache-Control", cacheControl)
+            put("Access-Control-Allow-Origin", "*")
+        }
+        return WebResourceResponse(mime, null, 200, "OK", headers, fis)
     }
 
     private fun serveFileWithRange(
@@ -996,9 +1824,22 @@ class MediaStorageHelper(private val context: Context) {
         }
     }
 
+    private class PfdClosingInputStream(
+        private val pfd: ParcelFileDescriptor
+    ) : InputStream() {
+        private val fis = FileInputStream(pfd.fileDescriptor)
+        override fun read(): Int = fis.read()
+        override fun read(b: ByteArray, off: Int, len: Int): Int = fis.read(b, off, len)
+        override fun close() {
+            try { fis.close() } catch (_: Exception) {}
+            try { pfd.close() } catch (_: Exception) {}
+        }
+    }
+
     private class BoundedInputStream(
         private val inner: InputStream,
-        private var remaining: Long
+        private var remaining: Long,
+        private val pfd: ParcelFileDescriptor? = null
     ) : InputStream() {
         override fun read(): Int {
             if (remaining <= 0) return -1
@@ -1016,7 +1857,8 @@ class MediaStorageHelper(private val context: Context) {
         }
 
         override fun close() {
-            inner.close()
+            try { inner.close() } catch (_: Exception) {}
+            try { pfd?.close() } catch (_: Exception) {}
         }
     }
 }

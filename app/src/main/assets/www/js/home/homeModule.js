@@ -32,20 +32,13 @@ export class LukrisHomeApp {
       activeLibraryCategory: null,
       libraryPreviewItems: null,
       loadingLibraryCategory: null,
-      activeTemplateCategory: 'All',
-      externalFolder: {
-        connected: false,
-        folderUri: '',
-        folderLabel: '',
-        defaultMirrorPath: 'Download/LUKRIS Studio'
-      }
+      activeTemplateCategory: 'All'
     };
 
     this._pageRenderSeq = 0;
     this._loadingCounter = 0;
     this._homeMediaIntent = 'import_project';
     this._coverTargetProjectId = null;
-    this._externalSyncUserTriggered = false;
   }
 
   async withLoading(label, fn) {
@@ -89,8 +82,6 @@ export class LukrisHomeApp {
     this._bindNativeBridge();
     this._bindKeyboardShortcuts();
 
-    this._refreshExternalFolderStatusFromBridge();
-
     // Render Main Menu immediately so WebView never blocks on IndexedDB
     this.refreshChrome();
     await this.refreshCurrentPage();
@@ -106,11 +97,10 @@ export class LukrisHomeApp {
       console.warn('Home background sync warning:', e);
     }
 
-    this.syncExternalProjectsNow(false);
+    this.syncExternalProjectsNow();
 
     window.addEventListener('pageshow', async (evt) => {
       if (evt.persisted) {
-        this._refreshExternalFolderStatusFromBridge();
         this.projectManager.loadCachedSync();
         this.refreshChrome();
         await this.refreshCurrentPage();
@@ -120,23 +110,8 @@ export class LukrisHomeApp {
           await this.refreshCurrentPage();
         } catch {}
       }
-      this.syncExternalProjectsNow(false);
+      this.syncExternalProjectsNow();
     });
-  }
-
-  _refreshExternalFolderStatusFromBridge() {
-    if (typeof window === 'undefined' || !window.AndroidBridge?.getProjectFolderStatus) return;
-    try {
-      const parsed = JSON.parse(window.AndroidBridge.getProjectFolderStatus() || '{}');
-      if (parsed && typeof parsed === 'object') {
-        this.state.externalFolder = {
-          connected: Boolean(parsed.connected),
-          folderUri: String(parsed.folderUri || ''),
-          folderLabel: String(parsed.folderLabel || ''),
-          defaultMirrorPath: String(parsed.defaultMirrorPath || 'Download/LUKRIS Studio')
-        };
-      }
-    } catch {}
   }
 
   refreshChrome() {
@@ -158,13 +133,10 @@ export class LukrisHomeApp {
     if (drawerSidebarEl) renderSidebar(drawerSidebarEl, { ...sidebarProps, collapsed: false });
     renderMobileBottomNav(mobileBottomEl, { activeRoute: this.state.activeRoute });
     renderTopHeader(headerEl, {
-      searchQuery: this.state.searchQuery,
       unreadCount: this.core.getUnreadNotificationsCount(),
       notifications: this.core.notifications,
       profile: this.core.profile
     });
-
-    this._wireHeaderSearch();
   }
 
   _wireHeaderSearch() {
@@ -175,8 +147,8 @@ export class LukrisHomeApp {
       inp.dataset.lkSearchBound = '1';
       const onDebouncedSearch = debounce((val) => {
         this.state.searchQuery = val;
-        this.refreshCurrentPage();
-      }, 200);
+        this._updateProjectListInPlace();
+      }, 150);
       inp.addEventListener('input', (e) => {
         const val = e.target.value;
         clearBtn?.classList.toggle('d-none', !val);
@@ -184,6 +156,39 @@ export class LukrisHomeApp {
         onDebouncedSearch(val);
       });
     }
+  }
+
+  async _updateProjectListInPlace() {
+    const route = this.state.activeRoute;
+    const isHome = route === 'home';
+    const isProjectsRoute = route === 'projects' || route === 'favorites' || route === 'trash';
+    if (!isHome && !isProjectsRoute) {
+      await this.refreshCurrentPage();
+      return;
+    }
+    const container = document.getElementById(isHome ? 'lkRecentProjectsContainer' : 'lkAllProjectsContainer');
+    if (!container) {
+      await this.refreshCurrentPage();
+      return;
+    }
+    const list = this.projectManager.queryProjects({
+      search: this.state.searchQuery,
+      sortBy: this.state.sortBy,
+      filterType: this.state.filterType,
+      favoritesOnly: route === 'favorites' ? true : this.state.favoritesOnly,
+      onlyTrashed: route === 'trash'
+    });
+    const visibleList = isHome ? list.slice(0, 8) : list;
+    const countPill = document.querySelector('#lkMainContent .lk-count-pill');
+    if (countPill) countPill.textContent = String(list.length);
+    const { mountProjectsList } = await import('./components/projects/ProjectList.js');
+    mountProjectsList(container, visibleList, {
+      viewMode: this.state.viewMode,
+      isTrash: route === 'trash',
+      lazyThumb: Boolean(this.core.settings.performance.lazyThumbnails),
+      favoritesOnly: route === 'favorites' || this.state.favoritesOnly,
+      hasSearch: Boolean(this.state.searchQuery || this.state.filterType !== 'all' || this.state.favoritesOnly)
+    });
   }
 
   async navigateTo(route) {
@@ -240,10 +245,9 @@ export class LukrisHomeApp {
         libraryPreviewItems: this.state.libraryPreviewItems,
         loadingLibraryCategory: this.state.loadingLibraryCategory,
         templates: this.assetManager.getTemplatesSummary(3),
-        aiTools: this.assetManager.getAiToolsSummary(),
-        externalFolder: this.state.externalFolder,
-        isNativeAndroid: Boolean(typeof window !== 'undefined' && window.AndroidBridge?.pickProjectStorageFolder)
+        aiTools: this.assetManager.getAiToolsSummary()
       });
+      this._wireHeaderSearch();
       restoreHorizontalScrollState(mountEl, scrollSnap);
       return;
     }
@@ -268,6 +272,7 @@ export class LukrisHomeApp {
         lazyThumbnails,
         mode: route
       });
+      this._wireHeaderSearch();
       restoreHorizontalScrollState(mountEl, scrollSnap);
       return;
     }
@@ -326,9 +331,15 @@ export class LukrisHomeApp {
       if (e.target.closest('#btnClearHeaderSearch')) {
         this.state.searchQuery = '';
         const inp = document.getElementById('inpHeaderSearch');
-        if (inp) inp.value = '';
-        this.refreshChrome();
-        await this.refreshCurrentPage();
+        const clearBtn = document.getElementById('btnClearHeaderSearch');
+        const kbdEl = document.getElementById('kbdHeaderSearch');
+        if (inp) {
+          inp.value = '';
+          inp.focus();
+        }
+        clearBtn?.classList.add('d-none');
+        kbdEl?.classList.add('d-lg-inline-flex');
+        await this._updateProjectListInPlace();
         return;
       }
 
@@ -577,12 +588,6 @@ export class LukrisHomeApp {
       case 'import-project':
         this.triggerProjectImport();
         break;
-      case 'connect-project-folder':
-        this.connectProjectStorageFolder();
-        break;
-      case 'sync-project-folder':
-        this.syncExternalProjectsNow(true);
-        break;
       case 'quick-video':
         await this.createAndOpenProjectDirect('video');
         break;
@@ -768,21 +773,9 @@ export class LukrisHomeApp {
     }
   }
 
-  connectProjectStorageFolder() {
-    if (window.AndroidBridge?.pickProjectStorageFolder) {
-      this._externalSyncUserTriggered = true;
-      window.AndroidBridge.pickProjectStorageFolder();
-      return;
-    }
-    this.core.showToast('Pemilih folder penyimpanan HP hanya tersedia di aplikasi Android', 'info');
-  }
-
-  syncExternalProjectsNow(showFeedback = false) {
-    this._externalSyncUserTriggered = Boolean(showFeedback);
+  syncExternalProjectsNow() {
     if (window.AndroidBridge?.requestExternalProjectSync) {
       window.AndroidBridge.requestExternalProjectSync();
-    } else if (showFeedback) {
-      this.core.showToast('Sinkronisasi folder HP aktif di aplikasi Android', 'info');
     }
   }
 
@@ -988,52 +981,19 @@ export class LukrisHomeApp {
           this.core.showToast('File project JSON tidak valid', 'danger');
         }
       },
-      onProjectFolderConnected: async (status) => {
-        if (status && typeof status === 'object') {
-          this.state.externalFolder = {
-            connected: Boolean(status.connected),
-            folderUri: String(status.folderUri || ''),
-            folderLabel: String(status.folderLabel || ''),
-            defaultMirrorPath: String(status.defaultMirrorPath || 'Download/LUKRIS Studio')
-          };
-          this.refreshChrome();
-          await this.refreshCurrentPage();
-          if (status.connected) {
-            this.core.showToast(`Folder project terhubung: ${status.folderLabel || 'Penyimpanan HP'}`, 'success');
-          }
-        }
-      },
-      onProjectFolderCancelled: () => {},
       onExternalProjectsSynced: async (payload) => {
         if (!payload || typeof payload !== 'object') return;
-        this.state.externalFolder = {
-          connected: Boolean(payload.connected),
-          folderUri: String(payload.folderUri || ''),
-          folderLabel: String(payload.folderLabel || ''),
-          defaultMirrorPath: String(payload.defaultMirrorPath || 'Download/LUKRIS Studio')
-        };
-
         const res = await this.projectManager.reconcileExternalSync(payload);
-        if (Array.isArray(res.pendingUploadIds) && res.pendingUploadIds.length > 0 && payload.connected && payload.folderUri) {
-          await this.projectManager.pushProjectsToExternal(res.pendingUploadIds, payload.folderUri);
-        }
-
-        const changed = res.restoredCount > 0 || res.updatedCount > 0 || res.removedCount > 0 || this._externalSyncUserTriggered;
-        if (changed) {
+        if (res.restoredCount > 0 || res.updatedCount > 0 || res.removedCount > 0) {
           this.refreshChrome();
           await this.refreshCurrentPage();
         }
         if (res.restoredCount > 0) {
-          this.core.showToast(`${res.restoredCount} project dipulihkan dari penyimpanan HP`, 'success');
-        } else if (res.removedCount > 0) {
-          this.core.showToast(`${res.removedCount} project terhapus karena file dihapus di penyimpanan HP`, 'info');
-        } else if (this._externalSyncUserTriggered) {
-          this.core.showToast(`Folder tersinkron (${this.projectManager.getCounts().all} project)`, 'info');
+          this.core.showToast(`${res.restoredCount} project dimuat dari Documents/Lukris`, 'success');
         }
-        this._externalSyncUserTriggered = false;
       },
       onAppResumed: () => {
-        this.syncExternalProjectsNow(false);
+        this.syncExternalProjectsNow();
       },
       onTtsState: (state, msg) => {
         if (state === 'done') this.core.showToast(msg || 'Voiceover saved to Media Library', 'success');

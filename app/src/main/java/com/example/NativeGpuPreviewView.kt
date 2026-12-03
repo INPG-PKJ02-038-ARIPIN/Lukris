@@ -282,7 +282,8 @@ class NativeGpuPreviewView(
 
     private inner class VideoDecoderSlot(
         val mediaId: String,
-        val file: File,
+        val fileName: String,
+        val sourceKey: String,
         val oesSlot: OesSlot,
         private val useHardwareGpu: Boolean
     ) {
@@ -311,7 +312,7 @@ class NativeGpuPreviewView(
             private set
         @Volatile var droppedFrames = 0L
             private set
-        @Volatile var isProxyStream = file.name.startsWith("proxy_")
+        @Volatile var isProxyStream = fileName.startsWith("proxy_")
         private var worker: Thread? = null
 
         fun isAlive(): Boolean = running.get() && (worker?.isAlive == true)
@@ -462,11 +463,14 @@ class NativeGpuPreviewView(
         }
 
         private fun decodeLoop() {
+            var mediaHandle: MediaStorageHelper.ResolvedMediaHandle? = null
             var extractor: MediaExtractor? = null
             var codec: MediaCodec? = null
             try {
+                mediaHandle = MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId) ?: return
+                isProxyStream = mediaHandle.isProxy
                 extractor = MediaExtractor()
-                extractor.setDataSource(file.absolutePath)
+                mediaHandle.setDataSource(extractor)
                 var videoTrack = -1
                 var videoFormat: MediaFormat? = null
                 for (i in 0 until extractor.trackCount) {
@@ -670,6 +674,7 @@ class NativeGpuPreviewView(
                 try { codec?.stop() } catch (_: Exception) {}
                 try { codec?.release() } catch (_: Exception) {}
                 try { extractor?.release() } catch (_: Exception) {}
+                try { mediaHandle?.close() } catch (_: Exception) {}
                 if (oesSlot.boundMediaId == mediaId) {
                     oesSlot.boundMediaId = null
                 }
@@ -738,6 +743,7 @@ class NativeGpuPreviewView(
     private val decoderPoolLock = Any()
     private val videoSlots = ConcurrentHashMap<String, VideoDecoderSlot>()
     private val imageTextures = HashMap<String, ImageTexEntry>()
+    private val imageSourceKeys = ConcurrentHashMap<String, String>()
     private val uploadedTextures = ConcurrentHashMap<String, UploadedTexEntry>()
     private val lutTextures = ConcurrentHashMap<String, LutTexEntry>()
     @Volatile private var textureEpoch = 1
@@ -2027,13 +2033,6 @@ class NativeGpuPreviewView(
         }
     }
 
-    private fun resolveMediaFile(fileName: String): File? {
-        if (fileName.isBlank()) return null
-        val clean = File(fileName).name
-        val f = File(mediaDir, clean)
-        return if (f.exists() && f.isFile && f.length() > 0L) f else null
-    }
-
     private fun syncDecoderPool(scene: SceneSpec) {
         synchronized(decoderPoolLock) {
             if (eglDisplay === EGL14.EGL_NO_DISPLAY || eglContext === EGL14.EGL_NO_CONTEXT) return
@@ -2071,9 +2070,12 @@ class NativeGpuPreviewView(
 
             for (p in scene.prewarm) {
                 if (p.mediaId.isBlank()) continue
-                val f = resolveMediaFile(p.fileName) ?: continue
+                val probe = MediaStorageHelper.openResolvedMedia(mediaDir, p.fileName, p.mediaId)
+                val resolvedKey = probe?.key
+                probe?.close()
+                if (resolvedKey == null) continue
                 val existing = videoSlots[p.mediaId]
-                if (existing != null && existing.isAlive() && existing.file.name == f.name) {
+                if (existing != null && existing.isAlive() && existing.sourceKey == resolvedKey) {
                     existing.oesSlot.lastUsedSeq = seq
                 } else {
                     if (existing != null) {
@@ -2081,7 +2083,7 @@ class NativeGpuPreviewView(
                     }
                     if (videoSlots.size < maxActiveVideoDecoders) {
                         val freeOes = acquireOesSlot(p.mediaId, seq) ?: continue
-                        val slot = VideoDecoderSlot(p.mediaId, f, freeOes, preferGpu)
+                        val slot = VideoDecoderSlot(p.mediaId, p.fileName, resolvedKey, freeOes, preferGpu)
                         videoSlots[p.mediaId] = slot
                         slot.start(p.entryTimeMs, false, false)
                     }
@@ -2091,18 +2093,25 @@ class NativeGpuPreviewView(
     }
 
     private fun ensureVideoSlot(l: LayerRenderSpec, seq: Long) {
-        val resolvedFile = resolveMediaFile(l.fileName)
+        val probe = MediaStorageHelper.openResolvedMedia(mediaDir, l.fileName, l.mediaId)
+        val resolvedKey = probe?.key
+        probe?.close()
         val existing = videoSlots[l.mediaId]
-        if (existing != null && existing.isAlive() && (resolvedFile == null || existing.file.name == resolvedFile.name)) {
+        if (resolvedKey == null) {
+            if (existing != null) {
+                videoSlots.remove(l.mediaId)?.releaseAsync()
+            }
+            return
+        }
+        if (existing != null && existing.isAlive() && existing.sourceKey == resolvedKey) {
             existing.oesSlot.lastUsedSeq = seq
             existing.requestTarget(l.timeMs, l.isPlaying, l.reversed)
         } else {
             if (existing != null) {
                 videoSlots.remove(l.mediaId)?.releaseAsync()
             }
-            val f = resolvedFile ?: return
             val freeOes = acquireOesSlot(l.mediaId, seq) ?: return
-            val slot = VideoDecoderSlot(l.mediaId, f, freeOes, preferGpu)
+            val slot = VideoDecoderSlot(l.mediaId, l.fileName, resolvedKey, freeOes, preferGpu)
             videoSlots[l.mediaId] = slot
             slot.start(l.timeMs, l.isPlaying, l.reversed)
         }
@@ -2178,54 +2187,59 @@ class NativeGpuPreviewView(
     }
 
     private fun ensureImageLoaded(mediaId: String, fileName: String) {
-        if (imageCache.get(mediaId) != null || imageTextures.containsKey(mediaId) || !loadingImages.add(mediaId)) return
-        val file = resolveMediaFile(fileName)
-        if (file == null) {
-            loadingImages.remove(mediaId)
+        val prevKey = imageSourceKeys[mediaId]
+        val hasCached = imageCache.get(mediaId) != null || imageTextures.containsKey(mediaId)
+        val entry = MediaStorageHelper.findSourceEntry(mediaId, fileName)
+        val expectedKeyPrefix = if (entry != null) "${entry.mediaId}_${(entry.sourceUri.ifBlank { entry.sourcePath }).hashCode()}" else File(fileName).name
+        if (hasCached && prevKey != null && (entry == null || prevKey.startsWith(mediaId + "_") || prevKey == expectedKeyPrefix)) {
+            // Double-check if source disappeared when external
+            if (entry == null) return
+        }
+        if (hasCached && entry != null && prevKey == "${entry.mediaId}_${(if (entry.sourceUri.isNotBlank()) entry.sourceUri else entry.sourcePath).hashCode()}") {
             return
         }
+        if (hasCached && entry == null) return
+        if (!loadingImages.add(mediaId)) return
         imageLoaderExecutor.execute {
             try {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(file.absolutePath, bounds)
-                val maxSide = imageMaxSideForQuality()
-                var sample = 1
-                while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
-                    sample *= 2
-                }
-                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                val raw = BitmapFactory.decodeFile(file.absolutePath, opts)
-                if (raw != null) {
-                    val rot = readExifRotation(file)
-                    val finalBmp = if (rot != 0f) {
-                        val m = Matrix().apply { postRotate(rot) }
-                        Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also {
-                            if (it !== raw) raw.recycle()
+                MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId)?.use { handle ->
+                    imageSourceKeys[mediaId] = handle.key
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    handle.decodeBitmap(bounds)
+                    val maxSide = imageMaxSideForQuality()
+                    var sample = 1
+                    while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
+                        sample *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    val raw = handle.decodeBitmap(opts)
+                    if (raw != null) {
+                        val rot = handle.readExifRotation()
+                        val finalBmp = if (rot != 0f) {
+                            val m = Matrix().apply { postRotate(rot) }
+                            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also {
+                                if (it !== raw) raw.recycle()
+                            }
+                        } else raw
+                        imageTextures.remove(mediaId)?.let { entryTex ->
+                            if (entryTex.texId != 0) pendingDeleteTexIds.offer(entryTex.texId)
                         }
-                    } else raw
-                    imageCache.put(mediaId, finalBmp)
-                    lastRenderedSceneJson = null
-                    sceneContentDirty.set(true)
-                    requestRenderOnGlThread()
+                        imageCache.put(mediaId, finalBmp)
+                        lastRenderedSceneJson = null
+                        sceneContentDirty.set(true)
+                        requestRenderOnGlThread()
+                    }
+                } ?: run {
+                    imageSourceKeys.remove(mediaId)
+                    imageCache.remove(mediaId)
+                    imageTextures.remove(mediaId)?.let { entryTex ->
+                        if (entryTex.texId != 0) pendingDeleteTexIds.offer(entryTex.texId)
+                    }
                 }
             } catch (_: Exception) {
             } finally {
                 loadingImages.remove(mediaId)
             }
-        }
-    }
-
-    private fun readExifRotation(file: File): Float {
-        return try {
-            val exif = ExifInterface(file.absolutePath)
-            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                else -> 0f
-            }
-        } catch (_: Exception) {
-            0f
         }
     }
 

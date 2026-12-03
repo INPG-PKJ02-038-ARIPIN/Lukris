@@ -291,8 +291,8 @@ class VideoProxyWorker(
                 states[job.mediaId] = "processing"
                 emitStatus()
 
-                val sourceFile = File(mediaDir, File(job.fileName).name)
-                if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+                val sourceHandle = MediaStorageHelper.openResolvedMedia(mediaDir, job.fileName, job.mediaId)
+                if (sourceHandle == null) {
                     states[job.mediaId] = "error"
                     failedCount.incrementAndGet()
                     queuedOrActiveIds.remove(job.mediaId)
@@ -309,7 +309,11 @@ class VideoProxyWorker(
                     try { tmpFile.delete() } catch (_: Exception) {}
                 }
 
-                val result = transcodeSurfaceToSurface(sourceFile, tmpFile, job.mediaId, job.durationMs)
+                val result = try {
+                    transcodeSurfaceToSurface(sourceHandle, tmpFile, job.mediaId, job.durationMs)
+                } finally {
+                    try { sourceHandle.close() } catch (_: Exception) {}
+                }
                 if (result != null && running.get() && tmpFile.exists() && tmpFile.length() > 1024L) {
                     if (finalFile.exists()) finalFile.delete()
                     if (tmpFile.renameTo(finalFile)) {
@@ -402,7 +406,7 @@ class VideoProxyWorker(
     )
 
     private fun transcodeSurfaceToSurface(
-        sourceFile: File,
+        sourceHandle: MediaStorageHelper.ResolvedMediaHandle,
         outFile: File,
         mediaId: String = "",
         durationMsHint: Long = 0L
@@ -419,7 +423,7 @@ class VideoProxyWorker(
 
         try {
             extractor = MediaExtractor()
-            extractor.setDataSource(sourceFile.absolutePath)
+            sourceHandle.setDataSource(extractor)
 
             var videoTrack = -1
             var srcFormat: MediaFormat? = null
@@ -450,7 +454,7 @@ class VideoProxyWorker(
             if (rotation == 0 || durationUs <= 0L) {
                 val mmr = MediaMetadataRetriever()
                 try {
-                    mmr.setDataSource(sourceFile.absolutePath)
+                    sourceHandle.setDataSource(mmr)
                     if (rotation == 0) {
                         rotation = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                     }

@@ -1014,7 +1014,7 @@ export class RendererEngine {
 
       if (!fullNative) {
         if (layer.type !== 'video' && layer.type !== 'image') return 'STOP';
-        if (!mediaItem || !fileName || mediaItem.isGif) return 'STOP';
+        if (!mediaItem || !fileName || mediaItem.isGif || mediaItem.mediaMissing) return 'STOP';
         if (layer.motionBlur?.enabled) return 'STOP';
         if (isAutoBg || vfxList.length > 0 || hasHsl || hasOutline || hasColorKf) return 'STOP';
       }
@@ -1117,7 +1117,7 @@ export class RendererEngine {
           );
         }
       } else if (layer.type === 'image') {
-        const isDirectFile = Boolean(mediaItem && !mediaItem.isGif && fileName && !String(mediaItem.url || '').startsWith('data:'));
+        const isDirectFile = Boolean(mediaItem && !mediaItem.mediaMissing && !mediaItem.isGif && fileName && !String(mediaItem.url || '').startsWith('data:'));
         if (!isDirectFile || (isAutoBg && !fullNative)) {
           const drawable = this.resolveProcessedDrawable(layer, subFrame, fps, mediaMap, false);
           if (!drawable || !drawable.el) return null;
@@ -1128,15 +1128,15 @@ export class RendererEngine {
           this._encodeDrawableForNative(texKey, drawable.el, drawable.token ?? mediaItem?.url ?? 1, uploadedTokens, textureUploads, false);
         }
       } else if (layer.type === 'video') {
-        if (!mediaItem) return null;
-        if ((isAutoBg && !fullNative) || !resolvedFileName) {
+        const forcePlaceholder = !mediaItem || mediaItem.mediaMissing;
+        if (forcePlaceholder || (isAutoBg && !fullNative) || !resolvedFileName) {
           const drawable = this.resolveProcessedDrawable(layer, subFrame, fps, mediaMap, false);
           if (!drawable || !drawable.el) return null;
           nativeType = 'uploaded';
           texKey = drawable.cacheKey || `${layer.id}__vid`;
           texW = Math.max(16, drawable.w || layer.width || 256);
           texH = Math.max(16, drawable.h || layer.height || 256);
-          this._encodeDrawableForNative(texKey, drawable.el, drawable.token ?? Math.round(subFrame), uploadedTokens, textureUploads, isPlaying && !isDirectExport);
+          this._encodeDrawableForNative(texKey, drawable.el, drawable.token ?? Math.round(subFrame), uploadedTokens, textureUploads, isPlaying && !isDirectExport && !forcePlaceholder);
         }
       } else {
         return null;
@@ -4383,7 +4383,30 @@ export class RendererEngine {
     return total;
   }
 
-  _drawLineWithSpacing(ctx, line, xOffset, y, align, letterSpacing, isStroke, wordSpacing = 0) {
+  _getJustifyLineInfo(ctx, lines, lineIdx, justifyW, letterSpacing = 0, wordSpacing = 0) {
+    const rawLine = String((lines && lines[lineIdx]) || '');
+    const nextLine = (lines && lineIdx + 1 < lines.length) ? String(lines[lineIdx + 1] || '') : null;
+    const isNonFinal = Boolean(lines && lines.length > 1 && nextLine !== null && nextLine.trim().length > 0);
+    const trimmed = rawLine.trim();
+    if (!isNonFinal || justifyW <= 0 || !/\S\s+\S/.test(trimmed)) {
+      return { line: rawLine, extraWordGap: 0, isJustified: false };
+    }
+    let spaceCount = 0;
+    for (let i = 0; i < trimmed.length; i++) {
+      if (trimmed[i] === ' ') spaceCount++;
+    }
+    const naturalW = this._measureLineWithSpacing(ctx, trimmed, letterSpacing, wordSpacing);
+    if (spaceCount > 0 && justifyW > naturalW + 0.5) {
+      return {
+        line: trimmed,
+        extraWordGap: (justifyW - naturalW) / spaceCount,
+        isJustified: true
+      };
+    }
+    return { line: trimmed, extraWordGap: 0, isJustified: false };
+  }
+
+  _drawLineWithSpacing(ctx, line, xOffset, y, align, letterSpacing, isStroke, wordSpacing = 0, extraWordGap = 0) {
     const totalW = this._measureLineWithSpacing(ctx, line, letterSpacing, wordSpacing);
     let cursorX = align === 'center' ? xOffset - totalW / 2 : align === 'right' ? xOffset - totalW : xOffset;
     const prevAlign = ctx.textAlign;
@@ -4392,7 +4415,7 @@ export class RendererEngine {
       const ch = line[i];
       if (isStroke) ctx.strokeText(ch, cursorX, y);
       else ctx.fillText(ch, cursorX, y);
-      cursorX += ctx.measureText(ch).width + (ch === ' ' ? wordSpacing : 0) + letterSpacing;
+      cursorX += ctx.measureText(ch).width + (ch === ' ' ? (wordSpacing + extraWordGap) : 0) + letterSpacing;
     }
     ctx.textAlign = prevAlign;
   }
@@ -4575,7 +4598,8 @@ export class RendererEngine {
     letterSpacing,
     wordSpacing,
     curveDeg,
-    needSprites = true
+    needSprites = true,
+    justifyW = 0
   ) {
     const tp = resolvedTp || {};
     const fontSize = Math.max(8, Number(tp.fontSize) || 64);
@@ -4593,7 +4617,7 @@ export class RendererEngine {
     const shOffY = Number(tp.shadowOffsetY ?? 3);
     const shCol = tp.shadowColor || 'rgba(0,0,0,0.6)';
     const align = tp.align || 'center';
-    const sig = `${lines.join('\n')}|${w}|${h}|${fontSpec}|${resolvedTextColor}|${fillOpacity}|${gradOn ? gradCol2 : ''}|${align}|${strokeActive ? 1 : 0}|${strokeW}|${strokeCol}|${strokeOpacity}|${sGradOn ? sGradCol2 : ''}|${shBlur}|${shOffX}|${shOffY}|${shCol}|${letterSpacing}|${wordSpacing}|${startY}|${xOffset}|${curveDeg}|${tp.underline ? 1 : 0}`;
+    const sig = `${lines.join('\n')}|${w}|${h}|${fontSpec}|${resolvedTextColor}|${fillOpacity}|${gradOn ? gradCol2 : ''}|${align}|${align === 'justify' ? justifyW : 0}|${strokeActive ? 1 : 0}|${strokeW}|${strokeCol}|${strokeOpacity}|${sGradOn ? sGradCol2 : ''}|${shBlur}|${shOffX}|${shOffY}|${shCol}|${letterSpacing}|${wordSpacing}|${startY}|${xOffset}|${curveDeg}|${tp.underline ? 1 : 0}`;
 
     let entry = this._charGlyphCache.get(layer.id);
     if (!entry || entry.sig !== sig) {
@@ -4626,8 +4650,11 @@ export class RendererEngine {
         }
       } else {
         for (let li = 0; li < lines.length; li++) {
-          const line = lines[li];
           const ly = startY + li * lineHeight;
+          const jInfo = align === 'justify'
+            ? this._getJustifyLineInfo(mCtx, lines, li, justifyW, letterSpacing, wordSpacing)
+            : { line: lines[li], extraWordGap: 0, isJustified: false };
+          const line = jInfo.line;
           const lineW = this._measureLineWithSpacing(mCtx, line, letterSpacing, wordSpacing);
           let cursorX = align === 'center' ? xOffset - lineW / 2 : align === 'right' ? xOffset - lineW : xOffset;
           for (let i = 0; i < line.length; i++) {
@@ -4636,7 +4663,7 @@ export class RendererEngine {
             if (!/\s/.test(chStr)) {
               glyphs.push({ chStr, gx: cursorX + chW * 0.5, gy: ly, baseTheta: 0, chW, glyphIdx: glyphIdx++ });
             }
-            cursorX += chW + (chStr === ' ' ? wordSpacing : 0) + letterSpacing;
+            cursorX += chW + (chStr === ' ' ? (wordSpacing + jInfo.extraWordGap) : 0) + letterSpacing;
           }
         }
       }
@@ -4814,11 +4841,12 @@ export class RendererEngine {
     mCtx.restore();
 
     const startY = -((lines.length - 1) * lineHeight) / 2 + visualMidOffset - baselineShift;
-    const xOffset = resolvedTp.align === 'left'
+    const xOffset = (resolvedTp.align === 'left' || resolvedTp.align === 'justify')
       ? (-w / 2 + padLeft)
       : resolvedTp.align === 'right'
         ? (w / 2 - padRight)
         : 0;
+    const justifyW = resolvedTp.align === 'justify' ? Math.max(20, w - padLeft - padRight) : 0;
     const resolvedTextColor = animColor || resolvedTp.color || '#FFFFFF';
 
     const cachedEntry = this._computeCharTextLayoutAndSprites(
@@ -4835,7 +4863,8 @@ export class RendererEngine {
       letterSpacing,
       wordSpacing,
       curveDeg,
-      true
+      true,
+      justifyW
     );
     if (!cachedEntry?.glyphs?.length || !cachedEntry?.spriteMap?.size) return null;
 
@@ -5145,16 +5174,17 @@ export class RendererEngine {
       const bgPadShiftY = tp.bgEnabled ? (padTop - padBottom) * 0.5 : 0;
       const bgPadShiftX = tp.bgEnabled ? (padLeft - padRight) * 0.5 : 0;
       const startY = -((lines.length - 1) * lineHeight) / 2 + visualMidOffset + bgPadShiftY - baselineShift;
-      const xOffset = tp.align === 'left'
+      const xOffset = (tp.align === 'left' || tp.align === 'justify')
         ? (-w / 2 + padLeft)
         : tp.align === 'right'
           ? (w / 2 - padRight)
           : bgPadShiftX;
+      const justifyW = tp.align === 'justify' ? Math.max(20, w - padLeft - padRight) : 0;
 
       const drawTextGeometryPass = (tCtx, { drawStroke = true, drawFill = true, shadowVal = tp.shadowBlur || 0 }) => {
         tCtx.save();
         tCtx.font = fontSpec;
-        tCtx.textAlign = tp.align || 'center';
+        tCtx.textAlign = tp.align === 'justify' ? 'left' : (tp.align || 'center');
         tCtx.textBaseline = 'middle';
         tCtx.lineJoin = 'round';
         if ((shadowVal || 0) > 0 || (tp.shadowOffsetX || 0) !== 0 || (tp.shadowOffsetY || 0) !== 0) {
@@ -5214,7 +5244,8 @@ export class RendererEngine {
               letterSpacing,
               wordSpacing,
               curveDeg,
-              true
+              true,
+              justifyW
             );
             tCtx.shadowBlur = 0;
             tCtx.shadowOffsetX = 0;
@@ -5317,8 +5348,12 @@ export class RendererEngine {
               }
             });
           } else {
-            lines.forEach((line, idx) => {
+            lines.forEach((rawLn, idx) => {
               const ly = startY + idx * lineHeight;
+              const jInfo = align === 'justify'
+                ? this._getJustifyLineInfo(tCtx, lines, idx, justifyW, letterSpacing, wordSpacing)
+                : { line: rawLn, extraWordGap: 0, isJustified: false };
+              const line = jInfo.line;
               const lineW = this._measureLineWithSpacing(tCtx, line, letterSpacing, wordSpacing);
               let cursorX = align === 'center' ? xOffset - lineW / 2 : align === 'right' ? xOffset - lineW : xOffset;
               for (let i = 0; i < line.length; i++) {
@@ -5326,7 +5361,7 @@ export class RendererEngine {
                 const chW = tCtx.measureText(chStr).width;
                 const gx = cursorX + chW * 0.5;
                 drawAnimatedGlyph(chStr, gx, ly, 0, chW);
-                cursorX += chW + (chStr === ' ' ? wordSpacing : 0) + letterSpacing;
+                cursorX += chW + (chStr === ' ' ? (wordSpacing + jInfo.extraWordGap) : 0) + letterSpacing;
               }
             });
           }
@@ -5376,28 +5411,39 @@ export class RendererEngine {
             }
           });
         } else {
-          lines.forEach((line, idx) => {
+          const curAlign = tp.align || 'center';
+          lines.forEach((rawLn, idx) => {
             const ly = startY + idx * lineHeight;
+            const jInfo = curAlign === 'justify'
+              ? this._getJustifyLineInfo(tCtx, lines, idx, justifyW, letterSpacing, wordSpacing)
+              : { line: rawLn, extraWordGap: 0, isJustified: false };
+            const line = jInfo.line;
             const lineW = this._measureLineWithSpacing(tCtx, line, letterSpacing, wordSpacing);
+            const useSpacingDraw = Boolean(letterSpacing || wordSpacing || jInfo.isJustified);
             if (drawStroke && strokeActive) {
               tCtx.lineWidth = tp.strokeWidth;
               tCtx.strokeStyle = strokePaint;
-              if (letterSpacing || wordSpacing) this._drawLineWithSpacing(tCtx, line, xOffset, ly, tp.align || 'center', letterSpacing, true, wordSpacing);
+              if (useSpacingDraw) this._drawLineWithSpacing(tCtx, line, xOffset, ly, curAlign, letterSpacing, true, wordSpacing, jInfo.extraWordGap);
               else tCtx.strokeText(line, xOffset, ly);
             }
             if (drawFill) {
               tCtx.fillStyle = fillPaint;
-              if (letterSpacing || wordSpacing) this._drawLineWithSpacing(tCtx, line, xOffset, ly, tp.align || 'center', letterSpacing, false, wordSpacing);
+              if (useSpacingDraw) this._drawLineWithSpacing(tCtx, line, xOffset, ly, curAlign, letterSpacing, false, wordSpacing, jInfo.extraWordGap);
               else tCtx.fillText(line, xOffset, ly);
 
               if (tp.underline && lineW > 2) {
-                const uLeft = tp.align === 'left' ? xOffset : tp.align === 'right' ? xOffset - lineW : xOffset - lineW / 2;
+                const uLeft = (curAlign === 'left' || curAlign === 'justify')
+                  ? xOffset
+                  : curAlign === 'right'
+                    ? xOffset - lineW
+                    : xOffset - lineW / 2;
+                const uW = jInfo.isJustified ? justifyW : lineW;
                 tCtx.save();
                 tCtx.strokeStyle = fillPaint;
                 tCtx.lineWidth = Math.max(2, Math.round(fontSize * 0.065));
                 tCtx.beginPath();
                 tCtx.moveTo(uLeft, ly + fontSize * 0.44);
-                tCtx.lineTo(uLeft + lineW, ly + fontSize * 0.44);
+                tCtx.lineTo(uLeft + uW, ly + fontSize * 0.44);
                 tCtx.stroke();
                 tCtx.restore();
               }
@@ -5541,10 +5587,50 @@ export class RendererEngine {
     ctx.closePath();
   }
 
+  _getMissingMediaCanvas(layer, item) {
+    if (!this._missingMediaCanvasCache) this._missingMediaCanvasCache = new Map();
+    const key = `${item?.id || layer?.id || 'missing'}_${item?.name || layer?.name || ''}`;
+    const existing = this._missingMediaCanvasCache.get(key);
+    if (existing) return existing;
+    if (typeof document === 'undefined') return null;
+
+    const c = document.createElement('canvas');
+    c.width = 320;
+    c.height = 180;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#1f1610';
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 4;
+      ctx.setLineDash([10, 6]);
+      ctx.strokeRect(8, 8, c.width - 16, c.height - 16);
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#fbbf24';
+      ctx.font = 'bold 20px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('File Media Hilang', c.width / 2, c.height / 2 - 16);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '13px sans-serif';
+      const label = String(item?.name || layer?.name || 'Klik Temukan File').slice(0, 32);
+      ctx.fillText(label, c.width / 2, c.height / 2 + 12);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '11px sans-serif';
+      ctx.fillText('Ketuk "Temukan File" untuk hubungkan ulang', c.width / 2, c.height / 2 + 36);
+    }
+    c._mfVersion = `missing_${key}`;
+    this._missingMediaCanvasCache.set(key, c);
+    return c;
+  }
+
   resolveLayerDrawable(layer, frame, projectFps, mediaMap, isExport = false) {
     if (layer.type === 'image') {
       const item = mediaMap?.get?.(layer.mediaId);
-      if (!item) return null;
+      if (!item || item.mediaMissing) {
+        const ph = this._getMissingMediaCanvas(layer, item);
+        return ph ? { el: ph, w: layer.width || item?.width || ph.width, h: layer.height || item?.height || ph.height, token: ph._mfVersion } : null;
+      }
       if (item.isGif) {
         const gifCanvas = this.getGifFrameCanvas(item, layer, frame, projectFps);
         if (gifCanvas) return { el: gifCanvas, w: layer.width || gifCanvas.width, h: layer.height || gifCanvas.height, token: gifCanvas._mfVersion || frame };
@@ -5563,7 +5649,10 @@ export class RendererEngine {
     }
     if (layer.type === 'video') {
       const item = mediaMap?.get?.(layer.mediaId);
-      if (!item) return null;
+      if (!item || item.mediaMissing) {
+        const ph = this._getMissingMediaCanvas(layer, item);
+        return ph ? { el: ph, w: layer.width || item?.width || ph.width, h: layer.height || item?.height || ph.height, token: ph._mfVersion } : null;
+      }
       const useProxy = !isExport && Boolean(this._currentFrameUseProxy);
       const mediaSrc = this.resolveMediaSource
         ? this.resolveMediaSource(item, useProxy)

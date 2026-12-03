@@ -346,11 +346,13 @@ test('App launches to Home menu first and Editor requires an explicitly selected
   assert.ok(homePageSrc.indexOf('lkRecentProjectsContainer') < homePageSrc.indexOf('renderQuickCreate()'));
   assert.ok(cardSrc.includes('class="lk-open-proj-btn"'));
 
-  // Search box is left-aligned with Welcome back! greeting in TopHeader
+  // Search box is moved out of TopHeader and placed above Pilih Project
   const topHeaderSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/home/components/header/TopHeader.js'), 'utf8');
-  assert.ok(topHeaderSrc.includes('class="lk-header-left-stack'));
-  assert.ok(topHeaderSrc.indexOf('Welcome back!') < topHeaderSrc.indexOf('lk-search-wrap'));
-  assert.ok(!topHeaderSrc.includes('lk-header-actions d-flex align-items-center gap-2 ms-auto'));
+  const controlsSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/home/components/projects/ProjectControls.js'), 'utf8');
+  assert.equal(topHeaderSrc.includes('lk-search-wrap'), false);
+  assert.equal(topHeaderSrc.includes('inpHeaderSearch'), false);
+  assert.ok(controlsSrc.includes('renderProjectSearchBar'));
+  assert.ok(homePageSrc.indexOf('renderProjectSearchBar') < homePageSrc.indexOf('renderProjectControls'));
 });
 
 test('Home Settings & CoreEngine support switching playerEngine between native_gpu and webview with GPU toggle', () => {
@@ -609,17 +611,17 @@ test('Home menu provides Import Project button and imports JSON projects cleanly
   assert.equal(pm.getCounts().all, 2);
 });
 
-test('External project folder sync restores projects/media/fonts after reinstall and respects external deletions', async () => {
+test('Auto Documents/Lukris folder sync restores projects, removes manual folder UI, and wires zero-duplication missing media detection & Temukan File', async () => {
   const { ProjectStorage } = await import('../src/main/assets/www/js/storage/projectStorage.js');
   const { renderHomePage } = await import('../src/main/assets/www/js/home/pages/HomePage.js');
+  const dialogsSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/home/components/dialogs/Dialogs.js'), 'utf8');
 
-  // 1) Simulate fresh install after uninstall (empty localStorage & new ProjectManager)
+  // 1) Simulate fresh install (empty localStorage & new ProjectManager)
   memStore.clear();
   const pm = new ProjectManager();
   await pm.init();
   assert.equal(pm.getCounts().all, 0);
 
-  const folderUri = 'content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FLUKRIS%20Studio';
   const extProj1 = {
     id: 'proj_old_1',
     name: 'Project Lama 1080p',
@@ -627,8 +629,18 @@ test('External project folder sync restores projects/media/fonts after reinstall
     height: 1080,
     fps: 60,
     updatedAt: 2000,
-    layers: [{ id: 'l1', type: 'video', mediaId: 'med_1', fileName: 'med_1.mp4', startFrame: 0, endFrame: 120 }],
-    mediaRefs: [{ id: 'med_1', fileName: 'med_1.mp4', type: 'video' }]
+    layers: [{ id: 'l1', type: 'video', mediaId: 'med_1', fileName: 'clip.mp4', startFrame: 0, endFrame: 120 }],
+    mediaRefs: [{
+      id: 'med_1',
+      name: 'clip.mp4',
+      fileName: 'clip.mp4',
+      type: 'video',
+      sourceUri: 'content://com.android.externalstorage.documents/document/primary%3AMovies%2Fclip.mp4',
+      sourcePath: '/storage/emulated/0/Movies/clip.mp4',
+      displayPath: 'Movies/clip.mp4',
+      sizeBytes: 4096000,
+      fileFingerprint: 'v1:4096000:abcdef'
+    }]
   };
   const extProj2 = {
     id: 'proj_old_2',
@@ -641,47 +653,35 @@ test('External project folder sync restores projects/media/fonts after reinstall
   };
 
   const syncRes1 = await pm.reconcileExternalSync({
-    connected: true,
-    folderUri,
-    folderLabel: 'Documents/LUKRIS Studio',
-    source: 'saf',
+    folderPresent: true,
+    folderLabel: 'Documents/Lukris',
+    source: 'documents_lukris',
     externalIds: ['proj_old_1', 'proj_old_2'],
-    projects: [extProj1, extProj2],
-    restoredMediaItems: [
-      { id: 'med_1', name: 'clip.mp4', type: 'video', fileName: 'med_1.mp4', url: 'https://appassets.androidplatform.net/media/med_1.mp4' }
-    ],
-    restoredFonts: [
-      { id: 'fnt_1', name: 'CustomFont', fileName: 'fnt_1.ttf', url: 'https://appassets.androidplatform.net/userfonts/fnt_1.ttf' }
-    ]
+    projects: [extProj1, extProj2]
   });
 
   assert.equal(syncRes1.restoredCount, 2);
   assert.equal(pm.getCounts().all, 2);
-  assert.equal(pm.getById('proj_old_1')?.externalFolderUri, folderUri);
-  const mediaList = await ProjectStorage.listMediaItems();
-  assert.ok(mediaList.some((m) => m.id === 'med_1'));
-  const fontList = await ProjectStorage.listFontItems();
-  assert.ok(fontList.some((f) => f.id === 'fnt_1'));
+  assert.equal(pm.getById('proj_old_1')?.externalFolderUri, 'Documents/Lukris');
 
-  // 2) Create a new unsynced local project, then simulate deleting proj_old_2 from phone storage
+  // 2) Create a new unsynced local project, then simulate deleting proj_old_2 from Documents/Lukris
   const localUnsynced = await pm.createProject({ name: 'Baru Lokal' });
   const syncRes2 = await pm.reconcileExternalSync({
-    connected: true,
-    folderUri,
-    folderLabel: 'Documents/LUKRIS Studio',
-    source: 'saf',
+    folderPresent: true,
+    folderLabel: 'Documents/Lukris',
+    source: 'documents_lukris',
     externalIds: ['proj_old_1'],
-    projects: [extProj1],
-    restoredMediaItems: [],
-    restoredFonts: []
+    projects: [extProj1]
   });
 
   assert.equal(syncRes2.removedCount, 1);
   assert.equal(pm.getById('proj_old_2'), null);
   assert.ok(pm.getById('proj_old_1'));
   assert.ok(syncRes2.pendingUploadIds.includes(localUnsynced.id));
+  const savedExt1 = await ProjectStorage.getProject('proj_old_1');
+  assert.equal(savedExt1?.mediaRefs?.[0]?.fileFingerprint, 'v1:4096000:abcdef');
 
-  // 3) HomePage renders folder sync banner cleanly on Android before QuickCreate
+  // 3) Manual backup/restore UI & folder sync banner are completely removed
   const fakeHomeEl = { innerHTML: '', querySelector: () => ({ innerHTML: '' }) };
   renderHomePage(fakeHomeEl, {
     recentProjects: [],
@@ -697,24 +697,40 @@ test('External project folder sync restores projects/media/fonts after reinstall
     libraryPreviewItems: null,
     loadingLibraryCategory: null,
     templates: [],
-    aiTools: [],
-    externalFolder: { connected: true, folderLabel: 'Documents/LUKRIS Studio' },
-    isNativeAndroid: true
+    aiTools: []
   });
-  assert.ok(fakeHomeEl.innerHTML.includes('id="lkFolderSyncBanner"'));
-  assert.ok(fakeHomeEl.innerHTML.includes('Documents/LUKRIS Studio'));
+  assert.equal(fakeHomeEl.innerHTML.includes('id="lkFolderSyncBanner"'), false);
+  assert.equal(dialogsSrc.includes('Folder Backup &amp; Pulihkan Project'), false);
+  assert.equal(dialogsSrc.includes('btnSettingPickFolder'), false);
 
-  // 4) Verify Android Manifest & Kotlin SAF/MediaStore sync wiring
+  // 4) Verify Android Manifest, auto Documents/Lukris helper, zero-duplication SAF, and Temukan File UI
   const manifest = fs.readFileSync(path.resolve('app/src/main/AndroidManifest.xml'), 'utf8');
   const syncHelper = fs.readFileSync(path.resolve('app/src/main/java/com/example/ProjectFolderSyncHelper.kt'), 'utf8');
+  const mediaHelper = fs.readFileSync(path.resolve('app/src/main/java/com/example/MediaStorageHelper.kt'), 'utf8');
   const mainAct = fs.readFileSync(path.resolve('app/src/main/java/com/example/MainActivity.kt'), 'utf8');
+  const editorHtml = fs.readFileSync(path.resolve('app/src/main/assets/www/editor.html'), 'utf8');
+  const panelsSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/ui/panels.js'), 'utf8');
+  const timelineSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/ui/timelineView.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/app.js'), 'utf8');
+
   assert.ok(manifest.includes('android:hasFragileUserData="true"'));
   assert.equal(manifest.includes('MANAGE_EXTERNAL_STORAGE'), false);
-  assert.ok(syncHelper.includes('class ProjectFolderSyncHelper'));
+  assert.ok(syncHelper.includes('ensureLukrisFolderExists'));
+  assert.ok(syncHelper.includes('Documents/Lukris'));
   assert.ok(syncHelper.includes('scanAndRestoreExternalProjects'));
-  assert.ok(mainAct.includes('OpenDocumentTree()'));
-  assert.ok(mainAct.includes('fun pickProjectStorageFolder('));
-  assert.ok(mainAct.includes('fun requestExternalProjectSync('));
+  assert.equal(mainAct.includes('OpenDocumentTree()'), false);
+  assert.equal(mainAct.includes('fun pickProjectStorageFolder('), false);
+  assert.ok(mainAct.includes('OpenMultipleDocuments()'));
+  assert.ok(mainAct.includes('fun relocateMissingMedia('));
+  assert.ok(mediaHelper.includes('fun checkMediaAvailabilityJson('));
+  assert.ok(mediaHelper.includes('fun probeAndCompareRelocatedUri('));
+  assert.ok(mediaHelper.includes('fun openResolvedMedia('));
+  assert.ok(editorHtml.includes('id="mfMissingMediaBanner"'));
+  assert.ok(editorHtml.includes('id="modalRelocateMediaResult"'));
+  assert.ok(panelsSrc.includes('data-act="relocate"'));
+  assert.ok(timelineSrc.includes('is-media-missing'));
+  assert.ok(appSrc.includes('startRelocateMissingMedia('));
+  assert.ok(appSrc.includes('_syncMediaAvailability('));
 });
 
 test('Auto-FPS matching preserves defaultFps 60 fallback in homeModule and wires applyAutoFpsFromVideo before clip creation in app.js', () => {

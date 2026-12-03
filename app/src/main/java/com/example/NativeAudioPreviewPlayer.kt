@@ -57,19 +57,6 @@ class NativeAudioPreviewPlayer(
     @Volatile private var lastSampleRate: Int = 0
     @Volatile private var playStartedWallMs: Long = 0L
 
-    private fun resolveMediaFile(fileName: String, mediaId: String): File? {
-        if (fileName.isNotBlank()) {
-            val clean = File(fileName).name
-            val f = File(mediaDir, clean)
-            if (f.exists() && f.isFile && f.length() > 0L) return f
-        }
-        if (mediaId.isNotBlank()) {
-            val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(mediaId))
-            if (proxy.exists() && proxy.isFile && proxy.length() > 0L) return proxy
-        }
-        return null
-    }
-
     fun startPlayback(specJson: String): Boolean {
         val parsed = try {
             JSONObject(specJson)
@@ -108,11 +95,11 @@ class NativeAudioPreviewPlayer(
         for (spec in specs) {
             val cacheKey = spec.fileName.ifBlank { spec.mediaId }
             if (mediaHasAudioCache[cacheKey] == false) continue
-            val file = resolveMediaFile(spec.fileName, spec.mediaId) ?: continue
+            val probe = MediaStorageHelper.openResolvedMedia(mediaDir, spec.fileName, spec.mediaId) ?: continue
+            probe.close()
             val runner = TrackRunner(
                 token = token,
                 initialSpec = spec,
-                file = file,
                 cacheKey = cacheKey
             )
             runners[spec.layerId] = runner
@@ -265,10 +252,11 @@ class NativeAudioPreviewPlayer(
     private inner class TrackRunner(
         val token: Long,
         initialSpec: TrackSpec,
-        private val file: File,
         private val cacheKey: String
     ) {
         private val layerId: String = initialSpec.layerId
+        private val mediaId: String = initialSpec.mediaId
+        private val fileName: String = initialSpec.fileName
         private val startedFlag = AtomicBoolean(false)
         private val stoppedFlag = AtomicBoolean(false)
         private val trackLock = Any()
@@ -414,10 +402,12 @@ class NativeAudioPreviewPlayer(
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             } catch (_: Throwable) {}
 
+            var mediaHandle: MediaStorageHelper.ResolvedMediaHandle? = null
             val extractor = MediaExtractor()
             var codec: MediaCodec? = null
             try {
-                extractor.setDataSource(file.absolutePath)
+                mediaHandle = MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId) ?: return
+                mediaHandle.setDataSource(extractor)
                 var audioTrackIdx = -1
                 var format: MediaFormat? = null
                 for (i in 0 until extractor.trackCount) {
@@ -656,7 +646,7 @@ class NativeAudioPreviewPlayer(
                 }
             } catch (t: Throwable) {
                 if (!stoppedFlag.get() && t !is InterruptedException) {
-                    lastError = "NativeAudio error (${file.name}): ${t.message ?: t.javaClass.simpleName}"
+                    lastError = "NativeAudio error (${fileName.ifBlank { mediaId }}): ${t.message ?: t.javaClass.simpleName}"
                     NativeRuntimeLogStore.log("audio", "error", lastError, "NativeAudioPreview")
                 }
             } finally {
@@ -664,6 +654,7 @@ class NativeAudioPreviewPlayer(
                 try { codec?.stop() } catch (_: Throwable) {}
                 try { codec?.release() } catch (_: Throwable) {}
                 try { extractor.release() } catch (_: Throwable) {}
+                try { mediaHandle?.close() } catch (_: Throwable) {}
                 synchronized(trackLock) {
                     val track = audioTrack
                     audioTrack = null

@@ -3877,7 +3877,7 @@ test('Sett button placement, revised 5-tab Inspector (0+ KF), HSV sliders, chip 
   for (const label of [
     'Typography', 'Appearance', 'Template', 'Transform', 'Effect',
     'tkfTextInput', 'tkfBtnBold', 'tkfBtnItalic', 'tkfBtnUnderline',
-    'tkfAlignSelect', 'tkfOutlineToggle', 'fontPickerGrid',
+    'tkfAlignGroup', 'data-tkf-align="justify"', 'tkfOutlineToggle', 'fontPickerGrid',
     'Pilih Warna (Hue)', 'Saturasi Warna', 'Transparansi', 'Gradient Color',
     'Position X', 'Anchor Y', 'Glow Intensity', 'Word Spacing', 'Baseline Shift', 'Wave Distortion'
   ]) {
@@ -4357,7 +4357,7 @@ test('Background video proxy auto-threshold switching, export full-res isolation
   assert.ok(workerKt.includes('isHighDefinitionVideo'));
   assert.ok(workerKt.includes('KEY_LOW_LATENCY'));
   assert.ok(nativeGpuKt.includes('FEATURE_LowLatency'));
-  assert.ok(nativeGpuKt.includes('existing.file.name == resolvedFile.name'));
+  assert.ok(nativeGpuKt.includes('existing.sourceKey == resolvedKey'));
   assert.ok(nativeGpuKt.includes('hwActiveDecoders'));
   assert.ok(nativeGpuKt.includes('activeProxyStreams'));
   assert.ok(storageKt.includes('proxy_${id}.mp4'));
@@ -4864,9 +4864,8 @@ test('Anti-hang guards, unified native Import, independent panels, 3D Sett thumb
   assert.ok(!html.includes('id="btnImportVisual"') && !html.includes('id="btnImportAudio"'));
   assert.ok(mainKt.includes('fun pickAnyMedia('));
   assert.ok(mainKt.includes('onMediaImportCancelled()') && mainKt.includes('onMediaImportError('));
-  const idxImportEmit = mainKt.indexOf('window.__mfNative.onMediaItemCopyDone');
-  const idxEnqueueHd = mainKt.indexOf('enqueueHdVideosFromJsonArray(arr)');
-  assert.ok(idxImportEmit > 0 && idxEnqueueHd > idxImportEmit, 'onMediaItemCopyDone must run before background HD transcode');
+  assert.ok(mainKt.includes('storageHelper.referenceUri('), 'Import must reference original media via SAF without duplicating');
+  assert.ok(mainKt.includes('window.__mfNative.onMediaItemReady'), 'Zero-duplication import must emit onMediaItemReady directly');
 
   // 4. Removed sheetInspector / sheetEdit, separated panels, and Stickers without Text Templates tab
   assert.ok(!html.includes('id="sheetInspector"') && !html.includes('id="sheetEdit"'));
@@ -4963,8 +4962,8 @@ test('Chunked import, strict 100% export, 4-mode preview engine, 3D 2-finger pan
   const appJs = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
   const chunkedJs = fs.readFileSync('app/src/main/assets/www/js/utils/chunkedFileReader.js', 'utf8');
 
-  // 1. Chunked media import (Kotlin 64KB incremental blocks + JS 256KB slice utility)
-  assert.ok(mediaHelperKt.includes('chunkSize = 64 * 1024') && mediaHelperKt.includes('onChunkProgress'));
+  // 1. Zero-duplication SAF media import + JS 256KB slice fallback utility
+  assert.ok(mediaHelperKt.includes('fun referenceUri(') && mediaHelperKt.includes('fun openResolvedMedia('));
   assert.ok(mainKt.includes('onMediaImportProgress'));
   assert.ok(homeJs.includes('onMediaImportProgress'));
   assert.ok(chunkedJs.includes('DEFAULT_CHUNK_BYTES') && chunkedJs.includes('fileOrBlob.slice'));
@@ -7330,6 +7329,67 @@ test('Scene View Environment particles, 3D Camera playback optimization, non-bla
   assert.ok(audioKt.includes('getClockJson') && mainKt.includes('getNativeAudioClockJson'));
   assert.ok(appJs.includes('getAudiblePlaybackFrame') && appJs.includes('getNativeTextureEpoch'));
 });
+
+test('Microsoft Word 4-button text alignment (left/center/right/justify) UI and justify canvas layout', () => {
+  const panelsSrc = fs.readFileSync('app/src/main/assets/www/js/ui/panels.js', 'utf8');
+  const css = fs.readFileSync('app/src/main/assets/www/css/studio.css', 'utf8');
+
+  assert.ok(!panelsSrc.includes('id="tkfAlignSelect"'), 'Legacy 3-option select dropdown should be replaced');
+  for (const mode of ['left', 'center', 'right', 'justify']) {
+    assert.ok(panelsSrc.includes(`data-tkf-align="${mode}"`), `Missing MS Word align button for ${mode}`);
+  }
+  assert.ok(css.includes('.mf-word-align-group') && css.includes('.mf-word-align-btn.active'));
+
+  const mkCanvas = () => ({
+    width: 1080,
+    height: 1920,
+    style: {},
+    getContext: () => ({
+      font: '700 40px sans-serif',
+      textAlign: 'left',
+      textBaseline: 'middle',
+      measureText: (txt) => ({ width: String(txt || '').length * 10 }),
+      clearRect() {},
+      save() {},
+      restore() {},
+      translate() {},
+      rotate() {},
+      scale() {},
+      fillText() {},
+      strokeText() {},
+      beginPath() {},
+      moveTo() {},
+      lineTo() {},
+      stroke() {},
+      fill() {}
+    })
+  });
+  const renderer = new RendererEngine(mkCanvas(), mkCanvas());
+  const mockCtx = {
+    textAlign: 'left',
+    drawn: [],
+    measureText: (s) => ({ width: String(s || '').length * 10 }),
+    fillText(ch, x) { this.drawn.push({ ch, x }); },
+    strokeText() {}
+  };
+  const lines = ['SATU DUA TIGA', 'AKHIR'];
+  // 'SATU DUA TIGA' has natural width 13 * 10 = 130px and 2 spaces.
+  // In a justifyW = 230px box, extraWordGap should be (230 - 130) / 2 = 50px per space.
+  const jLine0 = renderer._getJustifyLineInfo(mockCtx, lines, 0, 230, 0, 0);
+  assert.equal(jLine0.isJustified, true);
+  assert.equal(jLine0.extraWordGap, 50);
+
+  const jLine1 = renderer._getJustifyLineInfo(mockCtx, lines, 1, 230, 0, 0);
+  assert.equal(jLine1.isJustified, false);
+  assert.equal(jLine1.extraWordGap, 0);
+
+  renderer._drawLineWithSpacing(mockCtx, jLine0.line, 0, 0, 'justify', 0, false, 0, jLine0.extraWordGap);
+  const firstChar = mockCtx.drawn[0];
+  const lastChar = mockCtx.drawn[mockCtx.drawn.length - 1];
+  assert.equal(firstChar.x, 0, 'First glyph must align flush left');
+  assert.equal(lastChar.x + 10, 230, 'Last glyph right edge must align flush with justifyW');
+});
+
 
 
 

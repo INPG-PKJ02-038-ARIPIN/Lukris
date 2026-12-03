@@ -18,7 +18,7 @@ import {
   getAnimationCatalogForLayerType,
   resolveTextTemplate
 } from '../engine/capcutCatalog.js';
-import { ENVIRONMENT_PRESETS, SPEED_CURVE_PRESETS, TimelineEngine } from '../engine/timelineEngine.js';
+import { ENVIRONMENT_PRESETS, SPEED_CURVE_PRESETS, TimelineEngine, computeDefaultEnvSpread } from '../engine/timelineEngine.js';
 import { STABILIZE_PRESETS } from '../engine/stabilizerEngine.js';
 import { TrackerEngine } from '../engine/trackerEngine.js';
 import { BUILTIN_LUT_PRESETS, LutManager } from '../engine/lutParser.js';
@@ -8318,12 +8318,13 @@ export class PanelsUI {
 
     const ep = envLayer.envProps || {};
     const pw = Math.max(320, Number(this.app.project?.width) || 1280);
+    const ph = Math.max(320, Number(this.app.project?.height) || 720);
     const activePresetId = ep.presetId || 'spheres';
     const motionMode = ep.motionMode === 'free' ? 'free' : 'directed';
     const colorMode = (ep.randomColors === true || ep.colorMode === 'random') ? 'random' : 'dual';
     const isCelestial = ep.shape === 'sun' || ep.shape === 'moon';
-    const baseSpreadMul = isCelestial ? 1.05 : 1.9;
-    const spreadScale = Math.round(((Number(ep.spreadX) || pw * baseSpreadMul) / (pw * baseSpreadMul)) * 100);
+    const baseSpread = computeDefaultEnvSpread(pw, ph, isCelestial);
+    const spreadScale = Math.round(((Number(ep.spreadX) || baseSpread.spreadX) / baseSpread.spreadX) * 100);
     const envCountVal = Math.max(1, Math.min(220, Math.round(ep.count ?? 64)));
     const envSpeedVal = Math.max(0, Math.min(900, Math.round(ep.speed ?? 120)));
     const envAzVal = Math.max(-180, Math.min(180, Math.round(ep.dirAzimuth ?? 0)));
@@ -8331,7 +8332,7 @@ export class PanelsUI {
     const envGravVal = Math.max(-350, Math.min(500, Math.round(ep.gravity ?? 0)));
     const envWindVal = Math.max(-300, Math.min(300, Math.round(ep.wind ?? 0)));
     const envTurbVal = Math.max(0, Math.min(180, Math.round(ep.turbulence ?? 30)));
-    const envSpreadVal = Math.max(40, Math.min(260, spreadScale));
+    const envSpreadVal = Math.max(30, Math.min(300, spreadScale));
     const envSizeMinVal = Math.max(4, Math.min(360, Math.round(ep.sizeMin ?? 12)));
     const envSizeMaxVal = Math.max(6, Math.min(420, Math.round(ep.sizeMax ?? 42)));
     const envOpVal = Math.max(10, Math.min(100, Math.round((ep.opacity ?? 0.88) * 100)));
@@ -8441,7 +8442,7 @@ export class PanelsUI {
             infoTitle: 'Luas Area 3D',
             infoText: 'Mengatur jangkauan sebaran ruang X, Y, dan kedalaman Z partikel environment.'
           })}
-          <input id="rngEnvSpread" type="range" class="form-range" min="40" max="260" step="5" value="${envSpreadVal}" aria-label="Luas Area 3D" />
+          <input id="rngEnvSpread" type="range" class="form-range" min="30" max="300" step="5" value="${envSpreadVal}" aria-label="Luas Area 3D" />
         </div>
         <div class="col-6">
           ${this._sliderHeadHtml({
@@ -8553,6 +8554,7 @@ export class PanelsUI {
           const w = Math.max(320, Number(this.app.project?.width) || 1280);
           const h = Math.max(320, Number(this.app.project?.height) || 720);
           const celestial = preset.shape === 'sun' || preset.shape === 'moon';
+          const defaultSpread = computeDefaultEnvSpread(w, h, celestial);
           const prevColorMode = envLayer.envProps?.colorMode || 'dual';
           envLayer.name = `Env · ${preset.label}`;
           envLayer.blendMode = preset.additive ? 'add' : 'normal';
@@ -8561,7 +8563,7 @@ export class PanelsUI {
             presetId: preset.id,
             shape: preset.shape,
             motionMode: preset.motionMode || 'directed',
-            count: preset.count,
+            count: celestial ? preset.count : Math.min(220, Math.round(preset.count * 1.6)),
             dirAzimuth: preset.dirAzimuth,
             dirElevation: preset.dirElevation,
             speed: preset.speed,
@@ -8570,9 +8572,9 @@ export class PanelsUI {
             turbulence: preset.turbulence,
             sizeMin: preset.sizeMin,
             sizeMax: preset.sizeMax,
-            spreadX: Math.round(w * (celestial ? 1.05 : 1.9)),
-            spreadY: Math.round(h * (celestial ? 0.85 : 1.7)),
-            spreadZ: Math.round(Math.max(w, h) * (celestial ? 0.9 : 1.8)),
+            spreadX: defaultSpread.spreadX,
+            spreadY: defaultSpread.spreadY,
+            spreadZ: defaultSpread.spreadZ,
             color: preset.color,
             color2: preset.color2,
             colorMode: preset.colorMode || prevColorMode,
@@ -8650,9 +8652,10 @@ export class PanelsUI {
       const w = Math.max(320, Number(this.app.project?.width) || 1280);
       const h = Math.max(320, Number(this.app.project?.height) || 720);
       const celestial = p.shape === 'sun' || p.shape === 'moon';
-      p.spreadX = Math.round(w * (celestial ? 1.05 : 1.9) * mul);
-      p.spreadY = Math.round(h * (celestial ? 0.85 : 1.7) * mul);
-      p.spreadZ = Math.round(Math.max(w, h) * (celestial ? 0.9 : 1.8) * mul);
+      const baseSpread = computeDefaultEnvSpread(w, h, celestial);
+      p.spreadX = Math.round(baseSpread.spreadX * mul);
+      p.spreadY = Math.round(baseSpread.spreadY * mul);
+      p.spreadZ = Math.round(baseSpread.spreadZ * mul);
     });
     bindRange('#rngEnvSizeMin', '#lblEnvSizeMin', 'px', Number, (p, v) => {
       p.sizeMin = v;

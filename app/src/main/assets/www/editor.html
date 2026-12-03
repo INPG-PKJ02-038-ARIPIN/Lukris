@@ -252,8 +252,18 @@
         <i id="iconFullviewPlayPause" class="bi bi-play-fill"></i>
       </button>
       <span id="lblFullviewTime" class="mf-fullview-time">00:00:00:00</span>
+      <input
+        id="rangeFullviewSeek"
+        type="range"
+        min="0"
+        max="100"
+        step="1"
+        value="0"
+        aria-label="Geser posisi video"
+        style="width:128px;max-width:36vw;min-width:80px;height:18px;accent-color:#A3FF12;cursor:pointer;margin:0 2px;"
+      />
       <button id="btnExitFullview" type="button" class="btn btn-xs mf-hud-btn text-warning fw-semibold mf-fullview-exit-btn" title="Keluar Fullview" aria-label="Keluar Fullview">
-        <i class="bi bi-fullscreen-exit me-1"></i>Keluar
+        <i class="bi bi-fullscreen-exit"></i>
       </button>
     </div>
   </section>

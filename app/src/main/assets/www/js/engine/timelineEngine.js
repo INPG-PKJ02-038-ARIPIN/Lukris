@@ -168,6 +168,24 @@ export const ENVIRONMENT_RANDOM_PALETTE = [
   '#F59E0B', '#34D399', '#C084FC', '#60A5FA'
 ].map((hex) => ({ hex, rgb: hexToNormRgb(hex) }));
 
+export function computeDefaultEnvSpread(projW = 1280, projH = 720, isCelestial = false) {
+  const pw = Math.max(320, Number(projW) || 1280);
+  const ph = Math.max(320, Number(projH) || 720);
+  const maxDim = Math.max(pw, ph);
+  if (isCelestial) {
+    return {
+      spreadX: Math.max(4200, Math.round(pw * 3.2)),
+      spreadY: Math.max(3600, Math.round(ph * 2.6)),
+      spreadZ: Math.max(4400, Math.round(maxDim * 3.2))
+    };
+  }
+  return {
+    spreadX: Math.max(6800, Math.round(pw * 5.6)),
+    spreadY: Math.max(5400, Math.round(ph * 4.5)),
+    spreadZ: Math.max(7200, Math.round(maxDim * 5.6))
+  };
+}
+
 export const ENVIRONMENT_PRESETS = [
   {
     id: 'spheres',
@@ -485,11 +503,12 @@ export const TimelineEngine = {
     const pw = Math.max(320, Number(project?.width) || 1280);
     const ph = Math.max(320, Number(project?.height) || 720);
     const isCelestial = preset.shape === 'sun' || preset.shape === 'moon';
+    const defaultSpread = computeDefaultEnvSpread(pw, ph, isCelestial);
     const envProps = {
       presetId: preset.id,
       shape: preset.shape,
       motionMode: preset.motionMode || 'directed',
-      count: preset.count,
+      count: isCelestial ? preset.count : Math.min(220, Math.round(preset.count * 1.6)),
       dirAzimuth: preset.dirAzimuth,
       dirElevation: preset.dirElevation,
       speed: preset.speed,
@@ -498,9 +517,9 @@ export const TimelineEngine = {
       turbulence: preset.turbulence,
       sizeMin: preset.sizeMin,
       sizeMax: preset.sizeMax,
-      spreadX: Math.round(pw * (isCelestial ? 1.05 : 1.9)),
-      spreadY: Math.round(ph * (isCelestial ? 0.85 : 1.7)),
-      spreadZ: Math.round(Math.max(pw, ph) * (isCelestial ? 0.9 : 1.8)),
+      spreadX: defaultSpread.spreadX,
+      spreadY: defaultSpread.spreadY,
+      spreadZ: defaultSpread.spreadZ,
       color: preset.color,
       color2: preset.color2,
       colorMode: preset.colorMode || 'dual',
@@ -527,9 +546,11 @@ export const TimelineEngine = {
     const ep = layer?.envProps || {};
     const count = Math.max(1, Math.min(220, Math.round(Number(ep.count) || 64)));
     const seed = Math.round(Number(ep.seed) || 1337);
-    const spreadX = Math.max(200, Number(ep.spreadX) || projW * 1.9);
-    const spreadY = Math.max(200, Number(ep.spreadY) || projH * 1.7);
-    const spreadZ = Math.max(200, Number(ep.spreadZ) || Math.max(projW, projH) * 1.8);
+    const shapeHint = ep.shape || 'sphere';
+    const defaultSpread = computeDefaultEnvSpread(projW, projH, shapeHint === 'sun' || shapeHint === 'moon');
+    const spreadX = Math.max(200, Number(ep.spreadX) || defaultSpread.spreadX);
+    const spreadY = Math.max(200, Number(ep.spreadY) || defaultSpread.spreadY);
+    const spreadZ = Math.max(200, Number(ep.spreadZ) || defaultSpread.spreadZ);
     const sizeMin = Math.max(3, Number(ep.sizeMin) || 12);
     const sizeMax = Math.max(sizeMin, Number(ep.sizeMax) || 44);
     const az = ((Number(ep.dirAzimuth) || 0) * Math.PI) / 180;

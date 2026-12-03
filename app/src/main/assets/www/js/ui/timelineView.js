@@ -1430,7 +1430,7 @@ export class TimelineView {
         this.cb.onMarqueeSelect?.(selectedSnapshot);
         return;
       }
-      if (Math.hypot(e.clientX - bgDownX, e.clientY - bgDownY) <= 8) {
+      if (e.type === 'pointerup' && Math.hypot(e.clientX - bgDownX, e.clientY - bgDownY) <= 8) {
         this.selectedKf = null;
         this._renderKfFloatingBar(this._lastRenderContext?.project);
         if (!this.multiSelectMode) {
@@ -1438,6 +1438,9 @@ export class TimelineView {
           this.cb.onMarqueeSelect?.([]);
           this.cb.onSelectLayer(null);
         }
+        this.cb.onScrubStart?.();
+        seekFromPointer(e.clientX, false);
+        this.cb.onScrubEnd?.();
       }
     };
     this.scrollEl.addEventListener('pointerup', finishBg);

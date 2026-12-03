@@ -85,7 +85,11 @@ class NativeGpuPreviewView(
         val tintR: Float = 1f,
         val tintG: Float = 1f,
         val tintB: Float = 1f,
-        val tintA: Float = 0f
+        val tintA: Float = 0f,
+        val uvRectX: Float = 0f,
+        val uvRectY: Float = 0f,
+        val uvRectW: Float = 1f,
+        val uvRectH: Float = 1f
     )
 
     private data class LayerRenderSpec(
@@ -216,7 +220,8 @@ class NativeGpuPreviewView(
         val isPlaying: Boolean,
         val layers: List<LayerRenderSpec>,
         val prewarm: List<PrewarmSpec>,
-        val prePassLayers: List<LayerRenderSpec>? = null
+        val prePassLayers: List<LayerRenderSpec>? = null,
+        val useDepth: Boolean = false
     )
 
     private data class ImageTexEntry(
@@ -762,6 +767,8 @@ class NativeGpuPreviewView(
     private var sceneFboB = 0
     private var sceneTexA = 0
     private var sceneTexB = 0
+    private var sceneRboA = 0
+    private var sceneRboB = 0
     private var sceneFboW = 0
     private var sceneFboH = 0
 
@@ -787,6 +794,7 @@ class NativeGpuPreviewView(
         val aUv = GLES20.glGetAttribLocation(prog, "aUv")
         val uMvp = GLES20.glGetUniformLocation(prog, "uMvp")
         val uTexMatrix = GLES20.glGetUniformLocation(prog, "uTexMatrix")
+        val uUvRect = GLES20.glGetUniformLocation(prog, "uUvRect")
         val uTex = GLES20.glGetUniformLocation(prog, "uTex")
         val uLutTex = GLES20.glGetUniformLocation(prog, "uLutTex")
         val uLutOn = GLES20.glGetUniformLocation(prog, "uLutOn")
@@ -798,6 +806,7 @@ class NativeGpuPreviewView(
         val uAiMaskInvert = GLES20.glGetUniformLocation(prog, "uAiMaskInvert")
         val uAlpha = GLES20.glGetUniformLocation(prog, "uAlpha")
         val uPremul = GLES20.glGetUniformLocation(prog, "uPremul")
+        val uDepthDiscard = GLES20.glGetUniformLocation(prog, "uDepthDiscard")
         val uColorAdjOn = GLES20.glGetUniformLocation(prog, "uColorAdjOn")
         val uBright = GLES20.glGetUniformLocation(prog, "uBright")
         val uContrast = GLES20.glGetUniformLocation(prog, "uContrast")
@@ -845,9 +854,11 @@ class NativeGpuPreviewView(
         val aPos = GLES20.glGetAttribLocation(prog, "aPos")
         val uMvp = GLES20.glGetUniformLocation(prog, "uMvp")
         val uTexMatrix = GLES20.glGetUniformLocation(prog, "uTexMatrix")
+        val uUvRect = GLES20.glGetUniformLocation(prog, "uUvRect")
         val uTex = GLES20.glGetUniformLocation(prog, "uTex")
         val uAlpha = GLES20.glGetUniformLocation(prog, "uAlpha")
         val uPremul = GLES20.glGetUniformLocation(prog, "uPremul")
+        val uDepthDiscard = GLES20.glGetUniformLocation(prog, "uDepthDiscard")
     }
 
     init {
@@ -1069,6 +1080,7 @@ class NativeGpuPreviewView(
     private val parentLayoutChangeListener = View.OnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
         if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
             applyViewportRectOnUiThread()
+            post { applyViewportRectOnUiThread() }
         }
     }
 
@@ -1080,6 +1092,10 @@ class NativeGpuPreviewView(
     override fun onDetachedFromWindow() {
         (parent as? View)?.removeOnLayoutChangeListener(parentLayoutChangeListener)
         super.onDetachedFromWindow()
+    }
+
+    fun refreshViewportRect() {
+        post { applyViewportRectOnUiThread() }
     }
 
     private fun applyViewportRectOnUiThread() {
@@ -1111,15 +1127,25 @@ class NativeGpuPreviewView(
             lp.width = w
             lp.height = h
             layoutParams = lp
+            requestLayout()
+            invalidate()
         }
         if (visibility != View.VISIBLE) {
             visibility = View.VISIBLE
         }
         alpha = 1f
+        sceneContentDirty.set(true)
+        requestRenderOnGlThread()
     }
 
     fun updateViewportRect(normX: Float, normY: Float, normW: Float, normH: Float, visible: Boolean) {
-        if (lastNormX == normX && lastNormY == normY && lastNormW == normW && lastNormH == normH && lastNormVisible == visible) {
+        val lp = layoutParams as? FrameLayout.LayoutParams
+        val parentView = parent as? View
+        val sizePotentiallyStale = visible && parentView != null && parentView.width > 0 && parentView.height > 0 &&
+            (lp == null || kotlin.math.abs(lp.width - (normW * parentView.width)) > 2f ||
+             kotlin.math.abs(lp.height - (normH * parentView.height)) > 2f ||
+             visibility != View.VISIBLE)
+        if (!sizePotentiallyStale && lastNormX == normX && lastNormY == normY && lastNormW == normW && lastNormH == normH && lastNormVisible == visible) {
             return
         }
         lastNormX = normX
@@ -1831,6 +1857,8 @@ class NativeGpuPreviewView(
                     if (pMvpArr.length() != 16) continue
                     val pTintArr = po.optJSONArray("tint")
                     val hasPartTint = pTintArr != null && pTintArr.length() >= 3
+                    val pUvArr = po.optJSONArray("uvRect")
+                    val hasPartUv = pUvArr != null && pUvArr.length() >= 4
                     add(
                         MotionSubPassSpec(
                             mvp = FloatArray(16) { idx -> pMvpArr.optDouble(idx, 0.0).toFloat() },
@@ -1841,7 +1869,11 @@ class NativeGpuPreviewView(
                             tintR = if (hasPartTint) pTintArr!!.optDouble(0, 1.0).toFloat() else 1f,
                             tintG = if (hasPartTint) pTintArr!!.optDouble(1, 1.0).toFloat() else 1f,
                             tintB = if (hasPartTint) pTintArr!!.optDouble(2, 1.0).toFloat() else 1f,
-                            tintA = if (hasPartTint) 0.90f else 0f
+                            tintA = if (hasPartTint) 0.90f else 0f,
+                            uvRectX = if (hasPartUv) pUvArr!!.optDouble(0, 0.0).toFloat() else 0f,
+                            uvRectY = if (hasPartUv) pUvArr!!.optDouble(1, 0.0).toFloat() else 0f,
+                            uvRectW = if (hasPartUv) pUvArr!!.optDouble(2, 1.0).toFloat() else 1f,
+                            uvRectH = if (hasPartUv) pUvArr!!.optDouble(3, 1.0).toFloat() else 1f
                         )
                     )
                 }
@@ -1947,6 +1979,7 @@ class NativeGpuPreviewView(
             val grad0 = parseColorSafe(obj.optString("grad0", "#0F172A"), Color.parseColor("#0F172A"))
             val grad1 = parseColorSafe(obj.optString("grad1", "#1E1B4B"), Color.parseColor("#1E1B4B"))
             val isPlaying = obj.optBoolean("isPlaying", false)
+            val useDepth = obj.optBoolean("useDepth", false)
             val bgBlurLayer = obj.optJSONObject("bgLayer")?.let { parseLayerObject(it, isPlaying) }
 
             val layersArr = obj.optJSONArray("layers") ?: JSONArray()
@@ -1969,7 +2002,7 @@ class NativeGpuPreviewView(
                 )
             }
 
-            SceneSpec(bgMode, bgColor, grad0, grad1, bgBlurLayer, isPlaying, layers, prewarm)
+            SceneSpec(bgMode, bgColor, grad0, grad1, bgBlurLayer, isPlaying, layers, prewarm, useDepth = useDepth)
         } catch (_: Exception) {
             null
         }
@@ -2198,6 +2231,7 @@ class NativeGpuPreviewView(
         surfaceW = max(2, width)
         surfaceH = max(2, height)
         lastRenderedSceneJson = null
+        sceneContentDirty.set(true)
         requestRenderOnGlThread()
     }
 
@@ -2358,7 +2392,17 @@ class NativeGpuPreviewView(
         }
         eglDisplay = display
 
-        val attribList = intArrayOf(
+        val attribListWithDepth = intArrayOf(
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_DEPTH_SIZE, 16,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_NONE
+        )
+        val attribListFallback = intArrayOf(
             EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
@@ -2369,11 +2413,15 @@ class NativeGpuPreviewView(
         )
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
-        if (!EGL14.eglChooseConfig(display, attribList, 0, configs, 0, 1, numConfigs, 0) ||
-            numConfigs[0] <= 0 || configs[0] == null
-        ) {
-            EGL14.eglGetError()
-            return false
+        val pickedDepth = EGL14.eglChooseConfig(display, attribListWithDepth, 0, configs, 0, 1, numConfigs, 0) &&
+            numConfigs[0] > 0 && configs[0] != null
+        if (!pickedDepth) {
+            if (!EGL14.eglChooseConfig(display, attribListFallback, 0, configs, 0, 1, numConfigs, 0) ||
+                numConfigs[0] <= 0 || configs[0] == null
+            ) {
+                EGL14.eglGetError()
+                return false
+            }
         }
         val config = configs[0]!!
 
@@ -2501,8 +2549,12 @@ class NativeGpuPreviewView(
         if (texs.isNotEmpty()) {
             try { GLES20.glDeleteTextures(texs.size, texs, 0) } catch (_: Exception) {}
         }
+        val rbos = intArrayOf(sceneRboA, sceneRboB).filter { it != 0 }.toIntArray()
+        if (rbos.isNotEmpty()) {
+            try { GLES20.glDeleteRenderbuffers(rbos.size, rbos, 0) } catch (_: Exception) {}
+        }
         fxFboA = 0; fxFboB = 0; fxTexA = 0; fxTexB = 0; fxW = 0; fxH = 0
-        sceneFboA = 0; sceneFboB = 0; sceneTexA = 0; sceneTexB = 0; sceneFboW = 0; sceneFboH = 0
+        sceneFboA = 0; sceneFboB = 0; sceneTexA = 0; sceneTexB = 0; sceneRboA = 0; sceneRboB = 0; sceneFboW = 0; sceneFboH = 0
     }
 
     private fun releaseEglAndGl() {
@@ -2561,10 +2613,11 @@ class NativeGpuPreviewView(
             attribute vec2 aPos;
             attribute vec2 aUv;
             uniform mat4 uMvp;
+            uniform vec4 uUvRect;
             varying vec2 vLayerUv;
             void main() {
                 gl_Position = uMvp * vec4(aPos, 0.0, 1.0);
-                vLayerUv = vec2(aPos.x + 0.5, 0.5 - aPos.y);
+                vLayerUv = vec2(aPos.x + 0.5, 0.5 - aPos.y) * uUvRect.zw + uUvRect.xy;
             }
         """.trimIndent()
         val extHeader = if (isOes) "#extension GL_OES_EGL_image_external : require\n" else ""
@@ -2589,6 +2642,7 @@ class NativeGpuPreviewView(
             uniform float uAiMaskInvert;
             uniform float uAlpha;
             uniform float uPremul;
+            uniform float uDepthDiscard;
             uniform float uColorAdjOn;
             uniform float uBright;
             uniform float uContrast;
@@ -3073,6 +3127,9 @@ class NativeGpuPreviewView(
                     }
                 }
                 float outAlpha = c.a * uAlpha;
+                if (uDepthDiscard > 0.5 && outAlpha < 0.04) {
+                    discard;
+                }
                 if (uPremul > 0.5) {
                     c.rgb *= outAlpha;
                 }
@@ -3105,10 +3162,11 @@ class NativeGpuPreviewView(
         val vs = """
             attribute vec2 aPos;
             uniform mat4 uMvp;
+            uniform vec4 uUvRect;
             varying vec2 vLayerUv;
             void main() {
                 gl_Position = uMvp * vec4(aPos, 0.0, 1.0);
-                vLayerUv = vec2(aPos.x + 0.5, 0.5 - aPos.y);
+                vLayerUv = vec2(aPos.x + 0.5, 0.5 - aPos.y) * uUvRect.zw + uUvRect.xy;
             }
         """.trimIndent()
         val extHeader = if (isOes) "#extension GL_OES_EGL_image_external : require\n" else ""
@@ -3125,9 +3183,13 @@ class NativeGpuPreviewView(
             uniform mat4 uTexMatrix;
             uniform float uAlpha;
             uniform float uPremul;
+            uniform float uDepthDiscard;
             void main() {
                 vec4 c = texture2D(uTex, $sampleExpr);
                 float outAlpha = c.a * uAlpha;
+                if (uDepthDiscard > 0.5 && outAlpha < 0.04) {
+                    discard;
+                }
                 if (uPremul > 0.5) {
                     c.rgb *= outAlpha;
                 }
@@ -3189,6 +3251,10 @@ class NativeGpuPreviewView(
         fboB: Int,
         texA: Int,
         texB: Int,
+        withDepth: Boolean = false,
+        rboA: Int = 0,
+        rboB: Int = 0,
+        onDepthAllocated: ((Int, Int) -> Unit)? = null,
         onAllocated: (Int, Int, Int, Int, Int, Int) -> Unit
     ): Boolean {
         val fw = max(2, min(1920, reqW))
@@ -3197,8 +3263,12 @@ class NativeGpuPreviewView(
         if (fboA == 0 || fboB == 0) {
             val fIds = IntArray(2)
             val tIds = IntArray(2)
+            val rIds = IntArray(2)
             GLES20.glGenFramebuffers(2, fIds, 0)
             GLES20.glGenTextures(2, tIds, 0)
+            if (withDepth) {
+                GLES20.glGenRenderbuffers(2, rIds, 0)
+            }
             for (i in 0..1) {
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tIds[i])
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
@@ -3208,14 +3278,28 @@ class NativeGpuPreviewView(
                 GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, fw, fh, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fIds[i])
                 GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, tIds[i], 0)
+                if (withDepth && rIds[i] != 0) {
+                    GLES20.glBindRenderbuffer(GLES20.GL_RENDERBUFFER, rIds[i])
+                    GLES20.glRenderbufferStorage(GLES20.GL_RENDERBUFFER, GLES20.GL_DEPTH_COMPONENT16, fw, fh)
+                    GLES20.glFramebufferRenderbuffer(GLES20.GL_FRAMEBUFFER, GLES20.GL_DEPTH_ATTACHMENT, GLES20.GL_RENDERBUFFER, rIds[i])
+                }
                 if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-                    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                    GLES20.glDeleteFramebuffers(2, fIds, 0)
-                    GLES20.glDeleteTextures(2, tIds, 0)
-                    return false
+                    if (withDepth && rIds[i] != 0) {
+                        GLES20.glFramebufferRenderbuffer(GLES20.GL_FRAMEBUFFER, GLES20.GL_DEPTH_ATTACHMENT, GLES20.GL_RENDERBUFFER, 0)
+                        GLES20.glDeleteRenderbuffers(2, rIds, 0)
+                        rIds[0] = 0; rIds[1] = 0
+                    }
+                    if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                        GLES20.glDeleteFramebuffers(2, fIds, 0)
+                        GLES20.glDeleteTextures(2, tIds, 0)
+                        return false
+                    }
                 }
             }
+            GLES20.glBindRenderbuffer(GLES20.GL_RENDERBUFFER, 0)
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            onDepthAllocated?.invoke(rIds[0], rIds[1])
             onAllocated(fIds[0], fIds[1], tIds[0], tIds[1], fw, fh)
             return true
         }
@@ -3223,6 +3307,13 @@ class NativeGpuPreviewView(
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, fw, fh, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texB)
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, fw, fh, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        if (withDepth && rboA != 0 && rboB != 0) {
+            GLES20.glBindRenderbuffer(GLES20.GL_RENDERBUFFER, rboA)
+            GLES20.glRenderbufferStorage(GLES20.GL_RENDERBUFFER, GLES20.GL_DEPTH_COMPONENT16, fw, fh)
+            GLES20.glBindRenderbuffer(GLES20.GL_RENDERBUFFER, rboB)
+            GLES20.glRenderbufferStorage(GLES20.GL_RENDERBUFFER, GLES20.GL_DEPTH_COMPONENT16, fw, fh)
+            GLES20.glBindRenderbuffer(GLES20.GL_RENDERBUFFER, 0)
+        }
         onAllocated(fboA, fboB, texA, texB, fw, fh)
         return true
     }
@@ -3320,7 +3411,20 @@ class NativeGpuPreviewView(
         val useScaledSceneFbo = lastAdjIndex >= 0 || scale < 0.99f
         var curSceneFbo = 0
         var curSceneIdx = 0
-        if (useScaledSceneFbo && ensureFboPair(renderW, renderH, sceneFboW, sceneFboH, sceneFboA, sceneFboB, sceneTexA, sceneTexB) { fa, fb, ta, tb, w, h ->
+        if (useScaledSceneFbo && ensureFboPair(
+                reqW = renderW,
+                reqH = renderH,
+                curW = sceneFboW,
+                curH = sceneFboH,
+                fboA = sceneFboA,
+                fboB = sceneFboB,
+                texA = sceneTexA,
+                texB = sceneTexB,
+                withDepth = true,
+                rboA = sceneRboA,
+                rboB = sceneRboB,
+                onDepthAllocated = { ra, rb -> sceneRboA = ra; sceneRboB = rb }
+            ) { fa, fb, ta, tb, w, h ->
                 sceneFboA = fa; sceneFboB = fb; sceneTexA = ta; sceneTexB = tb; sceneFboW = w; sceneFboH = h
             }) {
             curSceneFbo = sceneFboA
@@ -3332,12 +3436,18 @@ class NativeGpuPreviewView(
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, curSceneFbo)
         GLES20.glViewport(0, 0, activeW, activeH)
         GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDepthMask(true)
 
         val r = Color.red(scene.bgColor) / 255f
         val g = Color.green(scene.bgColor) / 255f
         val b = Color.blue(scene.bgColor) / 255f
         GLES20.glClearColor(r, g, b, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        if (scene.useDepth) {
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        } else {
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        }
 
         if (scene.bgMode == "gradient" && ensureTex2dProgram()) {
             tex2dUniforms?.let { u ->
@@ -3349,6 +3459,7 @@ class NativeGpuPreviewView(
         }
 
         GLES20.glEnable(GLES20.GL_BLEND)
+        val use3dDepth = scene.useDepth
         val prePasses = scene.prePassLayers
         if (prePasses != null) {
             for (idx in prePasses.indices) {
@@ -3357,15 +3468,16 @@ class NativeGpuPreviewView(
                 val parts = layer.particles
                 val subs = layer.subPasses
                 if (parts != null && parts.isNotEmpty()) {
-                    drawParticleBatch(layer, curSceneFbo, parts, activeW, activeH)
+                    drawParticleBatch(layer, curSceneFbo, parts, activeW, activeH, useDepth = use3dDepth)
                 } else if (subs != null && subs.size > 1) {
                     for (si in subs.indices) {
                         val sub = subs[si]
                         if (sub.alpha <= 0.002f) continue
-                        drawSingleLayer(layer, curSceneFbo, blendEnabled = true, overrideMvp = sub.mvp, overrideAlpha = sub.alpha, overrideTimeSec = sub.timeSec, targetW = activeW, targetH = activeH)
+                        drawSingleLayer(layer, curSceneFbo, blendEnabled = true, overrideMvp = sub.mvp, overrideAlpha = sub.alpha, overrideTimeSec = sub.timeSec, targetW = activeW, targetH = activeH, useDepth = use3dDepth, depthWrite = false)
                     }
                 } else if (layer.alpha > 0.002f) {
-                    drawSingleLayer(layer, curSceneFbo, blendEnabled = true, targetW = activeW, targetH = activeH)
+                    val isOpaque = use3dDepth && layer.blendMode == "normal" && layer.alpha >= 0.98f
+                    drawSingleLayer(layer, curSceneFbo, blendEnabled = true, targetW = activeW, targetH = activeH, useDepth = use3dDepth, depthWrite = isOpaque)
                 }
             }
         }
@@ -3373,6 +3485,8 @@ class NativeGpuPreviewView(
             val layer = scene.layers[idx]
             if (layer.type == "adjustment") {
                 if (curSceneFbo == 0 || lastAdjIndex < 0) continue
+                GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+                GLES20.glDepthMask(true)
                 val srcTex = if (curSceneIdx == 0) sceneTexA else sceneTexB
                 val blitDirectToScreen = (idx == lastAdjIndex && scale >= 0.99f)
                 val nextFbo = if (blitDirectToScreen) 0 else if (curSceneIdx == 0) sceneFboB else sceneFboA
@@ -3390,18 +3504,21 @@ class NativeGpuPreviewView(
             val parts = layer.particles
             val subs = layer.subPasses
             if (parts != null && parts.isNotEmpty()) {
-                drawParticleBatch(layer, curSceneFbo, parts, activeW, activeH)
+                drawParticleBatch(layer, curSceneFbo, parts, activeW, activeH, useDepth = use3dDepth)
             } else if (subs != null && subs.size > 1) {
                 for (si in subs.indices) {
                     val sub = subs[si]
                     if (sub.alpha <= 0.002f) continue
-                    drawSingleLayer(layer, curSceneFbo, blendEnabled = true, overrideMvp = sub.mvp, overrideAlpha = sub.alpha, overrideTimeSec = sub.timeSec, targetW = activeW, targetH = activeH)
+                    drawSingleLayer(layer, curSceneFbo, blendEnabled = true, overrideMvp = sub.mvp, overrideAlpha = sub.alpha, overrideTimeSec = sub.timeSec, targetW = activeW, targetH = activeH, useDepth = use3dDepth, depthWrite = false)
                 }
             } else if (layer.alpha > 0.002f) {
-                drawSingleLayer(layer, curSceneFbo, blendEnabled = true, targetW = activeW, targetH = activeH)
+                val isOpaque = use3dDepth && layer.blendMode == "normal" && layer.alpha >= 0.98f
+                drawSingleLayer(layer, curSceneFbo, blendEnabled = true, targetW = activeW, targetH = activeH, useDepth = use3dDepth, depthWrite = isOpaque)
             }
         }
 
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDepthMask(true)
         if (curSceneFbo != 0 && ensureTex2dProgram()) {
             val finalTex = if (curSceneIdx == 0) sceneTexA else sceneTexB
             val u = tex2dUniforms
@@ -3517,7 +3634,9 @@ class NativeGpuPreviewView(
         overrideAlpha: Float? = null,
         overrideTimeSec: Float? = null,
         targetW: Int = surfaceW,
-        targetH: Int = surfaceH
+        targetH: Int = surfaceH,
+        useDepth: Boolean = false,
+        depthWrite: Boolean = false
     ) {
         val vbuf = quadVertexBuf ?: return
         var texTarget = GLES20.GL_TEXTURE_2D
@@ -3555,6 +3674,7 @@ class NativeGpuPreviewView(
             if (ensureFboPair(layerW, layerH, fxW, fxH, fxFboA, fxFboB, fxTexA, fxTexB) { fa, fb, ta, tb, w, h ->
                     fxFboA = fa; fxFboB = fb; fxTexA = ta; fxTexB = tb; fxW = w; fxH = h
                 }) {
+                GLES20.glDisable(GLES20.GL_DEPTH_TEST)
                 GLES20.glDisable(GLES20.GL_BLEND)
                 GLES20.glViewport(0, 0, fxW, fxH)
                 var targetIdx = 0
@@ -3581,6 +3701,15 @@ class NativeGpuPreviewView(
             }
         }
 
+        if (useDepth) {
+            GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDepthFunc(GLES20.GL_LEQUAL)
+            GLES20.glDepthMask(depthWrite)
+        } else {
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDepthMask(false)
+        }
+
         if (blendEnabled) {
             GLES20.glEnable(GLES20.GL_BLEND)
         } else {
@@ -3601,8 +3730,10 @@ class NativeGpuPreviewView(
                 GLES20.glVertexAttribPointer(fastU.aPos, 2, GLES20.GL_FLOAT, false, 16, vbuf)
                 GLES20.glUniformMatrix4fv(fastU.uMvp, 1, false, overrideMvp ?: layer.mvp, 0)
                 GLES20.glUniformMatrix4fv(fastU.uTexMatrix, 1, false, activeMat, 0)
+                if (fastU.uUvRect >= 0) GLES20.glUniform4f(fastU.uUvRect, 0f, 0f, 1f, 1f)
                 GLES20.glUniform1f(fastU.uAlpha, overrideAlpha ?: layer.alpha)
                 GLES20.glUniform1f(fastU.uPremul, premul)
+                if (fastU.uDepthDiscard >= 0) GLES20.glUniform1f(fastU.uDepthDiscard, if (useDepth) 1f else 0f)
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 return
             }
@@ -3622,7 +3753,8 @@ class NativeGpuPreviewView(
             alphaOverride = overrideAlpha,
             premul = premul,
             vfxOverride = lastVfx,
-            timeSecOverride = overrideTimeSec
+            timeSecOverride = overrideTimeSec,
+            depthDiscard = if (useDepth) 1f else 0f
         )
     }
 
@@ -3631,7 +3763,8 @@ class NativeGpuPreviewView(
         targetFbo: Int,
         particles: List<MotionSubPassSpec>,
         targetW: Int = surfaceW,
-        targetH: Int = surfaceH
+        targetH: Int = surfaceH,
+        useDepth: Boolean = false
     ) {
         val vbuf = quadVertexBuf ?: return
         val srcTexId = getOrUploadUploadedTexture(layer.texKey) ?: return
@@ -3647,6 +3780,14 @@ class NativeGpuPreviewView(
         if (firstIdx < 0) return
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targetFbo)
         GLES20.glViewport(0, 0, targetW, targetH)
+        if (useDepth) {
+            GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDepthFunc(GLES20.GL_LEQUAL)
+            GLES20.glDepthMask(false)
+        } else {
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDepthMask(false)
+        }
         GLES20.glEnable(GLES20.GL_BLEND)
         val premul = applyBlendMode(layer.blendMode)
         GLES20.glUseProgram(tex2dProgram)
@@ -3665,7 +3806,12 @@ class NativeGpuPreviewView(
             alphaOverride = first.alpha,
             premul = premul,
             vfxOverride = layer.vfxList.lastOrNull(),
-            timeSecOverride = layer.timeSec
+            timeSecOverride = layer.timeSec,
+            uvRectX = first.uvRectX,
+            uvRectY = first.uvRectY,
+            uvRectW = first.uvRectW,
+            uvRectH = first.uvRectH,
+            depthDiscard = if (useDepth) 1f else 0f
         )
         for (i in (firstIdx + 1) until particles.size) {
             val p = particles[i]
@@ -3677,9 +3823,15 @@ class NativeGpuPreviewView(
             } else {
                 GLES20.glUniform4f(u.uColorTint, 1f, 1f, 1f, 0f)
             }
+            if (u.uUvRect >= 0) {
+                GLES20.glUniform4f(u.uUvRect, p.uvRectX, p.uvRectY, p.uvRectW, p.uvRectH)
+            }
             GLES20.glUniformMatrix4fv(u.uMvp, 1, false, p.mvp, 0)
             GLES20.glUniform1f(u.uAlpha, p.alpha)
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        }
+        if (u.uUvRect >= 0) {
+            GLES20.glUniform4f(u.uUvRect, 0f, 0f, 1f, 1f)
         }
         GLES20.glUniform4f(u.uColorTint, 1f, 1f, 1f, 0f)
     }
@@ -3853,9 +4005,11 @@ class NativeGpuPreviewView(
 
         GLES20.glUniformMatrix4fv(u.uMvp, 1, false, mvp, 0)
         GLES20.glUniformMatrix4fv(u.uTexMatrix, 1, false, texMatrix, 0)
+        if (u.uUvRect >= 0) GLES20.glUniform4f(u.uUvRect, 0f, 0f, 1f, 1f)
         GLES20.glUniform1f(u.uBgGradOn, 0f)
         GLES20.glUniform1f(u.uAlpha, 1f)
         GLES20.glUniform1f(u.uPremul, 0f)
+        if (u.uDepthDiscard >= 0) GLES20.glUniform1f(u.uDepthDiscard, 0f)
         GLES20.glUniform1f(u.uColorAdjOn, 0f)
         GLES20.glUniform1f(u.uHslOn, 0f)
         GLES20.glUniform1f(u.uSharpen, 0f)
@@ -3894,7 +4048,12 @@ class NativeGpuPreviewView(
         alphaOverride: Float? = null,
         premul: Float = 0f,
         vfxOverride: VfxPassSpec? = null,
-        timeSecOverride: Float? = null
+        timeSecOverride: Float? = null,
+        uvRectX: Float = 0f,
+        uvRectY: Float = 0f,
+        uvRectW: Float = 1f,
+        uvRectH: Float = 1f,
+        depthDiscard: Float = 0f
     ) {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(texTarget, texId)
@@ -3911,9 +4070,11 @@ class NativeGpuPreviewView(
 
         GLES20.glUniformMatrix4fv(u.uMvp, 1, false, mvpOverride ?: layer.mvp, 0)
         GLES20.glUniformMatrix4fv(u.uTexMatrix, 1, false, texMatrix, 0)
+        if (u.uUvRect >= 0) GLES20.glUniform4f(u.uUvRect, uvRectX, uvRectY, uvRectW, uvRectH)
         GLES20.glUniform1f(u.uBgGradOn, 0f)
         GLES20.glUniform1f(u.uAlpha, alphaOverride ?: layer.alpha)
         GLES20.glUniform1f(u.uPremul, premul)
+        if (u.uDepthDiscard >= 0) GLES20.glUniform1f(u.uDepthDiscard, depthDiscard)
 
         val colorAdjActive = abs(layer.brightness) > 0.002f ||
             abs(layer.contrast - 1f) > 0.002f ||

@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -901,6 +902,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        nativeGpuPreview?.refreshViewportRect()
+        val wv = webView
+        val notifyJs = Runnable {
+            nativeGpuPreview?.refreshViewportRect()
+            evalJs("window.dispatchEvent(new Event('resize'));window.__mfNative && window.__mfNative.onViewportResized && window.__mfNative.onViewportResized();")
+        }
+        if (wv != null) {
+            wv.post(notifyJs)
+            wv.postDelayed(notifyJs, 120L)
+            wv.postDelayed(notifyJs, 320L)
+        } else {
+            notifyJs.run()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         isActivityPaused = false
@@ -1482,6 +1500,12 @@ class MainActivity : ComponentActivity() {
                 } else {
                     controller.show(WindowInsetsCompat.Type.systemBars())
                 }
+                val refreshAction = Runnable {
+                    nativeGpuPreview?.refreshViewportRect()
+                    evalJs("window.dispatchEvent(new Event('resize'));window.__mfNative && window.__mfNative.onViewportResized && window.__mfNative.onViewportResized();")
+                }
+                webView?.postDelayed(refreshAction, 100L)
+                webView?.postDelayed(refreshAction, 280L)
             }
         }
 

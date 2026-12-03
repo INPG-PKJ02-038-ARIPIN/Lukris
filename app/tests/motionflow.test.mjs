@@ -29,7 +29,7 @@ import {
   estimateInterFrameMotion,
   getStabilizerAtFrame
 } from '../src/main/assets/www/js/engine/stabilizerEngine.js';
-import { TimelineEngine, ENVIRONMENT_RANDOM_PALETTE } from '../src/main/assets/www/js/engine/timelineEngine.js';
+import { TimelineEngine, ENVIRONMENT_RANDOM_PALETTE, computeDefaultEnvSpread } from '../src/main/assets/www/js/engine/timelineEngine.js';
 import { AudioEngine, detectBeatsFromPcm } from '../src/main/assets/www/js/engine/audioEngine.js';
 import fs from 'node:fs';
 import { parseSrtOrLyrics, FILTER_PRESETS, VIDEO_EFFECT_PRESETS, TRANSITION_PRESETS, TRANSITION_CATEGORIES, ANIMATION_CATALOG, getAnimationCatalogForLayerType, FONT_PRESETS, TEXT_TEMPLATES, TEXT_TEMPLATE_CATEGORIES, MASK_PRESETS, STICKER_PACK, resolveTextTemplate } from '../src/main/assets/www/js/engine/capcutCatalog.js';
@@ -4102,7 +4102,7 @@ test('Native Choreographer VSYNC coalescing, single viewport sync, cached HUD, a
   assert.ok(nativeGpuKt.includes('vsyncFrameCallback'));
   assert.ok(nativeGpuKt.includes('vsyncScheduled.compareAndSet(false, true)'));
   assert.ok(!nativeGpuKt.includes('val adjIndices = ArrayList<Int>()'));
-  assert.ok(nativeGpuKt.includes('if (lastNormX == normX && lastNormY == normY && lastNormW == normW && lastNormH == normH && lastNormVisible == visible)'));
+  assert.ok(nativeGpuKt.includes('!sizePotentiallyStale && lastNormX == normX && lastNormY == normY && lastNormW == normW && lastNormH == normH && lastNormVisible == visible'));
 
   const renderStart = appSrc.indexOf('  renderPreview() {');
   const renderEnd = appSrc.indexOf('  stopTemplateLivePreview(', renderStart);
@@ -6392,16 +6392,23 @@ test('Scene Orbit starts behind Render Cam, draws 3D box+prism & crisp Red/Blue 
     sceneCam
   });
 
-  // 1) Editing mode (paused): must render Red X & Blue Z floor axes, Origin (0,0,0), and 3D Render Cam (X,Y,Z) + selection box for z-piercing layer
+  // 1) Editing mode (paused): must render Red X & Blue Z floor axes and 3D Render Cam + selection box; Origin/Render Cam badges stay hidden until clicked
   renderer.isPlaybackActive = false;
   renderer.drawOverlay(proj, 5, txt.id, false);
   assert.ok(calls.strokes.some((s) => String(s).includes('255, 82, 82')), 'Red X floor axis must be drawn while editing');
   assert.ok(calls.strokes.some((s) => String(s).includes('79, 139, 255')), 'Blue Z floor axis must be drawn while editing');
-  assert.ok(calls.texts.some((t) => t.includes('Origin (0,0,0)')), 'Origin (0,0,0) badge visible in Scene View');
-  assert.ok(calls.texts.some((t) => t.includes('RENDER CAM (X:45, Y:-30, Z:160)')), 'Render Cam full XYZ badge shown in Scene View');
+  assert.ok(!calls.texts.some((t) => t.includes('Origin (0,0,0)')), 'Origin (0,0,0) stays hidden until clicked');
+  assert.ok(!calls.texts.some((t) => t.includes('RENDER CAM (')), 'Render Cam XYZ label stays hidden until clicked');
   assert.ok(calls.fills.some((f) => String(f).includes('30, 41, 59')), 'True 3D Render Cam solid rear housing faces rendered');
   assert.ok(calls.fills.some((f) => String(f).includes('#EF4444')), '3D Render Cam rear REC indicator visible from behind');
   assert.ok(renderer.renderedLayerQuads.some((q) => q.layerId === txt.id), 'Z-piercing layer remains projected & selectable in Scene View');
+  renderer.toggle3DOriginBadge(true);
+  renderer.toggle3DRenderCamBadge(true);
+  calls.texts.length = 0;
+  renderer.drawOverlay(proj, 5, txt.id, false);
+  assert.ok(calls.texts.some((t) => t.includes('Origin (0,0,0)')), 'Origin (0,0,0) shown after clicking Origin handle');
+  assert.ok(calls.texts.some((t) => t.includes('RENDER CAM (X:45, Y:-30, Z:160)')), 'Render Cam full XYZ badge shown after clicking Render Cam');
+  renderer.hide3DOriginAndCamBadges();
 
   // 2) Playback mode: ALL floor grid lines, Red/Blue axes, Origin, Render Cam rig, and gizmos MUST disappear
   calls.strokes.length = 0;
@@ -6455,7 +6462,7 @@ test('3D Extrude (extrudeDepth) keyframes, WebGL depth shaders, UI controls, and
   assert.ok(rendererSrc.includes('depth: true') && rendererSrc.includes('DEPTH_BUFFER_BIT'), 'WebGL context enables hardware depth buffer');
   assert.ok(rendererSrc.includes('_buildUnitCuboidVertexArray') && rendererSrc.includes('_getExtrudedShapeMesh'), 'True 3D cuboid & prism mesh builders present');
   assert.ok(rendererSrc.includes('uExtrudeMode') && rendererSrc.includes('discard;'), 'Extrude shader discards transparent border texels to keep depth occlusion crisp');
-  assert.ok(appSrc.includes('isSceneOrbitActive || hasExtrude3D') && appSrc.includes("axis === 'behind'"), 'App bypasses native GPU for Scene Orbit/3D Extrude and supports Belakang Cam view');
+  assert.ok(appSrc.includes('if (hasExtrude3D)') && !appSrc.includes('isSceneOrbitActive || hasExtrude3D') && appSrc.includes("axis === 'behind'"), 'App keeps Native GPU active in Scene View, bypasses only for extruded 3D, and supports Behind Cam view');
   assert.ok(!appSrc.includes('Math.max(1e-4, Math.abs(camDist'), 'Z-wall 1e-4 singularity removed from 3D dolly/pan');
   assert.ok(panelsSrc.includes('renderLayer3DExtrudeCardHtml') && panelsSrc.includes('btnCamBehindView'), 'Panels expose 3D Extrude card and Behind Cam button');
 });
@@ -6545,41 +6552,52 @@ test('Moved 3D Render Cam & Scene View persist across timeline playback, Origin/
     assert.equal(sc.z, 900, `Scene View frame ${f} keeps moved sceneCam z=900 during playback`);
   }
 
-  // 2) Origin (0,0,0) & RENDER CAM (X,Y,Z) appear on 3D open / interaction and fade away after 2s idle
+  // 2) Origin (0,0,0) & RENDER CAM (X,Y,Z) remain hidden on open/zoom/pan/orbit and toggle visible only on click
   renderer.isPlaybackActive = false;
-  clockMs = 20000;
-  renderer._badge3DNowMs = clockMs;
-  renderer.reveal3DOriginAndCamBadges(false);
-  assert.equal(renderer.get3DBadgeAlpha(20000), 1, 'Badge alpha starts at 1.0 on open/interaction');
+  renderer.hide3DOriginAndCamBadges();
+  assert.equal(renderer._originBadgeVisible, false);
+  assert.equal(renderer._renderCamBadgeVisible, false);
+  assert.equal(renderer.get3DBadgeAlpha(), 0, 'Badge alpha starts at 0 before click');
 
-  calls.texts.length = 0;
-  renderer.drawOverlay(proj, 0, null, false);
-  assert.ok(calls.texts.some((t) => t.includes('Origin (0,0,0)')), 'Origin (0,0,0) shown when revealed');
-  assert.ok(calls.texts.some((t) => t.includes('RENDER CAM (X:185, Y:-90, Z:420)')), 'RENDER CAM (X,Y,Z) shown when revealed');
-
-  // Mid-fade (~1700ms elapsed -> 0 < alpha < 1)
-  const midAlpha = renderer.get3DBadgeAlpha(21700);
-  assert.ok(midAlpha > 0 && midAlpha < 1, `Badge smoothly fades between 1400ms and 2000ms (got ${midAlpha})`);
-
-  // After 2000ms idle -> alpha === 0 and badges disappear while Red/Blue floor axes remain visible
-  renderer._badge3DNowMs = 22050;
-  assert.equal(renderer.get3DBadgeAlpha(22050), 0, 'Badge alpha reaches 0 after 2000ms inactivity');
   calls.texts.length = 0;
   calls.strokes.length = 0;
   renderer.drawOverlay(proj, 0, null, false);
-  assert.ok(!calls.texts.some((t) => t.includes('Origin (0,0,0)')), 'Origin (0,0,0) hidden after 2s inactivity');
-  assert.ok(!calls.texts.some((t) => t.includes('RENDER CAM (')), 'RENDER CAM badge hidden after 2s inactivity');
-  assert.ok(calls.strokes.some((s) => String(s).includes('255, 82, 82')), 'Red X floor axis stays visible after badges fade');
-  assert.ok(calls.strokes.some((s) => String(s).includes('79, 139, 255')), 'Blue Z floor axis stays visible after badges fade');
+  assert.ok(!calls.texts.some((t) => t.includes('Origin (0,0,0)')), 'Origin (0,0,0) hidden prior to click');
+  assert.ok(!calls.texts.some((t) => t.includes('RENDER CAM (')), 'RENDER CAM (X,Y,Z) hidden prior to click');
+  assert.ok(calls.strokes.some((s) => String(s).includes('255, 82, 82')), 'Red X floor axis stays visible');
+  assert.ok(calls.strokes.some((s) => String(s).includes('79, 139, 255')), 'Blue Z floor axis stays visible');
 
-  // Drag hold keeps alpha=1 indefinitely until pointer release restarts 2s countdown
-  renderer._badge3DNowMs = 22050;
-  renderer.reveal3DOriginAndCamBadges(true);
-  assert.equal(renderer.get3DBadgeAlpha(35000), 1, 'Badges stay opaque while user holds/drags');
-  renderer._badge3DNowMs = 35000;
-  renderer.reveal3DOriginAndCamBadges(false);
-  assert.equal(renderer.get3DBadgeAlpha(35500), 1, 'Badges visible for 2s after drag release');
-  assert.equal(renderer.get3DBadgeAlpha(37100), 0, 'Badges disappear 2s after drag release');
+  // Hit-test targets exist for Origin sphere and 3D Render Cam rig
+  assert.ok(renderer.lastOriginHit, 'Origin click hit target recorded');
+  assert.ok(renderer.lastRenderCamHit, 'Render Cam click hit target recorded');
+  const rcHitX = (renderer.lastRenderCamHit.minX + renderer.lastRenderCamHit.maxX) * 0.5;
+  const rcHitY = (renderer.lastRenderCamHit.minY + renderer.lastRenderCamHit.maxY) * 0.5;
+  assert.equal(renderer.hitTestOverlay(rcHitX, rcHitY), 'render_cam_hit');
+  assert.equal(renderer.hitTestOverlay(renderer.lastOriginHit.x, renderer.lastOriginHit.y), 'origin_badge_hit');
+
+  // Clicking toggles each label independently
+  assert.equal(renderer.toggle3DOriginBadge(), true);
+  assert.equal(renderer.get3DBadgeAlpha(), 1);
+  calls.texts.length = 0;
+  renderer.drawOverlay(proj, 0, null, false);
+  assert.ok(calls.texts.some((t) => t.includes('Origin (0,0,0)')), 'Origin (0,0,0) appears when Origin is clicked');
+  assert.ok(!calls.texts.some((t) => t.includes('RENDER CAM (')), 'RENDER CAM stays hidden until clicked directly');
+
+  assert.equal(renderer.toggle3DRenderCamBadge(), true);
+  calls.texts.length = 0;
+  renderer.drawOverlay(proj, 0, null, false);
+  assert.ok(calls.texts.some((t) => t.includes('RENDER CAM (X:185, Y:-90, Z:420)')), 'RENDER CAM (X,Y,Z) appears when Render Cam is clicked');
+
+  // Zoom/pan/orbit hides clicked labels cleanly while leaving floor axes visible
+  assert.equal(renderer.hide3DOriginAndCamBadges(), true);
+  assert.equal(renderer.get3DBadgeAlpha(), 0, 'Badges hide cleanly after zoom/pan/orbit');
+  calls.texts.length = 0;
+  calls.strokes.length = 0;
+  renderer.drawOverlay(proj, 0, null, false);
+  assert.ok(!calls.texts.some((t) => t.includes('Origin (0,0,0)')), 'Origin hidden after zoom/pan');
+  assert.ok(!calls.texts.some((t) => t.includes('RENDER CAM (')), 'RENDER CAM hidden after zoom/pan');
+  assert.ok(calls.strokes.some((s) => String(s).includes('255, 82, 82')), 'Red X axis remains steady');
+  assert.ok(calls.strokes.some((s) => String(s).includes('79, 139, 255')), 'Blue Z axis remains steady');
 
   // 3) Verify app.js wires keepCamera on play()/mutateProject()/seek and double-tap triad reset
   const appSrc = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
@@ -6987,6 +7005,266 @@ test('AudioEngine routes Android video/large audio tracks to NativeAudioPreviewP
     globalThis.window = prevWin;
   }
 });
+
+test('Fullview icon-only exit, 2s auto-hide, seek slider, landscape resize sync, empty timeline tap seek, 3D optical zoom/depth, and smooth char text atlas', () => {
+  const htmlSrc = fs.readFileSync('app/src/main/assets/www/editor.html', 'utf8');
+  const appSrc = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
+  const timelineSrc = fs.readFileSync('app/src/main/assets/www/js/ui/timelineView.js', 'utf8');
+  const kfSrc = fs.readFileSync('app/src/main/assets/www/js/engine/keyframeEngine.js', 'utf8');
+  const rendererSrc = fs.readFileSync('app/src/main/assets/www/js/engine/rendererEngine.js', 'utf8');
+  const mainActKt = fs.readFileSync('app/src/main/java/com/example/MainActivity.kt', 'utf8');
+  const nativeGpuKt = fs.readFileSync('app/src/main/java/com/example/NativeGpuPreviewView.kt', 'utf8');
+
+  // 1) Fullview HTML & JS controls + landscape orientation resize wiring
+  const exitBtnMatch = htmlSrc.match(/<button id="btnExitFullview"[\s\S]*?<\/button>/);
+  assert.ok(exitBtnMatch, 'btnExitFullview present');
+  assert.ok(!exitBtnMatch[0].includes('Keluar<'), 'Exit fullview button shows icon only without Keluar text');
+  assert.ok(htmlSrc.includes('id="rangeFullviewSeek"'), 'Fullview seek slider present');
+  assert.ok(appSrc.includes('_scheduleFullviewControlsAutoHide') && appSrc.includes('}, 2000)'), 'Fullview bar auto-hides after 2000ms idle');
+  assert.ok(appSrc.includes('onViewportResized') && appSrc.includes('visualViewport'), 'App resizes stage cleanly on viewport/orientation change');
+  assert.ok(mainActKt.includes('override fun onConfigurationChanged(newConfig: Configuration)') && mainActKt.includes('onViewportResized'), 'MainActivity notifies WebView on rotation');
+  assert.ok(nativeGpuKt.includes('override fun onSurfaceTextureSizeChanged') && nativeGpuKt.includes('sizePotentiallyStale'), 'NativeGpuPreviewView updates GL surface size safely on rotation');
+
+  // 2) Clicking empty timeline space moves playhead immediately
+  assert.ok(timelineSrc.includes('Math.hypot(e.clientX - bgDownX, e.clientY - bgDownY) <= 8') && timelineSrc.includes('seekFromPointer(e.clientX, false)'), 'Empty timeline tap seeks playhead');
+
+  // 3) 3D optical zoom & hardware depth opaque occlusion (Native GL + WebGL)
+  assert.ok(kfSrc.includes('const LUT_STEPS = 96;') && kfSrc.includes('new Float32Array(LUT_STEPS + 1)') && rendererSrc.includes('_buildCharTextNativeAtlas'), 'Per-char text LUT & native particle atlas optimizations wired');
+  assert.ok(rendererSrc.includes('projMat[0] *= effZoom;') && rendererSrc.includes('uDepthDiscard'), '3D camera uses optical FOV zoom without distorting Render Cam and keeps uDepthDiscard');
+  assert.ok(nativeGpuKt.includes('useDepth') && nativeGpuKt.includes('GLES20.glEnable(GLES20.GL_DEPTH_TEST)'), 'Native GL renderer enables depth testing in 3D scenes');
+
+  const proj = createEmptyProject('Char3DTest', { width: 1080, height: 1920, fps: 30, durationSec: 4 });
+  proj.camera.enabled = true;
+  proj.camera.zoom = 1.6;
+  const mediaItem = { id: 'm1', name: 'bg.mp4', type: 'video', width: 1000, height: 1000, fileName: 'bg.mp4', durationSec: 4 };
+  const img = TimelineEngine.createMediaLayer(proj, mediaItem, 0);
+  img.transform.z = 120;
+  const txt = TimelineEngine.createTextLayer(proj, 0);
+  txt.textProps.text = 'HALO DUNIA';
+  txt.textAnimUnit = 'char';
+  txt.transform.z = -120;
+  KeyframeEngine.setKeyframe(txt, 'y', 0, 120, 'easeOut', [0.42, 0, 0.58, 1], { presetTag: 'in' });
+  KeyframeEngine.setKeyframe(txt, 'y', 30, 0, 'easeOut', [0.42, 0, 0.58, 1], { presetTag: 'in' });
+  KeyframeEngine.setKeyframe(txt, 'opacity', 0, 0, 'easeOut', [0.42, 0, 0.58, 1], { presetTag: 'in' });
+  KeyframeEngine.setKeyframe(txt, 'opacity', 30, 1, 'easeOut', [0.42, 0, 0.58, 1], { presetTag: 'in' });
+  TimelineEngine.addLayer(proj, txt);
+  TimelineEngine.addLayer(proj, img);
+
+  const mediaMap = new Map([['m1', mediaItem]]);
+  const fake2d = {
+    font: '',
+    textBaseline: 'middle',
+    textAlign: 'center',
+    fillStyle: '#fff',
+    strokeStyle: '#000',
+    lineWidth: 1,
+    shadowColor: 'transparent',
+    shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
+    globalAlpha: 1,
+    save: () => {},
+    restore: () => {},
+    clearRect: () => {},
+    fillRect: () => {},
+    fillText: () => {},
+    strokeText: () => {},
+    drawImage: () => {},
+    translate: () => {},
+    scale: () => {},
+    measureText: (t) => ({ width: String(t || '').length * 24 || 16, actualBoundingBoxAscent: 24, actualBoundingBoxDescent: 8 })
+  };
+  const fakeCanvas = {
+    width: 540,
+    height: 960,
+    style: {},
+    getContext: (kind) => (kind === '2d' ? fake2d : null),
+    getBoundingClientRect: () => ({ width: 540, height: 960 })
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: () => ({ width: 64, height: 64, style: {}, getContext: () => fake2d })
+  };
+  try {
+    const renderer = new RendererEngine(fakeCanvas, fakeCanvas);
+    renderer.setViewport3DState({ enabled: true, tool: 'move', viewMode: 'scene', axisLock: 'free', sceneCam: { x: 0, y: 0, z: 520, rotX: -15, rotY: 25, rotZ: 0, zoom: 1.5 } });
+
+    // Optical zoom scales projMat[0]/[5] without collapsing Render Cam Z depth
+    const mats = renderer.computeCameraMatrices(proj, 10, false, true);
+    assert.ok(mats.projMat[0] > 0 && mats.projMat[5] > 0);
+    // Depth-ordered native scene in 3D Scene View
+    const scene = renderer.buildNativeGpuScene(proj, 10, mediaMap, false, false, true, { fullNative: true, uploadedTokens: new Map() });
+    assert.ok(scene && scene.scenePayload, 'Scene View remains active in Native GPU');
+    assert.equal(scene.scenePayload.useDepth, true, '3D scene enables hardware depth occlusion');
+    const layers = scene.scenePayload.layers;
+    assert.equal(layers[0].id, img.id, 'Opaque media layer is rendered before translucent text layer for crisp depth occlusion');
+    const charLayer = layers.find((l) => l.id === txt.id);
+    assert.ok(charLayer && Array.isArray(charLayer.particles) && charLayer.particles.length > 0, 'Per-char text builds Native GPU glyph atlas particles');
+    assert.equal(charLayer.particles[0].uvRect.length, 4);
+    assert.equal(charLayer.particles[0].mvp.length, 16);
+
+    // KeyframeEngine per-char state cache reuses LUT cleanly
+    const animA = KeyframeEngine.getTextCharAnimationState(txt, 10, 9);
+    const animB = KeyframeEngine.getTextCharAnimationState(txt, 10, 9);
+    assert.ok(animA.active && animA.isAnimating);
+    assert.equal(animA.getCharDelta(0).opMul, animB.getCharDelta(0).opMul);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test('3D Scene View rigid Render Cam, world-anchored floor axes, expanded Environment spread, and smooth incremental gestures', () => {
+  const proj = createEmptyProject('Scene3DRigidTest', { width: 1080, height: 1920, fps: 30, durationSec: 5 });
+  proj.camera.enabled = true;
+  proj.camera.x = 0;
+  proj.camera.y = 0;
+  proj.camera.z = 0;
+
+  const mediaItem = { id: 'm1', name: 'clip.mp4', type: 'video', width: 1080, height: 1920, fileName: 'clip.mp4', durationSec: 5 };
+  const layer = TimelineEngine.createMediaLayer(proj, mediaItem, 0);
+  TimelineEngine.addLayer(proj, layer);
+  const mediaMap = new Map([['m1', mediaItem]]);
+
+  const draws = { strokes: [], fills: [], lineSegments: [] };
+  let curMove = null;
+  const fakeOctx = {
+    save: () => {},
+    restore: () => {},
+    clearRect: () => {},
+    beginPath: () => { curMove = null; },
+    closePath: () => {},
+    moveTo: (x, y) => { curMove = { x, y }; },
+    lineTo: (x, y) => {
+      if (curMove) {
+        draws.lineSegments.push({ x0: curMove.x, y0: curMove.y, x1: x, y1: y, stroke: fakeOctx.strokeStyle });
+      }
+      curMove = { x, y };
+    },
+    arc: () => {},
+    ellipse: () => {},
+    strokeRect: () => {},
+    fillRect: () => {},
+    rect: () => {},
+    stroke: () => { draws.strokes.push(fakeOctx.strokeStyle); },
+    fill: () => { draws.fills.push(fakeOctx.fillStyle); },
+    fillText: () => {},
+    measureText: (t) => ({ width: String(t).length * 6 }),
+    setLineDash: () => {},
+    createRadialGradient: () => ({ addColorStop: () => {} }),
+    lineWidth: 1,
+    lineCap: 'butt',
+    lineJoin: 'miter',
+    globalAlpha: 1,
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    strokeStyle: '',
+    fillStyle: ''
+  };
+  const fakeCanvas = {
+    width: 540,
+    height: 960,
+    style: {},
+    getContext: (kind) => (kind === '2d' ? fakeOctx : null),
+    getBoundingClientRect: () => ({ width: 540, height: 960 })
+  };
+
+  const renderer = new RendererEngine(fakeCanvas, fakeCanvas);
+
+  // 1) Scene View keeps undistorted 45-degree perspective projMat[0]/[5] across zooms & uses eyeDist = camDist / zoom
+  renderer.setViewport3DState({
+    enabled: true,
+    tool: 'move',
+    viewMode: 'scene',
+    axisLock: 'free',
+    sceneCam: { x: 0, y: 0, z: 520, rotX: -18, rotY: 28, rotZ: 0, zoom: 0.35 }
+  });
+  const mZoomOut = renderer.computeCameraMatrices(proj, 0, false, true);
+  renderer.viewport3D.sceneCam.zoom = 2.4;
+  const mZoomIn = renderer.computeCameraMatrices(proj, 0, false, true);
+  assert.ok(Math.abs(mZoomOut.projMat[0] - mZoomIn.projMat[0]) < 1e-5, 'Scene View projMat[0] stays undistorted 45° FOV across zoom');
+  assert.ok(Math.abs(mZoomOut.projMat[5] - mZoomIn.projMat[5]) < 1e-5, 'Scene View projMat[5] stays undistorted 45° FOV across zoom');
+  assert.ok(Math.abs(mZoomOut.eyeDist - mZoomOut.camDist / 0.35) < 1e-2, 'Scene View dollies eye distance cleanly when zooming out');
+  assert.ok(Math.abs(mZoomIn.eyeDist - mZoomIn.camDist / 2.4) < 1e-2, 'Scene View dollies eye distance cleanly when zooming in');
+
+  // Native GPU scene uses the exact same undistorted Scene View projection
+  const nativeScene = renderer.buildNativeGpuScene(proj, 0, mediaMap, false, false, true, { fullNative: true, uploadedTokens: new Map() });
+  const expectedMvp = Mat4.multiply(mZoomIn.pvMat, Mat4.scale(Mat4.identity(), layer.width, layer.height, 1));
+  assert.ok(
+    Math.abs(nativeScene.scenePayload.layers[0].mvp[0] - expectedMvp[0]) < 1e-2 &&
+    Math.abs(nativeScene.scenePayload.layers[0].mvp[14] - expectedMvp[14]) < 1e-2,
+    'Native GPU Scene View MVP matches undistorted computeCameraMatrices'
+  );
+
+  // Camera View keeps optical FOV zoom (projMat[0] *= zoom) for WYSIWYG parity
+  renderer.setViewport3DState({
+    enabled: true,
+    tool: 'camera',
+    viewMode: 'camera',
+    axisLock: 'free',
+    sceneCam: { x: 0, y: 0, z: 520, rotX: -18, rotY: 28, rotZ: 0, zoom: 0.35 }
+  });
+  proj.camera.zoom = 2.0;
+  const mCamView = renderer.computeCameraMatrices(proj, 0, false, true);
+  assert.ok(Math.abs(mCamView.projMat[0] / mZoomIn.projMat[0] - 2.0) < 1e-4, 'Camera View preserves optical FOV zoom');
+  proj.camera.zoom = 1.0;
+
+  // 2) Backface-culled 3D Render Cam & world-anchored Red/Blue floor axes across front/back orbit + pan
+  renderer.setViewport3DState({
+    enabled: true,
+    tool: 'move',
+    viewMode: 'scene',
+    axisLock: 'free',
+    sceneCam: { x: 180, y: 0, z: 600, rotX: -15, rotY: 25, rotZ: 0, zoom: 0.74 }
+  });
+  draws.fills.length = 0;
+  draws.lineSegments.length = 0;
+  renderer.drawOverlay(proj, 0, null, false);
+  assert.ok(draws.fills.some((f) => String(f).includes('30, 41, 59')), 'Rear Render Cam body face visible when looking from behind Render Cam');
+  assert.ok(draws.fills.some((f) => String(f).includes('#EF4444')), 'Rear REC light visible from behind Render Cam');
+  assert.ok(!draws.fills.some((f) => String(f).includes('56, 189, 248')), 'Front lens glass ring culled when viewing from behind');
+
+  // Verify world-anchored Red X (y=floorY, z=0) & Blue Z (x=0, y=floorY) pass through projected (0, floorY, 0) even when panned far away
+  const floorY = -proj.height * 0.45;
+  const pFloorOrigin = renderer.projectMatPoint(
+    renderer.computeCameraMatrices(proj, 0, false, true).pvMat,
+    0, floorY, 0, fakeCanvas.width, fakeCanvas.height
+  );
+  const redSegs = draws.lineSegments.filter((s) => String(s.stroke).includes('255, 82, 82'));
+  const blueSegs = draws.lineSegments.filter((s) => String(s.stroke).includes('79, 139, 255'));
+  assert.equal(redSegs.length, 1, 'Red X floor axis draws as a single unbroken 4D-clipped line');
+  assert.equal(blueSegs.length, 1, 'Blue Z floor axis draws as a single unbroken 4D-clipped line');
+  const distPointToSeg = (px, py, s) => {
+    const dx = s.x1 - s.x0;
+    const dy = s.y1 - s.y0;
+    return Math.abs(dy * px - dx * py + s.x1 * s.y0 - s.y1 * s.x0) / Math.max(1e-6, Math.hypot(dx, dy));
+  };
+  assert.ok(distPointToSeg(pFloorOrigin.x, pFloorOrigin.y, redSegs[0]) < 1.5, 'Red X floor axis stays strictly anchored at world Z=0');
+  assert.ok(distPointToSeg(pFloorOrigin.x, pFloorOrigin.y, blueSegs[0]) < 1.5, 'Blue Z floor axis stays strictly anchored at world X=0');
+
+  // Orbit around to FRONT of Render Cam -> front lens visible & rear LCD/REC back-face culled
+  renderer.viewport3D.sceneCam = { x: 0, y: 0, z: -2600, rotX: 12, rotY: 180, rotZ: 0, zoom: 0.74 };
+  draws.fills.length = 0;
+  renderer.drawOverlay(proj, 0, null, false);
+  assert.ok(draws.fills.some((f) => String(f).includes('15, 23, 42')), 'Front lens glass visible when orbiting in front of Render Cam');
+  assert.ok(!draws.fills.some((f) => String(f).includes('#EF4444')), 'Rear REC light culled when looking from front of Render Cam');
+
+  // 3) Environment 3D spread covers >= 1/2 of the 3D world while preserving celestial count === 1
+  const defSpread = computeDefaultEnvSpread(1080, 1920, false);
+  assert.ok(defSpread.spreadX >= 6800 && defSpread.spreadZ >= 7200, 'Default environment spread covers broad 3D world volume');
+  const snowEnv = TimelineEngine.createEnvironmentLayer(proj, 'snow', 0);
+  const moonEnv = TimelineEngine.createEnvironmentLayer(proj, 'moon', 0);
+  assert.ok(snowEnv.envProps.spreadX >= 6800 && snowEnv.envProps.spreadZ >= 7200);
+  assert.equal(moonEnv.envProps.count, 1, 'Celestial preset keeps count=1');
+
+  // 4) Panels & smooth gesture math wiring checks
+  const panelsSrc = fs.readFileSync('app/src/main/assets/www/js/ui/panels.js', 'utf8');
+  const appSrc = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
+  assert.ok(panelsSrc.includes('computeDefaultEnvSpread') && panelsSrc.includes('min="30" max="300"'));
+  assert.ok(appSrc.includes('prevMidX') && appSrc.includes('prevMidY') && appSrc.includes('orbitAnchorX'));
+  assert.ok(!appSrc.includes('const depthRatio = Math.max(0.28'), 'Broken camDist-origCam.z pan factor removed');
+});
+
 
 
 

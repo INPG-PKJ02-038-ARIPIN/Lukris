@@ -135,6 +135,9 @@ class MotionFlowApp {
     this._mediaRafId = null;
     this.isPreviewFullview = false;
     this._fullviewResizeTimers = [];
+    this._fullviewAutoHideTimer = null;
+    this._fullviewControlsVisible = true;
+    this._isFullviewSeeking = false;
     this._liveAutoRecRefreshTimer = null;
     this.isNativeGpuPreviewActive = false;
     this._nativeSceneOffloadActive = false;
@@ -1127,7 +1130,6 @@ class MotionFlowApp {
       return { mode: cfg.playerEngine, useNative: false, bridgeAvailable };
     }
     const layers = Array.isArray(activeProject?.layers) ? activeProject.layers : [];
-    const isSceneOrbitActive = Boolean(this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene');
     let visibleCount = 0;
     let activeVideoCount = 0;
     let hasExtrude3D = false;
@@ -1156,7 +1158,7 @@ class MotionFlowApp {
         hasHeavyFxOr3D = true;
       }
     }
-    if (isSceneOrbitActive || hasExtrude3D) {
+    if (hasExtrude3D) {
       return { mode: cfg.playerEngine, useNative: false, bridgeAvailable };
     }
     if (cfg.playerEngine === 'native_gpu') {
@@ -1730,6 +1732,50 @@ class MotionFlowApp {
     return w > h ? 'landscape' : 'portrait';
   }
 
+  _clearFullviewControlsTimer() {
+    if (this._fullviewAutoHideTimer) {
+      clearTimeout(this._fullviewAutoHideTimer);
+      this._fullviewAutoHideTimer = null;
+    }
+  }
+
+  _scheduleFullviewControlsAutoHide() {
+    this._clearFullviewControlsTimer();
+    if (!this.isPreviewFullview || this._isFullviewSeeking) return;
+    this._fullviewAutoHideTimer = setTimeout(() => {
+      this._fullviewAutoHideTimer = null;
+      if (this.isPreviewFullview && !this._isFullviewSeeking) {
+        this._hideFullviewControls();
+      }
+    }, 2000);
+  }
+
+  _showFullviewControls(autoHide = true) {
+    const bar = document.getElementById('fullviewOverlayBar');
+    this._fullviewControlsVisible = true;
+    if (bar) {
+      bar.style.transition = 'opacity 0.22s ease';
+      bar.style.opacity = '1';
+      bar.style.pointerEvents = 'auto';
+    }
+    if (autoHide) {
+      this._scheduleFullviewControlsAutoHide();
+    } else {
+      this._clearFullviewControlsTimer();
+    }
+  }
+
+  _hideFullviewControls() {
+    this._clearFullviewControlsTimer();
+    this._fullviewControlsVisible = false;
+    const bar = document.getElementById('fullviewOverlayBar');
+    if (bar) {
+      bar.style.transition = 'opacity 0.22s ease';
+      bar.style.opacity = '0';
+      bar.style.pointerEvents = 'none';
+    }
+  }
+
   _syncFullviewUI() {
     const on = Boolean(this.isPreviewFullview);
     if (typeof document !== 'undefined') {
@@ -1742,6 +1788,15 @@ class MotionFlowApp {
     if (bar) {
       bar.classList.toggle('d-none', !on);
       bar.classList.toggle('d-flex', on);
+      if (on) {
+        this._showFullviewControls(true);
+      } else {
+        this._clearFullviewControlsTimer();
+        this._fullviewControlsVisible = true;
+        bar.style.opacity = '';
+        bar.style.pointerEvents = '';
+        bar.style.transition = '';
+      }
     }
     const btnFit = document.getElementById('btnZoomFit');
     if (btnFit) btnFit.classList.toggle('active', on);
@@ -1753,7 +1808,8 @@ class MotionFlowApp {
     if (Array.isArray(this._fullviewResizeTimers)) {
       this._fullviewResizeTimers.forEach((t) => clearTimeout(t));
     }
-    this._fullviewResizeTimers = [0, 80, 220, 450, 800].map((ms) => setTimeout(() => {
+    this._fullviewResizeTimers = [0, 60, 160, 320, 550, 900].map((ms) => setTimeout(() => {
+      this._lastNativeViewportSig = '';
       this.renderer?.markPreviewLayoutDirty?.();
       this.renderer?.syncCanvasDimensions(this.project);
       this.syncNativePreviewViewport(true);
@@ -2064,6 +2120,22 @@ class MotionFlowApp {
       cache.isPlaying = this.isPlaying;
       const fvIcon = document.getElementById('iconFullviewPlayPause');
       if (fvIcon) fvIcon.className = this.isPlaying ? 'bi bi-pause-fill' : 'bi bi-play-fill';
+    }
+
+    const fvSeek = document.getElementById('rangeFullviewSeek');
+    if (fvSeek) {
+      const seekMax = Math.max(1, maxPlayheadFrame);
+      if (cache.fvSeekMax !== seekMax) {
+        cache.fvSeekMax = seekMax;
+        fvSeek.max = String(seekMax);
+      }
+      if (!this._isFullviewSeeking) {
+        const clampedSeek = Math.max(0, Math.min(seekMax, Math.round(this.currentFrame || 0)));
+        if (cache.fvSeekVal !== clampedSeek) {
+          cache.fvSeekVal = clampedSeek;
+          fvSeek.value = String(clampedSeek);
+        }
+      }
     }
 
     const layer = this.getSelectedLayer();
@@ -2859,9 +2931,6 @@ class MotionFlowApp {
   }
 
   selectLayer(layerId, opts = {}) {
-    if (this.viewport3D?.enabled && layerId) {
-      this.renderer?.reveal3DOriginAndCamBadges?.(false);
-    }
     if (this.selectedLayerId === layerId && !opts.force) return;
     if (this._pending3DLayerPose && this._pending3DLayerPose.layerId !== layerId) {
       this._pending3DLayerPose = null;
@@ -3037,9 +3106,6 @@ class MotionFlowApp {
         this._pending3DLayerPose.props[prop] = numVal;
       }
       this.renderer.setPending3DPose(this._pending3DLayerPose, this._pending3DCamPose);
-      if (in3D && !this.renderer?._badge3DActiveHold) {
-        this.renderer?.reveal3DOriginAndCamBadges?.(false);
-      }
       this.updateTransportLabels();
       this.syncViewport3DUI();
       if (pushHistory) {
@@ -3243,9 +3309,6 @@ class MotionFlowApp {
         this._pending3DCamPose.props[prop] = numVal;
       }
       this.renderer.setPending3DPose(this._pending3DLayerPose, this._pending3DCamPose);
-      if (this.viewport3D?.enabled && !this.renderer?._badge3DActiveHold) {
-        this.renderer?.reveal3DOriginAndCamBadges?.(false);
-      }
       this.updateTransportLabels();
       this.syncViewport3DUI();
       if (pushHistory) {
@@ -3276,9 +3339,6 @@ class MotionFlowApp {
         this._pending3DCamPose = null;
       }
       this.renderer?.setPending3DPose?.(this._pending3DLayerPose, this._pending3DCamPose);
-      if (this.viewport3D?.enabled && !this.renderer?._badge3DActiveHold) {
-        this.renderer?.reveal3DOriginAndCamBadges?.(false);
-      }
       this._syncCameraTimelineItemIfNeeded(Boolean(this.viewport3D?.autoRecord));
     };
     if (pushHistory) {
@@ -3553,7 +3613,7 @@ class MotionFlowApp {
         zoom: 0.76
       };
       this.renderer.setViewport3DState(this.viewport3D);
-      this.renderer?.reveal3DOriginAndCamBadges?.(false);
+      this.renderer?.hide3DOriginAndCamBadges?.();
       this.syncViewport3DUI();
       this.panels?.renderCameraPanel();
       this.renderPreview();
@@ -3567,7 +3627,7 @@ class MotionFlowApp {
       reset: this._getDefaultSceneCam()
     };
     const p = presets[axis] || presets.z;
-    this.renderer?.reveal3DOriginAndCamBadges?.(false);
+    this.renderer?.hide3DOriginAndCamBadges?.();
     if (this.viewport3D.viewMode === 'scene') {
       Object.assign(this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam()), p);
       this.syncViewport3DUI();
@@ -3582,7 +3642,7 @@ class MotionFlowApp {
   resetTriadSphereOrientation() {
     if (!this.viewport3D?.enabled) return false;
     this._lastTriadTap = null;
-    this.renderer?.reveal3DOriginAndCamBadges?.(false);
+    this.renderer?.hide3DOriginAndCamBadges?.();
     if (this.viewport3D.viewMode === 'scene') {
       const def = this._getDefaultSceneCam();
       const sc = this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam());
@@ -3786,7 +3846,7 @@ class MotionFlowApp {
       this._camSmoothRaf = 0;
       this._camSmoothGoal = null;
     }
-    this.renderer?.reveal3DOriginAndCamBadges?.(false);
+    this.renderer?.hide3DOriginAndCamBadges?.();
     if (this.viewport3D?.viewMode === 'scene') {
       this.viewport3D.sceneCam = this._getDefaultSceneCam();
       this.syncViewport3DUI();
@@ -7313,16 +7373,10 @@ class MotionFlowApp {
       const py = e.clientY - rect.top;
       pointers.set(e.pointerId, { x: px, y: py });
       try { overlay.setPointerCapture(e.pointerId); } catch {}
-      if (this.viewport3D?.enabled) {
-        const prevAlpha = this.renderer?.get3DBadgeAlpha?.() ?? 0;
-        this.renderer?.reveal3DOriginAndCamBadges?.(true);
-        if (prevAlpha < 0.98) {
-          this.renderPreview();
-        }
-      }
 
       // 2-finger Blender Camera Pinch-Zoom & Pan inside preview box (unbounded & depth-scaled)
       if (pointers.size === 2 && this.viewport3D?.enabled) {
+        this.renderer?.hide3DOriginAndCamBadges?.();
         if (this._camSmoothRaf) {
           cancelAnimationFrame(this._camSmoothRaf);
           this._camSmoothRaf = 0;
@@ -7339,6 +7393,7 @@ class MotionFlowApp {
         const origCam = isSceneView
           ? { ...(this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam())) }
           : this.getEffectiveCamera(this.currentFrame);
+        const startZoom = this._safePositiveZoom(origCam.zoom || 1);
         gesture = {
           mode: 'cam_pinch_pan',
           isSceneView,
@@ -7346,8 +7401,15 @@ class MotionFlowApp {
           staged3DOnly: stage3D,
           dragStarted: true,
           startDist,
+          prevDist: startDist,
           startMidX,
           startMidY,
+          prevMidX: startMidX,
+          prevMidY: startMidY,
+          curZoom: startZoom,
+          curX: Number(origCam.x || 0),
+          curY: Number(origCam.y || 0),
+          curZ: Number(origCam.z || 0),
           origCam,
           camDist: this._get3DCameraBaseDistance(),
           sx: Math.max(0.05, rect.width / Math.max(1, this.project.width)),
@@ -7422,6 +7484,27 @@ class MotionFlowApp {
           prevScreenAngle: Math.atan2(py - th.cy, px - th.cx),
           accumDeg: 0,
           th,
+          origCam,
+          lastRecFrame: -999
+        };
+        return;
+      }
+
+      if (hit === 'origin_badge_hit' || hit === 'render_cam_hit') {
+        const isSceneView = this.viewport3D?.viewMode === 'scene';
+        const origCam = isSceneView
+          ? { ...(this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam())) }
+          : this.getEffectiveCamera(this.currentFrame);
+        gesture = {
+          mode: hit,
+          badgeKind: hit,
+          isSceneView,
+          undoPushed: false,
+          staged3DOnly: !isSceneView && !this.viewport3D?.autoRecord,
+          dragStarted: false,
+          createdAt: performance.now(),
+          startX: px,
+          startY: py,
           origCam,
           lastRecFrame: -999
         };
@@ -7526,8 +7609,18 @@ class MotionFlowApp {
         pointers.set(e.pointerId, { x: px, y: py });
       }
       if (!gesture || gesture.mode === 'wait_all_lift') return;
-      if (this.viewport3D?.enabled && (gesture.dragStarted || gesture.mode === 'cam_pinch_pan')) {
-        this.renderer?.reveal3DOriginAndCamBadges?.(true);
+
+      if (gesture.mode === 'origin_badge_hit' || gesture.mode === 'render_cam_hit') {
+        if (pointers.size !== 1) return;
+        const dist = Math.hypot(px - gesture.startX, py - gesture.startY);
+        if (dist <= 8) return;
+        gesture.mode = 'cam_orbit';
+        gesture.dragStarted = true;
+        this.renderer?.hide3DOriginAndCamBadges?.();
+        if (!gesture.isSceneView && !gesture.staged3DOnly && !gesture.undoPushed) {
+          this.pushUndo();
+          gesture.undoPushed = true;
+        }
       }
 
       if (gesture.mode === 'chroma_pick') {
@@ -7540,17 +7633,29 @@ class MotionFlowApp {
         const curDist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
         const curMidX = (pts[0].x + pts[1].x) / 2;
         const curMidY = (pts[0].y + pts[1].y) / 2;
-        const { origCam, startDist, startMidX, startMidY, sx, sy, camDist, staged3DOnly, isSceneView } = gesture;
-        const nextZoom = this._roundUnboundedZoom((origCam.zoom || 1) * (curDist / startDist));
-        const depthRatio = Math.max(0.28, Math.abs((camDist || 1000) - (origCam.z || 0)) / Math.max(1, camDist || 1000));
-        const panScaleX = depthRatio / (this._safePositiveZoom(nextZoom) * sx);
-        const panScaleY = depthRatio / (this._safePositiveZoom(nextZoom) * sy);
+        const { origCam, sx, sy, staged3DOnly, isSceneView } = gesture;
+        const rawZoom = gesture.curZoom * (curDist / Math.max(12, gesture.prevDist || gesture.startDist));
+        const nextZoom = isSceneView
+          ? this._roundUnboundedZoom(Math.max(0.06, Math.min(24, rawZoom)))
+          : this._roundUnboundedZoom(rawZoom);
+        const stepZoom = this._safePositiveZoom((gesture.curZoom + nextZoom) * 0.5);
+        const stepDx = curMidX - (gesture.prevMidX ?? gesture.startMidX);
+        const stepDy = curMidY - (gesture.prevMidY ?? gesture.startMidY);
+        const panScaleX = 1 / (stepZoom * sx);
+        const panScaleY = 1 / (stepZoom * sy);
         const rotM = gesture.origRotMat || (gesture.origRotMat = this._buildCamRotMat(origCam.rotX || 0, origCam.rotY || 0, origCam.rotZ || 0));
-        const vx = (curMidX - startMidX) * panScaleX;
-        const vy = -(curMidY - startMidY) * panScaleY;
-        const nextX = Number(((origCam.x || 0) - (rotM[0] * vx + rotM[1] * vy)).toFixed(1));
-        const nextY = Number(((origCam.y || 0) + (rotM[4] * vx + rotM[5] * vy)).toFixed(1));
-        const nextZ = Number(((origCam.z || 0) - (rotM[8] * vx + rotM[9] * vy)).toFixed(1));
+        const vx = stepDx * panScaleX;
+        const vy = -stepDy * panScaleY;
+        gesture.curX = Number((gesture.curX - (rotM[0] * vx + rotM[1] * vy)).toFixed(1));
+        gesture.curY = Number((gesture.curY + (rotM[4] * vx + rotM[5] * vy)).toFixed(1));
+        gesture.curZ = Number((gesture.curZ - (rotM[8] * vx + rotM[9] * vy)).toFixed(1));
+        gesture.curZoom = nextZoom;
+        gesture.prevDist = curDist;
+        gesture.prevMidX = curMidX;
+        gesture.prevMidY = curMidY;
+        const nextX = gesture.curX;
+        const nextY = gesture.curY;
+        const nextZ = gesture.curZ;
         if (isSceneView) {
           this.viewport3D.sceneCam.zoom = nextZoom;
           this.viewport3D.sceneCam.x = nextX;
@@ -7578,22 +7683,24 @@ class MotionFlowApp {
 
       if (gesture.mode === 'cam_orbit') {
         if (pointers.size !== 1) return;
-        const dx = px - gesture.startX;
-        const dy = py - gesture.startY;
-        const dist = Math.hypot(dx, dy);
-        const elapsedMs = performance.now() - (gesture.createdAt || 0);
-        if (!gesture.dragStarted && dist < 12 && elapsedMs < 45) return;
+        const dist = Math.hypot(px - gesture.startX, py - gesture.startY);
         if (!gesture.dragStarted && dist < 4) return;
         if (!gesture.dragStarted) {
           gesture.dragStarted = true;
+          gesture.orbitAnchorX = px;
+          gesture.orbitAnchorY = py;
+          this.renderer?.hide3DOriginAndCamBadges?.();
           if (!gesture.isSceneView && !gesture.staged3DOnly && !gesture.undoPushed) {
             this.pushUndo();
             gesture.undoPushed = true;
           }
         }
+        const dx = px - (gesture.orbitAnchorX ?? gesture.startX);
+        const dy = py - (gesture.orbitAnchorY ?? gesture.startY);
+        const degPerPx = 180 / Math.max(260, Math.min(rect.width, rect.height) * 0.85);
         const axisLock = this.viewport3D?.axisLock || 'free';
-        const nextRY = axisLock === 'x' ? (gesture.origCam.rotY || 0) : Number(((gesture.origCam.rotY || 0) + dx * 0.42).toFixed(1));
-        const nextRX = axisLock === 'y' ? (gesture.origCam.rotX || 0) : Number(((gesture.origCam.rotX || 0) + dy * 0.42).toFixed(1));
+        const nextRY = axisLock === 'x' ? (gesture.origCam.rotY || 0) : Number(((gesture.origCam.rotY || 0) + dx * degPerPx).toFixed(1));
+        const nextRX = axisLock === 'y' ? (gesture.origCam.rotX || 0) : Number(((gesture.origCam.rotX || 0) + dy * degPerPx).toFixed(1));
         if (gesture.isSceneView) {
           this.viewport3D.sceneCam.rotY = nextRY;
           this.viewport3D.sceneCam.rotX = nextRX;
@@ -7634,6 +7741,7 @@ class MotionFlowApp {
         if (!gesture.dragStarted) {
           if (distFromStart < 4) return;
           gesture.dragStarted = true;
+          this.renderer?.hide3DOriginAndCamBadges?.();
           if (!gesture.isSceneView && !gesture.staged3DOnly && !gesture.undoPushed) {
             this.pushUndo();
             gesture.undoPushed = true;
@@ -7914,7 +8022,7 @@ class MotionFlowApp {
     overlay.addEventListener('wheel', (e) => {
       if (!this.viewport3D?.enabled) return;
       e.preventDefault();
-      this.renderer?.reveal3DOriginAndCamBadges?.(false);
+      this.renderer?.hide3DOriginAndCamBadges?.();
       const isSceneView = this.viewport3D.viewMode === 'scene';
       const cur = isSceneView
         ? (this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam()))
@@ -7937,10 +8045,8 @@ class MotionFlowApp {
         return;
       }
 
-      const camDist = this._get3DCameraBaseDistance();
-      const depthScale = Math.max(0.28, Math.abs(camDist - (curGoal.z || 0)) / Math.max(1, camDist));
       const zoomScale = 1 / this._safePositiveZoom(curGoal.zoom);
-      const dollyStep = e.deltaY * 0.9 * depthScale * zoomScale;
+      const dollyStep = e.deltaY * 0.9 * zoomScale;
       if (isSceneView) {
         const rotM = this._buildCamRotMat(cur.rotX || 0, cur.rotY || 0, cur.rotZ || 0);
         this._scheduleSmoothCameraMotion({
@@ -7975,9 +8081,6 @@ class MotionFlowApp {
         return;
       }
       if (pointers.size === 0) {
-        if (this.viewport3D?.enabled) {
-          this.renderer?.reveal3DOriginAndCamBadges?.(false);
-        }
         const hadSnapGuides = Boolean(this.renderer.previewSnapGuides?.snapX || this.renderer.previewSnapGuides?.snapY);
         this.renderer.setPreviewSnapGuides(null);
         if (!gesture && hadSnapGuides) {
@@ -7986,6 +8089,15 @@ class MotionFlowApp {
         if (gesture) {
           const g = gesture;
           gesture = null;
+          if (g.mode === 'origin_badge_hit' || g.mode === 'render_cam_hit') {
+            if (g.mode === 'origin_badge_hit') {
+              this.renderer?.toggle3DOriginBadge?.();
+            } else {
+              this.renderer?.toggle3DRenderCamBadge?.();
+            }
+            this.renderPreview();
+            return;
+          }
           if (g.mode && g.mode.startsWith('triad_')) {
             this.renderer.setActiveTriadMode(null);
             const rect = overlay.getBoundingClientRect();
@@ -8093,6 +8205,14 @@ class MotionFlowApp {
   bindNativeBridgeCallbacks() {
     window.__mfNative = {
       getPixabayApiKey: () => window.AndroidBridge?.getPixabayApiKey?.() || '',
+      onViewportResized: () => {
+        this._lastNativeViewportSig = '';
+        this._clampPreviewSplitHeight?.();
+        this.renderer?.markPreviewLayoutDirty?.();
+        this.renderer?.syncCanvasDimensions?.(this.project);
+        this.syncNativePreviewViewport(true);
+        this.renderPreview();
+      },
       handleBack: () => {
         if (this.chromaPickerState?.active) {
           this.stopChromaColorPicker(true);
@@ -10282,9 +10402,38 @@ class MotionFlowApp {
     });
     document.getElementById('btnFullviewPlayPause')?.addEventListener('click', () => {
       this.togglePlay();
+      if (this.isPreviewFullview) this._showFullviewControls(true);
     });
+    const fvSeekEl = document.getElementById('rangeFullviewSeek');
+    if (fvSeekEl) {
+      fvSeekEl.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+        this._isFullviewSeeking = true;
+        this._showFullviewControls(false);
+      });
+      fvSeekEl.addEventListener('input', (e) => {
+        this._isFullviewSeeking = true;
+        if (this.isPlaying) this.pause();
+        const targetF = Number(e.target.value) || 0;
+        this.seekToFrame(targetF);
+        this._showFullviewControls(false);
+      });
+      const endFvSeek = () => {
+        this._isFullviewSeeking = false;
+        if (this.isPreviewFullview) this._showFullviewControls(true);
+      };
+      fvSeekEl.addEventListener('change', endFvSeek);
+      fvSeekEl.addEventListener('pointerup', endFvSeek);
+      fvSeekEl.addEventListener('pointercancel', endFvSeek);
+    }
+    document.getElementById('previewStage')?.addEventListener('pointerdown', (e) => {
+      if (!this.isPreviewFullview) return;
+      if (e.target?.closest?.('#fullviewOverlayBar')) return;
+      this._showFullviewControls(true);
+    }, { capture: true });
     this.initPreviewTimelineResizer();
     const syncViewportOnLayout = () => {
+      this._lastNativeViewportSig = '';
       this._clampPreviewSplitHeight?.();
       this.timelineView.redrawRulerOnly();
       this.renderer?.markPreviewLayoutDirty?.();
@@ -10294,11 +10443,16 @@ class MotionFlowApp {
     };
     window.addEventListener('resize', syncViewportOnLayout);
     try {
-      screen.orientation?.addEventListener?.('change', () => setTimeout(syncViewportOnLayout, 60));
+      window.visualViewport?.addEventListener?.('resize', syncViewportOnLayout);
+      screen.orientation?.addEventListener?.('change', () => {
+        setTimeout(syncViewportOnLayout, 40);
+        setTimeout(syncViewportOnLayout, 180);
+      });
     } catch {}
     const stageElForObs = document.getElementById('previewStage');
     if (stageElForObs && typeof ResizeObserver !== 'undefined') {
       this._previewStageResizeObs = new ResizeObserver(() => {
+        this._lastNativeViewportSig = '';
         this.renderer?.markPreviewLayoutDirty?.();
         this.renderer?.syncCanvasDimensions(this.project);
         this.syncNativePreviewViewport(true);

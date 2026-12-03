@@ -354,6 +354,12 @@ export class RendererEngine {
     this._badge3DFadeTimeout = 0;
     this._badge3DFadeRaf = 0;
     this._badge3DNowMs = null;
+    this._originBadgeVisible = false;
+    this._renderCamBadgeVisible = false;
+    this.lastOriginHit = null;
+    this.lastRenderCamHit = null;
+    this._charGlyphCache = new Map();
+    this._charAtlasCache = new Map();
   }
 
   ensurePreviewCompositor() {
@@ -493,15 +499,18 @@ export class RendererEngine {
     if (uploadedTokens && uploadedTokens.get(texKey) === tokStr) {
       return;
     }
-    if (throttleWhilePlaying && uploadedTokens && uploadedTokens.has(texKey)) {
+    const minIntervalMs = typeof throttleWhilePlaying === 'number'
+      ? Math.max(0, throttleWhilePlaying)
+      : (throttleWhilePlaying ? 85 : 0);
+    if (minIntervalMs > 0 && uploadedTokens && uploadedTokens.has(texKey)) {
       if (!this._lastNativeUploadMs) this._lastNativeUploadMs = new Map();
       const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const prevMs = this._lastNativeUploadMs.get(texKey) || 0;
-      if (nowMs - prevMs < 85) {
+      if (nowMs - prevMs < minIntervalMs) {
         return;
       }
       this._lastNativeUploadMs.set(texKey, nowMs);
-    } else if (throttleWhilePlaying) {
+    } else if (minIntervalMs > 0) {
       if (!this._lastNativeUploadMs) this._lastNativeUploadMs = new Map();
       this._lastNativeUploadMs.set(texKey, typeof performance !== 'undefined' ? performance.now() : Date.now());
     }
@@ -847,9 +856,6 @@ export class RendererEngine {
 
     const fps = Math.max(1, project.fps || 30);
     const camEnabled = !isFlat2DPreview && (Boolean(project.camera?.enabled) || (allowPending && Boolean(this.viewport3D?.enabled)));
-    if (allowPending && this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') {
-      return empty;
-    }
     for (let i = 0; i < project.layers.length; i++) {
       const l = project.layers[i];
       if (!l || !l.visible || frame < l.startFrame || frame > l.endFrame) continue;
@@ -864,32 +870,52 @@ export class RendererEngine {
     const fovRad = (45 * Math.PI) / 180;
     const aspect = project.width / Math.max(1, project.height);
     const camDist = (project.height / 2) / Math.tan(fovRad / 2);
+    const isSceneView = camEnabled && allowPending && Boolean(this.viewport3D?.enabled) && this.viewport3D?.viewMode === 'scene';
     const baseCam = camEnabled ? this.resolveEffectiveCamera(project, frame, isFlat2DPreview, allowPending) : null;
     const effZoom = Math.max(MIN_UNBOUNDED_ZOOM, baseCam?.zoom || 1);
+    const baseEyeDist = isSceneView ? (camDist / effZoom) : camDist;
     const farPlane = Math.max(
-      (camDist * 240) / effZoom,
-      (camDist + Math.abs(baseCam?.z || 0)) * 32 + 240000,
-      1e8
+      baseEyeDist * 30,
+      (camDist * 80) / Math.min(1, effZoom),
+      (camDist + Math.abs(baseCam?.z || 0)) * 20 + 60000,
+      180000
     );
-    const nearPlane = Math.max(0.5, Math.min(4, camDist * 0.002));
-    const projMat = isFlat2DPreview
+    const nearPlane = isSceneView
+      ? Math.max(8, Math.min(camDist, baseEyeDist) * 0.025)
+      : Math.max(12, camDist * 0.035);
+    const baseProjMat = isFlat2DPreview
       ? Mat4.ortho(-project.width / 2, project.width / 2, -project.height / 2, project.height / 2, -5000, 5000)
       : Mat4.perspective(fovRad, aspect, nearPlane, farPlane);
 
-    const buildViewMat = (sampleFrame) => {
+    const applyOpticalZoom = (pm, zVal) => {
+      if (isSceneView) return pm;
+      const z = Math.max(MIN_UNBOUNDED_ZOOM, zVal || 1);
+      if (Math.abs(z - 1) <= 1e-6) return pm;
+      const out = new Float32Array(pm);
+      out[0] *= z;
+      out[5] *= z;
+      return out;
+    };
+
+    const buildViewAndProj = (sampleFrame) => {
       let vm = Mat4.identity();
-      if (!isFlat2DPreview) {
-        vm = Mat4.translate(vm, 0, 0, -camDist);
-      }
+      let camZoom = 1;
+      let resolvedCam = null;
       if (camEnabled) {
-        const cam = this.resolveEffectiveCamera(project, sampleFrame, isFlat2DPreview, allowPending);
-        vm = Mat4.scale(vm, cam.zoom, cam.zoom, 1);
-        vm = Mat4.rotateZ(vm, (-cam.rotZ * Math.PI) / 180);
-        vm = Mat4.rotateX(vm, (cam.rotX * Math.PI) / 180);
-        vm = Mat4.rotateY(vm, (cam.rotY * Math.PI) / 180);
-        vm = Mat4.translate(vm, -cam.x, cam.y, -cam.z);
+        resolvedCam = this.resolveEffectiveCamera(project, sampleFrame, isFlat2DPreview, allowPending);
+        camZoom = Math.max(MIN_UNBOUNDED_ZOOM, resolvedCam.zoom || 1);
       }
-      return vm;
+      if (!isFlat2DPreview) {
+        const curEyeDist = isSceneView ? (camDist / camZoom) : camDist;
+        vm = Mat4.translate(vm, 0, 0, -curEyeDist);
+      }
+      if (resolvedCam) {
+        vm = Mat4.rotateZ(vm, (-resolvedCam.rotZ * Math.PI) / 180);
+        vm = Mat4.rotateX(vm, (resolvedCam.rotX * Math.PI) / 180);
+        vm = Mat4.rotateY(vm, (resolvedCam.rotY * Math.PI) / 180);
+        vm = Mat4.translate(vm, -resolvedCam.x, resolvedCam.y, -resolvedCam.z);
+      }
+      return { viewMat: vm, projMat: applyOpticalZoom(baseProjMat, camZoom) };
     };
 
     const extractFileName = (item, useProxy = false) => {
@@ -945,7 +971,9 @@ export class RendererEngine {
     const lutUploads = [];
     const seenLutKeys = new Set();
 
-    const buildSerializedLayer = (layer, subFrame, masterAlpha, viewMat, allowMotionSubPasses) => {
+    const useDepth = Boolean(!isFlat2DPreview && (camEnabled || this.hasAny3DContentAtFrame(project, frame, allowPending)));
+
+    const buildSerializedLayer = (layer, subFrame, masterAlpha, viewMat, projMat, allowMotionSubPasses) => {
       if (!layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera') return null;
       if (subFrame < layer.startFrame || subFrame > layer.endFrame) return null;
 
@@ -997,8 +1025,13 @@ export class RendererEngine {
       let resolvedFileName = (layer.type === 'video' && mediaSrc?.fileName) ? mediaSrc.fileName : fileName;
       let resolvedIsProxy = Boolean(layer.type === 'video' && mediaSrc?.isProxy);
       let resolvedMediaId = mediaItem?.id || '';
+      const crop = layer.crop || {};
+      const mask = layer.mask || {};
+      const maskSpec = MASK_PRESET_BY_ID.get(mask.type);
+      const maskShaderType = maskSpec ? maskSpec.shaderType : 0;
 
       let envParticles = null;
+      let isCharAtlas = false;
       if (isAdjustment) {
         nativeType = 'adjustment';
         texW = Math.max(16, project.width || 1280);
@@ -1036,13 +1069,32 @@ export class RendererEngine {
         }));
         if (envParticles.length === 0) return null;
       } else if (layer.type === 'text' || layer.type === 'shape') {
-        const drawable = this.resolveProcessedDrawable(layer, subFrame, fps, mediaMap, false);
-        if (!drawable || !drawable.el) return null;
-        nativeType = 'uploaded';
-        texKey = layer.id;
-        texW = Math.max(16, drawable.w || layer.width || 256);
-        texH = Math.max(16, drawable.h || layer.height || 128);
-        this._encodeDrawableForNative(texKey, drawable.el, drawable.token ?? 1, uploadedTokens, textureUploads, isPlaying && !isDirectExport);
+        let handledCharAtlas = false;
+        const hasCropBox = (Number(crop.left) || 0) > 0.001 || (Number(crop.right) || 0) > 0.001 || (Number(crop.top) || 0) > 0.001 || (Number(crop.bottom) || 0) > 0.001;
+        if (layer.type === 'text' && layer.textProps && layer.textAnimUnit === 'char' && maskShaderType === 0 && !hasCropBox && !layer.motionBlur?.enabled) {
+          const pose = computePoseMvpAlpha(subFrame, 1.0);
+          const atlasRes = this._buildCharTextNativeAtlas(layer, subFrame, project, viewMat, projMat, isFlat2DPreview, pose, isDirectExport);
+          if (atlasRes && atlasRes.particles.length > 0) {
+            nativeType = 'uploaded';
+            texKey = `${layer.id}__charatlas`;
+            texW = atlasRes.atlasCanvas.width;
+            texH = atlasRes.atlasCanvas.height;
+            this._encodeDrawableForNative(texKey, atlasRes.atlasCanvas, atlasRes.token, uploadedTokens, textureUploads, false);
+            envParticles = atlasRes.particles;
+            handledCharAtlas = true;
+            isCharAtlas = true;
+          }
+        }
+        if (!handledCharAtlas) {
+          const drawable = this.resolveProcessedDrawable(layer, subFrame, fps, mediaMap, false);
+          if (!drawable || !drawable.el) return null;
+          nativeType = 'uploaded';
+          texKey = layer.id;
+          texW = Math.max(16, drawable.w || layer.width || 256);
+          texH = Math.max(16, drawable.h || layer.height || 128);
+          const isCharTextFallback = layer.type === 'text' && layer.textAnimUnit === 'char';
+          this._encodeDrawableForNative(texKey, drawable.el, drawable.token ?? 1, uploadedTokens, textureUploads, isCharTextFallback ? 0 : (isPlaying && !isDirectExport));
+        }
       } else if (layer.type === 'image') {
         const isDirectFile = Boolean(mediaItem && !mediaItem.isGif && fileName && !String(mediaItem.url || '').startsWith('data:'));
         if (!isDirectFile || (isAutoBg && !fullNative)) {
@@ -1103,7 +1155,7 @@ export class RendererEngine {
       const mbStrength = kfMb > 0.5
         ? Math.max(0.1, Math.min(1.5, kfMb / 100))
         : Math.max(0.1, Math.min(1.5, Number(layerMb.strength) || 0.7));
-      const layerMbActive = fullNative && !isAdjustment && allowMotionSubPasses &&
+      const layerMbActive = !isCharAtlas && fullNative && !isAdjustment && allowMotionSubPasses &&
         !(isPlaying && this.previewQuality === 'low') &&
         mbEnabled &&
         this.hasLayerMotionVelocity(layer, frame, project.width, project.height, allowPending);
@@ -1134,10 +1186,14 @@ export class RendererEngine {
       const keyRgb = this.hexToRgb01(fx.chromaColor || '#00FF00');
       const outRgb = this.hexToRgb01(fx.outlineColor || '#FFFFFF');
       const chromaOn = !isAdjustment && !isAutoBg && fx.removeBgMode !== 'none' && (fx.removeBgMode === 'chroma' || Boolean(fx.chromaEnabled));
-      const crop = layer.crop || {};
-      const mask = layer.mask || {};
-      const maskSpec = MASK_PRESET_BY_ID.get(mask.type);
-      const maskShaderType = maskSpec ? maskSpec.shaderType : 0;
+      const wx = mainPose.tf.x + mainPose.trState.dx + (mainPose.pTf ? mainPose.pTf.x : 0);
+      const wyGl = -(mainPose.tf.y + mainPose.trState.dy + (mainPose.pTf ? mainPose.pTf.y : 0));
+      const wz = (mainPose.tf.z || 0) + (mainPose.pTf ? (mainPose.pTf.z || 0) : 0);
+      const eyeZ = viewMat[2] * wx + viewMat[6] * wyGl + viewMat[10] * wz + viewMat[14];
+      const hasSoftCutout = chromaOn || isAutoBg || maskShaderType > 0 || (layer.type === 'text') || (layer.type === 'environment') || (layer.type === 'image' && !_isKnownOpaqueMediaLayer(layer, mediaItem));
+      const depthBucket = isAdjustment
+        ? 0
+        : (((layer.blendMode || 'normal') === 'normal' && mainPose.alpha >= 0.98 && !hasSoftCutout && !(subPasses && subPasses.length > 1) && !(envParticles && envParticles.length > 0)) ? 1 : 2);
       const timeSec = layer.type === 'video' ? this._computeVideoTargetTime(layer, subFrame, fps, null, mediaItem) : 0;
       const stab = (!isAdjustment && fullNative) ? getStabilizerAtFrame(layer, subFrame, fps) : { dx: 0, dy: 0, rot: 0, shearX: 0, cropScale: 1 };
 
@@ -1251,20 +1307,22 @@ export class RendererEngine {
         ...(hslFlat ? { hsl: hslFlat } : {}),
         ...(colorTint ? { colorTint } : {}),
         ...(subPasses && subPasses.length > 1 ? { subPasses } : {}),
-        ...(envParticles && envParticles.length > 0 ? { particles: envParticles } : {})
+        ...(envParticles && envParticles.length > 0 ? { particles: envParticles } : {}),
+        _eyeZ: eyeZ,
+        _depthBucket: depthBucket
       };
     };
 
     for (let s = samples - 1; s >= 0; s--) {
       const subFrame = samples === 1 ? frame : frame - (s / samples) * 0.65;
       const masterAlpha = samples === 1 ? 1.0 : (s === 0 ? 0.85 : 0.22);
-      const viewMat = buildViewMat(subFrame);
+      const { viewMat, projMat } = buildViewAndProj(subFrame);
       let stoppedEarly = false;
       if (samples === 1 && framePlan) {
         const vis = framePlan.visibleIndices;
         for (let vi = vis.length - 1; vi >= 0; vi--) {
           const layer = project.layers[vis[vi]];
-          const entry = buildSerializedLayer(layer, subFrame, masterAlpha, viewMat, true);
+          const entry = buildSerializedLayer(layer, subFrame, masterAlpha, viewMat, projMat, true);
           if (entry === 'STOP') {
             stoppedEarly = true;
             break;
@@ -1278,7 +1336,7 @@ export class RendererEngine {
         for (let i = project.layers.length - 1; i >= 0; i--) {
           const layer = project.layers[i];
           if (layer.type === 'adjustment' && s > 0) continue;
-          const entry = buildSerializedLayer(layer, subFrame, masterAlpha, viewMat, samples === 1);
+          const entry = buildSerializedLayer(layer, subFrame, masterAlpha, viewMat, projMat, samples === 1);
           if (entry === 'STOP') {
             stoppedEarly = true;
             break;
@@ -1290,6 +1348,52 @@ export class RendererEngine {
         }
       }
       if (stoppedEarly) break;
+    }
+
+    if (useDepth && nativeLayers.length > 1 && samples === 1) {
+      const reordered = [];
+      let seg = [];
+      const flushSeg = () => {
+        if (seg.length <= 1) {
+          for (const e of seg) reordered.push(e);
+        } else {
+          const opaques = [];
+          const sortedCutouts = [];
+          for (let i = 0; i < seg.length; i++) {
+            const e = seg[i];
+            e._origIdx = i;
+            if (e._depthBucket === 1) opaques.push(e);
+            else sortedCutouts.push(e);
+          }
+          sortedCutouts.sort((a, b) => (a._eyeZ - b._eyeZ) || (a._origIdx - b._origIdx));
+          for (const e of opaques) reordered.push(e);
+          for (const e of sortedCutouts) reordered.push(e);
+        }
+        seg = [];
+      };
+      for (let i = 0; i < nativeLayers.length; i++) {
+        const e = nativeLayers[i];
+        if (e.type === 'adjustment') {
+          flushSeg();
+          reordered.push(e);
+        } else {
+          seg.push(e);
+        }
+      }
+      flushSeg();
+      nativeLayers.length = 0;
+      for (const e of reordered) {
+        delete e._eyeZ;
+        delete e._depthBucket;
+        delete e._origIdx;
+        nativeLayers.push(e);
+      }
+    } else {
+      for (const e of nativeLayers) {
+        delete e._eyeZ;
+        delete e._depthBucket;
+        delete e._origIdx;
+      }
     }
 
     let bgLayer = null;
@@ -1467,6 +1571,7 @@ export class RendererEngine {
         grad1: project.backgroundGradient?.[1] || '#1E1B4B',
         ...(bgLayer ? { bgLayer } : {}),
         isPlaying: Boolean(isPlaying),
+        useDepth,
         proxyActive: Boolean(proxyDecision.useProxy),
         concurrentItems: proxyDecision.concurrentItems,
         proxyThreshold: proxyDecision.threshold,
@@ -1810,23 +1915,32 @@ export class RendererEngine {
           break;
         }
 
+        const isSceneView = baseCamEnabled && Boolean(this.viewport3D?.enabled) && this.viewport3D?.viewMode === 'scene';
         const baseCam = baseCamEnabled ? this.resolveEffectiveCamera(project, f, baseFlat2D, true) : null;
         const effZoom = Math.max(MIN_UNBOUNDED_ZOOM, baseCam?.zoom || 1);
+        const curEyeDist = isSceneView ? (camDist / effZoom) : camDist;
         const farPlane = Math.max(
-          (camDist * 240) / effZoom,
-          (camDist + Math.abs(baseCam?.z || 0)) * 32 + 240000,
-          1e8
+          curEyeDist * 30,
+          (camDist * 80) / Math.min(1, effZoom),
+          (camDist + Math.abs(baseCam?.z || 0)) * 20 + 60000,
+          180000
         );
+        const frameNearPlane = isSceneView
+          ? Math.max(8, Math.min(camDist, curEyeDist) * 0.025)
+          : Math.max(12, camDist * 0.035);
         const projMat = baseFlat2D
           ? Mat4.ortho(-project.width / 2, project.width / 2, -project.height / 2, project.height / 2, -5000, 5000)
-          : Mat4.perspective(fovRad, aspect, nearPlane, farPlane);
+          : Mat4.perspective(fovRad, aspect, frameNearPlane, farPlane);
+        if (!baseFlat2D && baseCamEnabled && baseCam && !isSceneView && Math.abs(effZoom - 1) > 1e-6) {
+          projMat[0] *= effZoom;
+          projMat[5] *= effZoom;
+        }
 
         let viewMat = Mat4.identity();
         if (!baseFlat2D) {
-          viewMat = Mat4.translate(viewMat, 0, 0, -camDist);
+          viewMat = Mat4.translate(viewMat, 0, 0, -curEyeDist);
         }
         if (baseCamEnabled && baseCam) {
-          viewMat = Mat4.scale(viewMat, baseCam.zoom, baseCam.zoom, 1);
           viewMat = Mat4.rotateZ(viewMat, (-baseCam.rotZ * Math.PI) / 180);
           viewMat = Mat4.rotateX(viewMat, (baseCam.rotX * Math.PI) / 180);
           viewMat = Mat4.rotateY(viewMat, (baseCam.rotY * Math.PI) / 180);
@@ -1991,58 +2105,45 @@ export class RendererEngine {
 
   get3DBadgeAlpha(nowMs = null) {
     if (!this.viewport3D?.enabled || this.isPlaybackActive) return 0;
-    if (this._badge3DActiveHold) return 1;
-    if (!this._badge3DRevealAtMs || this._badge3DRevealAtMs <= 0) return 0;
-    const now = (nowMs !== null && Number.isFinite(nowMs)) ? nowMs : this._now3DBadgeMs();
-    const elapsed = Math.max(0, now - this._badge3DRevealAtMs);
-    if (elapsed >= 2000) return 0;
-    if (elapsed <= 1400) return 1;
-    const t = Math.max(0, Math.min(1, (elapsed - 1400) / 600));
-    return (1 - t) * (1 - t);
+    return (this._originBadgeVisible || this._renderCamBadgeVisible) ? 1 : 0;
   }
 
   _schedule3DBadgeFadeTick() {
     this._clear3DBadgeTimers();
-    if (!this.viewport3D?.enabled || this.isPlaybackActive || this._badge3DActiveHold) return;
-    if (typeof window === 'undefined' || typeof requestAnimationFrame !== 'function') return;
+  }
 
-    const repaintOverlay = () => {
-      const a = this._lastRenderArgs;
-      if (!a || !this.overlay) return;
-      try {
-        this.drawOverlay(a.project, a.frame, a.selectedLayerId);
-      } catch {}
-    };
+  toggle3DOriginBadge(force = null) {
+    if (!this.viewport3D?.enabled) {
+      this._originBadgeVisible = false;
+      return false;
+    }
+    this._originBadgeVisible = (force === null) ? !this._originBadgeVisible : Boolean(force);
+    return this._originBadgeVisible;
+  }
 
-    const runFadeRaf = () => {
-      this._badge3DFadeRaf = 0;
-      if (!this.viewport3D?.enabled || this.isPlaybackActive || this._badge3DActiveHold) return;
-      const alpha = this.get3DBadgeAlpha();
-      repaintOverlay();
-      if (alpha > 0.01) {
-        this._badge3DFadeRaf = requestAnimationFrame(runFadeRaf);
-      }
-    };
+  toggle3DRenderCamBadge(force = null) {
+    if (!this.viewport3D?.enabled) {
+      this._renderCamBadgeVisible = false;
+      return false;
+    }
+    this._renderCamBadgeVisible = (force === null) ? !this._renderCamBadgeVisible : Boolean(force);
+    return this._renderCamBadgeVisible;
+  }
 
-    const timer = setTimeout(() => {
-      this._badge3DFadeTimeout = 0;
-      if (!this.viewport3D?.enabled || this.isPlaybackActive || this._badge3DActiveHold) return;
-      runFadeRaf();
-    }, 1400);
-    if (timer && typeof timer.unref === 'function') timer.unref();
-    this._badge3DFadeTimeout = timer;
+  hide3DOriginAndCamBadges() {
+    const wasVisible = this._originBadgeVisible || this._renderCamBadgeVisible;
+    this._originBadgeVisible = false;
+    this._renderCamBadgeVisible = false;
+    this._badge3DRevealAtMs = 0;
+    this._badge3DActiveHold = false;
+    this._clear3DBadgeTimers();
+    return wasVisible;
   }
 
   reveal3DOriginAndCamBadges(hold = null) {
-    if (!this.viewport3D?.enabled) return;
-    this._badge3DRevealAtMs = this._now3DBadgeMs();
-    if (hold !== null) {
-      this._badge3DActiveHold = Boolean(hold);
-    }
-    if (this._badge3DActiveHold) {
-      this._clear3DBadgeTimers();
-    } else {
-      this._schedule3DBadgeFadeTick();
+    // Labels appear only when directly clicked; zooming/panning/opening never auto-reveals them.
+    if (!this.viewport3D?.enabled) {
+      this.hide3DOriginAndCamBadges();
     }
   }
 
@@ -2052,12 +2153,8 @@ export class RendererEngine {
     this.viewport3D = state || { enabled: false, tool: 'move', viewMode: 'camera', axisLock: 'free', sceneCam: null };
     const nextEnabled = Boolean(this.viewport3D?.enabled);
     const nextViewMode = this.viewport3D?.viewMode || 'camera';
-    if (!nextEnabled) {
-      this._clear3DBadgeTimers();
-      this._badge3DRevealAtMs = 0;
-      this._badge3DActiveHold = false;
-    } else if (!prevEnabled || prevViewMode !== nextViewMode || this.viewport3D.revealBadges) {
-      this.reveal3DOriginAndCamBadges(false);
+    if (!nextEnabled || !prevEnabled || prevViewMode !== nextViewMode) {
+      this.hide3DOriginAndCamBadges();
     }
   }
 
@@ -2404,6 +2501,7 @@ export class RendererEngine {
       uniform sampler2D uTex;
       uniform float uAlpha;
       uniform float uPremul;
+      uniform float uDepthDiscard;
       uniform float uExtrudeMode;
       uniform vec4 uSideColor;
       uniform float uSliceShade;
@@ -2865,7 +2963,7 @@ export class RendererEngine {
         }
 
         float outAlpha = c.a * uAlpha;
-        if (uExtrudeMode > 0.5 && outAlpha < 0.03) {
+        if ((uExtrudeMode > 0.5 || uDepthDiscard > 0.5) && outAlpha < 0.03) {
           discard;
         }
         if (uPremul > 0.5) {
@@ -2970,6 +3068,7 @@ export class RendererEngine {
       uSliceShade: gl.getUniformLocation(prog, 'uSliceShade'),
       uAlpha: gl.getUniformLocation(prog, 'uAlpha'),
       uPremul: gl.getUniformLocation(prog, 'uPremul'),
+      uDepthDiscard: gl.getUniformLocation(prog, 'uDepthDiscard'),
       uBright: gl.getUniformLocation(prog, 'uBright'),
       uContrast: gl.getUniformLocation(prog, 'uContrast'),
       uSat: gl.getUniformLocation(prog, 'uSat'),
@@ -3475,12 +3574,19 @@ export class RendererEngine {
       } catch {}
     }
 
-    if (!this._previewLayoutDirty && this._cachedStageW > 16 && this._cachedStageH > 16 && this.overlay.width > 0) {
+    const curClientW = stage?.clientWidth || 0;
+    const curClientH = stage?.clientHeight || 0;
+    if (
+      !this._previewLayoutDirty &&
+      this._cachedStageW > 16 &&
+      this._cachedStageH > 16 &&
+      this.overlay.width > 0 &&
+      (curClientW <= 0 || curClientW === this._cachedStageW) &&
+      (curClientH <= 0 || curClientH === this._cachedStageH)
+    ) {
       return;
     }
 
-    const curClientW = stage?.clientWidth || 0;
-    const curClientH = stage?.clientHeight || 0;
     const stageRect = (curClientW <= 0 || curClientH <= 0) ? stage?.getBoundingClientRect?.() : null;
     const stageW = (curClientW > 0 ? curClientW : stageRect?.width) || 0;
     const stageH = (curClientH > 0 ? curClientH : stageRect?.height) || 0;
@@ -4392,6 +4498,377 @@ export class RendererEngine {
     }
   }
 
+  _getGlyphMeasureCtx() {
+    if (!this._glyphMeasureCtx) {
+      const c = document.createElement('canvas');
+      c.width = 16;
+      c.height = 16;
+      this._glyphMeasureCtx = c.getContext('2d');
+    }
+    return this._glyphMeasureCtx;
+  }
+
+  _computeCharTextLayoutAndSprites(
+    layer,
+    resolvedTp,
+    resolvedTextColor,
+    lines,
+    w,
+    h,
+    fontSpec,
+    xOffset,
+    startY,
+    lineHeight,
+    letterSpacing,
+    wordSpacing,
+    curveDeg,
+    needSprites = true
+  ) {
+    const tp = resolvedTp || {};
+    const fontSize = Math.max(8, Number(tp.fontSize) || 64);
+    const strokeActive = (tp.outlineEnabled !== false) && (Number(tp.strokeWidth) || 0) > 0;
+    const strokeW = strokeActive ? (Number(tp.strokeWidth) || 0) : 0;
+    const strokeCol = tp.strokeColor || '#A3FF12';
+    const shBlur = Number(tp.shadowBlur) || 0;
+    const shOffX = Number(tp.shadowOffsetX) || 0;
+    const shOffY = Number(tp.shadowOffsetY ?? 3);
+    const shCol = tp.shadowColor || 'rgba(0,0,0,0.6)';
+    const align = tp.align || 'center';
+    const sig = `${lines.join('\n')}|${w}|${h}|${fontSpec}|${resolvedTextColor}|${align}|${strokeActive ? 1 : 0}|${strokeW}|${strokeCol}|${shBlur}|${shOffX}|${shOffY}|${shCol}|${letterSpacing}|${wordSpacing}|${startY}|${xOffset}|${curveDeg}|${tp.underline ? 1 : 0}`;
+
+    let entry = this._charGlyphCache.get(layer.id);
+    if (!entry || entry.sig !== sig) {
+      const mCtx = this._getGlyphMeasureCtx();
+      mCtx.save();
+      mCtx.font = fontSpec;
+      const glyphs = [];
+      let glyphIdx = 0;
+      if (Math.abs(curveDeg) > 1) {
+        const absArc = (Math.min(170, Math.abs(curveDeg)) * Math.PI) / 180;
+        const sign = curveDeg >= 0 ? 1 : -1;
+        for (let li = 0; li < lines.length; li++) {
+          const line = lines[li];
+          const ly = startY + li * lineHeight;
+          const lineW = Math.max(20, this._measureLineWithSpacing(mCtx, line, letterSpacing, wordSpacing));
+          const radius = Math.max(60, lineW / Math.max(0.08, absArc));
+          let adv = -lineW / 2;
+          for (let i = 0; i < line.length; i++) {
+            const chStr = line[i];
+            const chW = mCtx.measureText(chStr).width;
+            if (!/\s/.test(chStr)) {
+              const midS = adv + chW * 0.5;
+              const theta = (midS / radius) * sign;
+              const gx = Math.sin(theta) * radius;
+              const gy = ly + (radius - Math.cos(theta) * radius) * sign;
+              glyphs.push({ chStr, gx, gy, baseTheta: theta, chW, glyphIdx: glyphIdx++ });
+            }
+            adv += chW + (chStr === ' ' ? wordSpacing : 0) + letterSpacing;
+          }
+        }
+      } else {
+        for (let li = 0; li < lines.length; li++) {
+          const line = lines[li];
+          const ly = startY + li * lineHeight;
+          const lineW = this._measureLineWithSpacing(mCtx, line, letterSpacing, wordSpacing);
+          let cursorX = align === 'center' ? xOffset - lineW / 2 : align === 'right' ? xOffset - lineW : xOffset;
+          for (let i = 0; i < line.length; i++) {
+            const chStr = line[i];
+            const chW = mCtx.measureText(chStr).width;
+            if (!/\s/.test(chStr)) {
+              glyphs.push({ chStr, gx: cursorX + chW * 0.5, gy: ly, baseTheta: 0, chW, glyphIdx: glyphIdx++ });
+            }
+            cursorX += chW + (chStr === ' ' ? wordSpacing : 0) + letterSpacing;
+          }
+        }
+      }
+      mCtx.restore();
+      entry = { sig, glyphs, spriteMap: null };
+      this._charGlyphCache.set(layer.id, entry);
+    }
+
+    if (needSprites && !entry.spriteMap) {
+      const mCtx = this._getGlyphMeasureCtx();
+      mCtx.save();
+      mCtx.font = fontSpec;
+      const spriteMap = new Map();
+      const pad = Math.ceil(Math.max(12, fontSize * 0.35 + strokeW * 1.5 + shBlur * 1.8 + Math.max(Math.abs(shOffX), Math.abs(shOffY))));
+      for (let i = 0; i < entry.glyphs.length; i++) {
+        const g = entry.glyphs[i];
+        if (spriteMap.has(g.chStr)) continue;
+        const chW = Math.max(4, Math.ceil(g.chW || mCtx.measureText(g.chStr).width || fontSize * 0.6));
+        let gw = chW + pad * 2;
+        let gh = Math.ceil(fontSize * 1.35) + pad * 2;
+        if (gw % 2 !== 0) gw++;
+        if (gh % 2 !== 0) gh++;
+        const spC = document.createElement('canvas');
+        spC.width = gw;
+        spC.height = gh;
+        const spCtx = spC.getContext('2d');
+        spCtx.font = fontSpec;
+        spCtx.textAlign = 'center';
+        spCtx.textBaseline = 'middle';
+        spCtx.lineJoin = 'round';
+        if (shBlur > 0 || shOffX !== 0 || shOffY !== 0) {
+          spCtx.shadowColor = shCol;
+          spCtx.shadowBlur = shBlur;
+          spCtx.shadowOffsetX = shOffX;
+          spCtx.shadowOffsetY = shOffY;
+        }
+        const cx = gw * 0.5;
+        const cy = gh * 0.5;
+        if (strokeActive) {
+          spCtx.lineWidth = strokeW;
+          spCtx.strokeStyle = strokeCol;
+          spCtx.strokeText(g.chStr, cx, cy);
+        }
+        spCtx.fillStyle = resolvedTextColor;
+        spCtx.fillText(g.chStr, cx, cy);
+        if (tp.underline && g.chW > 1) {
+          spCtx.strokeStyle = resolvedTextColor;
+          spCtx.lineWidth = Math.max(2, Math.round(fontSize * 0.065));
+          spCtx.beginPath();
+          spCtx.moveTo(cx - g.chW * 0.5, cy + fontSize * 0.44);
+          spCtx.lineTo(cx + g.chW * 0.5, cy + fontSize * 0.44);
+          spCtx.stroke();
+        }
+        spriteMap.set(g.chStr, { canvas: spC, gw, gh, cx, cy });
+      }
+      mCtx.restore();
+      entry.spriteMap = spriteMap;
+    }
+
+    return entry;
+  }
+
+  _buildCharTextNativeAtlas(layer, frame, project, viewMat, projMat, isFlat2DPreview, pose, isDirectExport = false) {
+    if (!layer || layer.type !== 'text' || !layer.textProps || layer.textAnimUnit !== 'char') return null;
+    const baseTp = layer.textProps;
+    const ts = KeyframeEngine.resolveTextStyleAtFrame(layer, frame);
+    const animColor = ts ? ts.color : null;
+    const resolvedTp = ts
+      ? {
+          ...baseTp,
+          fontSize: ts.fontSize,
+          fontWeight: String(ts.fontWeight),
+          letterSpacing: ts.letterSpacing,
+          wordSpacing: ts.wordSpacing,
+          lineHeight: ts.lineHeight,
+          baselineShift: ts.baselineShift,
+          outlineEnabled: ts.outlineEnabled,
+          strokeWidth: ts.strokeWidth,
+          strokeColor: ts.strokeColor,
+          strokeGradientEnabled: ts.strokeGradientEnabled,
+          strokeGradientColor2: ts.strokeGradientColor2,
+          gradientEnabled: ts.gradientEnabled,
+          gradientColor2: ts.gradientColor2,
+          color: ts.color,
+          shadowBlur: ts.shadowBlur
+        }
+      : baseTp;
+    if (resolvedTp.bgEnabled || resolvedTp.gradientEnabled || resolvedTp.strokeGradientEnabled) return null;
+    const needsSplitPasses = Boolean(
+      ts && (
+        ts.textFillOpacity < 0.999 ||
+        ts.strokeOpacity < 0.999 ||
+        ts.textBlur > 0.05 ||
+        ts.strokeBlur > 0.05 ||
+        ts.textGlow > 0.1 ||
+        ts.strokeGlow > 0.1 ||
+        ts.fxTextGlow > 0.1 ||
+        ts.fxStrokeGlow > 0.1 ||
+        ts.fxTextMotionBlur > 0.5 ||
+        ts.fxStrokeMotionBlur > 0.5 ||
+        ts.fxTextRgbSplit > 0.2 ||
+        ts.fxStrokeRgbSplit > 0.2 ||
+        ts.fxTextDisplacement > 0.2 ||
+        ts.fxStrokeDisplacement > 0.2 ||
+        ts.fxTextWave > 0.2 ||
+        ts.fxStrokeWave > 0.2 ||
+        Math.abs(ts.textShadowBlur - ts.strokeShadowBlur) > 0.05
+      )
+    );
+    if (needsSplitPasses) return null;
+
+    const lines = this._formatRichTextLines(baseTp);
+    let totalVisibleGlyphs = 0;
+    for (let li = 0; li < lines.length; li++) {
+      const ln = lines[li];
+      for (let ci = 0; ci < ln.length; ci++) {
+        if (!/\s/.test(ln[ci])) totalVisibleGlyphs++;
+      }
+    }
+    if (totalVisibleGlyphs === 0) return null;
+    const charAnim = KeyframeEngine.getTextCharAnimationState(layer, frame, totalVisibleGlyphs);
+    if (!charAnim?.active || !charAnim?.isAnimating) return null;
+
+    const fontSize = resolvedTp.fontSize || 64;
+    const fontSpec = this._buildCanvasFontString(resolvedTp);
+    const mCtx = this._getGlyphMeasureCtx();
+    mCtx.save();
+    mCtx.font = fontSpec;
+    mCtx.textBaseline = 'middle';
+    const lineHeight = fontSize * (Number(resolvedTp.lineHeight) || 1.18);
+    const letterSpacing = Number(resolvedTp.letterSpacing) || 0;
+    const wordSpacing = Number(resolvedTp.wordSpacing) || 0;
+    const baselineShift = Number(resolvedTp.baselineShift) || 0;
+    const curveDeg = Number(resolvedTp.curve) || 0;
+    const margin = resolvedTp.margin || {};
+    const mTop = Math.max(0, Number(margin.top ?? 0));
+    const mRight = Math.max(0, Number(margin.right ?? 0));
+    const mBottom = Math.max(0, Number(margin.bottom ?? 0));
+    const mLeft = Math.max(0, Number(margin.left ?? 0));
+    const strokeExtra = (resolvedTp.strokeWidth || 0) * 2;
+    const padLeft = mLeft;
+    const padRight = mRight;
+    const padTop = mTop;
+    const padBottom = mBottom;
+    const maxLineW = lines.reduce((acc, ln) => Math.max(acc, this._measureLineWithSpacing(mCtx, ln, letterSpacing, wordSpacing)), 20);
+    const curvePadH = Math.abs(curveDeg) > 1 ? Math.round(maxLineW * Math.min(0.45, Math.abs(curveDeg) / 220)) : 0;
+    let w = Math.max(2, Math.ceil(layer.width || 300), Math.ceil(maxLineW + strokeExtra + padLeft + padRight + 12));
+    let h = Math.max(2, Math.ceil(layer.height || 200), Math.ceil(lines.length * lineHeight + strokeExtra + padTop + padBottom + curvePadH + Math.abs(baselineShift) * 2));
+    const glyphMetrics = mCtx.measureText(lines[0] || 'Ag');
+    const mAsc = Number.isFinite(glyphMetrics.actualBoundingBoxAscent) ? glyphMetrics.actualBoundingBoxAscent : fontSize * 0.36;
+    const mDesc = Number.isFinite(glyphMetrics.actualBoundingBoxDescent) ? glyphMetrics.actualBoundingBoxDescent : fontSize * 0.36;
+    const visualMidOffset = (mAsc - mDesc) * 0.5;
+    mCtx.restore();
+
+    const startY = -((lines.length - 1) * lineHeight) / 2 + visualMidOffset - baselineShift;
+    const xOffset = resolvedTp.align === 'left'
+      ? (-w / 2 + padLeft)
+      : resolvedTp.align === 'right'
+        ? (w / 2 - padRight)
+        : 0;
+    const resolvedTextColor = animColor || resolvedTp.color || '#FFFFFF';
+
+    const cachedEntry = this._computeCharTextLayoutAndSprites(
+      layer,
+      resolvedTp,
+      resolvedTextColor,
+      lines,
+      w,
+      h,
+      fontSpec,
+      xOffset,
+      startY,
+      lineHeight,
+      letterSpacing,
+      wordSpacing,
+      curveDeg,
+      true
+    );
+    if (!cachedEntry?.glyphs?.length || !cachedEntry?.spriteMap?.size) return null;
+
+    let atlasEntry = this._charAtlasCache.get(layer.id);
+    if (!atlasEntry || atlasEntry.sig !== cachedEntry.sig) {
+      const gutter = 2;
+      const maxDim = 2048;
+      let curX = gutter;
+      let curY = gutter;
+      let rowH = 0;
+      let neededW = 16;
+      const placements = [];
+      for (const [chStr, sp] of cachedEntry.spriteMap.entries()) {
+        if (sp.gw + gutter * 2 > maxDim || sp.gh + gutter * 2 > maxDim) return null;
+        if (curX + sp.gw + gutter > maxDim) {
+          curX = gutter;
+          curY += rowH + gutter;
+          rowH = 0;
+        }
+        if (curY + sp.gh + gutter > maxDim) return null;
+        placements.push({ chStr, sp, x: curX, y: curY });
+        neededW = Math.max(neededW, curX + sp.gw + gutter);
+        rowH = Math.max(rowH, sp.gh);
+        curX += sp.gw + gutter;
+      }
+      const atlasW = Math.min(maxDim, Math.max(16, (neededW + 3) & ~1));
+      const atlasH = Math.min(maxDim, Math.max(16, (curY + rowH + gutter + 3) & ~1));
+      const atlasCanvas = atlasEntry?.atlasCanvas || document.createElement('canvas');
+      if (atlasCanvas.width !== atlasW || atlasCanvas.height !== atlasH) {
+        atlasCanvas.width = atlasW;
+        atlasCanvas.height = atlasH;
+      }
+      const aCtx = atlasCanvas.getContext('2d');
+      aCtx.clearRect(0, 0, atlasW, atlasH);
+      const uvMap = new Map();
+      for (let i = 0; i < placements.length; i++) {
+        const pl = placements[i];
+        aCtx.drawImage(pl.sp.canvas, pl.x, pl.y);
+        uvMap.set(pl.chStr, [
+          pl.x / atlasW,
+          pl.y / atlasH,
+          pl.sp.gw / atlasW,
+          pl.sp.gh / atlasH
+        ]);
+      }
+      const nextToken = ((atlasEntry?.token || 0) + 1);
+      atlasEntry = { sig: cachedEntry.sig, atlasCanvas, uvMap, token: nextToken };
+      this._charAtlasCache.set(layer.id, atlasEntry);
+    }
+
+    const baseModel = Mat4.identity();
+    if (pose.pTf) {
+      Mat4.translateInPlace(baseModel, pose.pTf.x, -pose.pTf.y, isFlat2DPreview ? 0 : (pose.pTf.z || 0));
+      Mat4.rotateZInPlace(baseModel, (-pose.pTf.rotation * Math.PI) / 180);
+      if (!isFlat2DPreview) {
+        Mat4.rotateXInPlace(baseModel, ((pose.pTf.rotX || 0) * Math.PI) / 180);
+        Mat4.rotateYInPlace(baseModel, ((pose.pTf.rotY || 0) * Math.PI) / 180);
+      }
+      Mat4.scaleInPlace(baseModel, pose.pTf.scaleX, pose.pTf.scaleY, 1);
+    }
+    const flipSX = layer.flipX ? -1 : 1;
+    const flipSY = layer.flipY ? -1 : 1;
+    Mat4.translateInPlace(baseModel, pose.tf.x + pose.trState.dx, -(pose.tf.y + pose.trState.dy), isFlat2DPreview ? 0 : (pose.tf.z || 0));
+    Mat4.rotateZInPlace(baseModel, (-(pose.tf.rotation + (pose.trState.rotDelta || 0)) * Math.PI) / 180);
+    if (!isFlat2DPreview) {
+      Mat4.rotateXInPlace(baseModel, ((pose.tf.rotX || 0) * Math.PI) / 180);
+      Mat4.rotateYInPlace(baseModel, ((pose.tf.rotY || 0) * Math.PI) / 180);
+    }
+    Mat4.scaleInPlace(baseModel, pose.tf.scaleX * pose.trState.scaleMul * flipSX, pose.tf.scaleY * pose.trState.scaleMul * flipSY, 1);
+    Mat4.translateInPlace(baseModel, -pose.tf.anchorX, pose.tf.anchorY, 0);
+
+    const glyphModel = new Float32Array(16);
+    const glyphVm = new Float32Array(16);
+    const glyphMvp = new Float32Array(16);
+    const particles = [];
+    for (let i = 0; i < cachedEntry.glyphs.length; i++) {
+      const g = cachedEntry.glyphs[i];
+      const sp = cachedEntry.spriteMap.get(g.chStr);
+      const uvRect = atlasEntry.uvMap.get(g.chStr);
+      if (!sp || !uvRect) continue;
+      const d = charAnim.getCharDelta(g.glyphIdx);
+      const alpha = pose.alpha * Math.max(0, Math.min(1, d.opMul));
+      if (!Number.isFinite(alpha) || alpha <= 0.004) continue;
+
+      Mat4.copyInto(glyphModel, baseModel);
+      Mat4.translateInPlace(glyphModel, g.gx + d.dx, -(g.gy + d.dy), isFlat2DPreview ? 0 : (d.dz || 0));
+      const totalRotZ = g.baseTheta + (d.dRot * Math.PI) / 180;
+      if (Math.abs(totalRotZ) > 1e-4) {
+        Mat4.rotateZInPlace(glyphModel, -totalRotZ);
+      }
+      let sx = d.sxMul;
+      let sy = d.syMul;
+      if (!isFlat2DPreview) {
+        if (Math.abs(d.dRotX) > 1e-3) Mat4.rotateXInPlace(glyphModel, (d.dRotX * Math.PI) / 180);
+        if (Math.abs(d.dRotY) > 1e-3) Mat4.rotateYInPlace(glyphModel, (d.dRotY * Math.PI) / 180);
+      } else {
+        const cosX = Math.cos((d.dRotX * Math.PI) / 180);
+        const cosY = Math.cos((d.dRotY * Math.PI) / 180);
+        sx *= Math.abs(cosY) < 0.05 ? (cosY >= 0 ? 0.05 : -0.05) : cosY;
+        sy *= Math.abs(cosX) < 0.05 ? (cosX >= 0 ? 0.05 : -0.05) : cosX;
+      }
+      Mat4.scaleInPlace(glyphModel, sx * sp.gw, sy * sp.gh, 1);
+      Mat4.multiplyInto(glyphVm, viewMat, glyphModel);
+      Mat4.multiplyInto(glyphMvp, projMat, glyphVm);
+      particles.push({
+        mvp: Array.from(glyphMvp),
+        alpha,
+        uvRect
+      });
+    }
+
+    return { atlasCanvas: atlasEntry.atlasCanvas, token: `${atlasEntry.token}`, particles };
+  }
+
   getOrRasterizeVectorLayer(layer, frame = 0, isExport = false) {
     let w = Math.max(2, Math.ceil(layer.width || 300));
     let h = Math.max(2, Math.ceil(layer.height || 200));
@@ -4442,20 +4919,22 @@ export class RendererEngine {
       ? ((!isExport && this.isPlaybackActive) ? Math.round(frame) : (Math.round(frame * 2) / 2))
       : 0;
 
-    const key = JSON.stringify({
-      type: layer.type,
-      w,
-      h,
-      rasterScale,
-      animColor,
-      ts,
-      fxSubFrame,
-      textProps: layer.textProps,
-      shapeProps: layer.shapeProps,
-      charAnimKey: charAnimActive
-        ? `${charSubFrame}|${layer.presetInId || ''}|${layer.presetOutId || ''}|${layer.presetComboId || ''}|${layer.presetInDurFrames || 0}|${layer.presetOutDurFrames || 0}|${layer.presetComboDurFrames || 0}|${charEaseSig}`
-        : 'static'
-    });
+    let key = `${layer.type}|${w}|${h}|${rasterScale}|${animColor || ''}|${fxSubFrame}`;
+    if (ts) {
+      key += `|ts:${ts.fontSize},${ts.fontWeight},${ts.letterSpacing},${ts.wordSpacing},${ts.lineHeight},${ts.baselineShift},${ts.outlineEnabled ? 1 : 0},${ts.strokeWidth},${ts.strokeColor},${ts.strokeOpacity},${ts.strokeBlur},${ts.strokeGlow},${ts.strokeGradientEnabled ? 1 : 0},${ts.strokeGradientColor2},${ts.gradientEnabled ? 1 : 0},${ts.gradientColor2},${ts.color},${ts.textFillOpacity},${ts.textBlur},${ts.textGlow},${ts.shadowBlur},${ts.textShadowBlur},${ts.strokeShadowBlur},${ts.fxTextGlow},${ts.fxStrokeGlow},${ts.fxTextMotionBlur},${ts.fxStrokeMotionBlur},${ts.fxTextRgbSplit},${ts.fxStrokeRgbSplit},${ts.fxTextDisplacement},${ts.fxStrokeDisplacement},${ts.fxTextWave},${ts.fxStrokeWave}`;
+    }
+    if (layer.textProps) {
+      const tp = layer.textProps;
+      const m = tp.margin || {};
+      key += `|tp:${tp.text || ''}|${tp.fontFamily || ''}|${tp.fontFallback || ''}|${tp.fontSize || ''}|${tp.fontWeight || ''}|${tp.italic ? 1 : 0}|${tp.underline ? 1 : 0}|${tp.align || ''}|${tp.textCase || ''}|${tp.color || ''}|${tp.gradientEnabled ? 1 : 0}|${tp.gradientColor2 || ''}|${tp.outlineEnabled !== false ? 1 : 0}|${tp.strokeWidth || 0}|${tp.strokeColor || ''}|${tp.strokeGradientEnabled ? 1 : 0}|${tp.strokeGradientColor2 || ''}|${tp.letterSpacing || 0}|${tp.wordSpacing || 0}|${tp.lineHeight || ''}|${tp.baselineShift || 0}|${tp.curve || 0}|${tp.bgEnabled ? 1 : 0}|${tp.bgColor || ''}|${tp.bgOpacity ?? ''}|${tp.bgPadding ?? ''}|${tp.bgRadius ?? ''}|${tp.bgStrokeWidth || 0}|${tp.bgStrokeColor || ''}|${tp.shadowBlur || 0}|${tp.shadowColor || ''}|${tp.shadowOffsetX || 0}|${tp.shadowOffsetY ?? ''}|${m.top ?? 0},${m.right ?? 0},${m.bottom ?? 0},${m.left ?? 0}|${tp._rev || 0}`;
+    }
+    if (layer.shapeProps) {
+      const sp = layer.shapeProps;
+      key += `|sp:${sp.shapeType || ''}|${sp.fillColor || ''}|${sp.strokeColor || ''}|${sp.strokeWidth || 0}|${sp.cornerRadius || 0}`;
+    }
+    key += charAnimActive
+      ? `|ca:${charSubFrame}|${layer.presetInId || ''}|${layer.presetOutId || ''}|${layer.presetComboId || ''}|${layer.presetInDurFrames || 0}|${layer.presetOutDurFrames || 0}|${layer.presetComboDurFrames || 0}|${charEaseSig}`
+      : '|static';
     const cached = this.rasterCache.get(layer.id);
     if (cached && cached.key === key) return cached.canvas;
 
@@ -4639,6 +5118,46 @@ export class RendererEngine {
         };
 
         if (charAnimActive) {
+          if (drawStroke && drawFill && !tp.gradientEnabled && !tp.strokeGradientEnabled) {
+            const glyphEntry = this._computeCharTextLayoutAndSprites(
+              layer,
+              tp,
+              resolvedTextColor,
+              lines,
+              w,
+              h,
+              fontSpec,
+              xOffset,
+              startY,
+              lineHeight,
+              letterSpacing,
+              wordSpacing,
+              curveDeg,
+              true
+            );
+            tCtx.shadowBlur = 0;
+            tCtx.shadowOffsetX = 0;
+            tCtx.shadowOffsetY = 0;
+            for (let gi = 0; gi < glyphEntry.glyphs.length; gi++) {
+              const g = glyphEntry.glyphs[gi];
+              const d = charAnim.getCharDelta(g.glyphIdx);
+              if (d.opMul <= 0.004) continue;
+              const sp = glyphEntry.spriteMap.get(g.chStr);
+              if (!sp) continue;
+              const cosX = Math.cos((d.dRotX * Math.PI) / 180);
+              const cosY = Math.cos((d.dRotY * Math.PI) / 180);
+              const sx = d.sxMul * (Math.abs(cosY) < 0.05 ? (cosY >= 0 ? 0.05 : -0.05) : cosY);
+              const sy = d.syMul * (Math.abs(cosX) < 0.05 ? (cosX >= 0 ? 0.05 : -0.05) : cosX);
+              tCtx.save();
+              tCtx.globalAlpha *= Math.max(0, Math.min(1, d.opMul));
+              tCtx.translate(g.gx + d.dx, g.gy + d.dy);
+              const totalRot = g.baseTheta + (d.dRot * Math.PI) / 180;
+              if (Math.abs(totalRot) > 1e-4) tCtx.rotate(totalRot);
+              if (Math.abs(sx - 1) > 1e-4 || Math.abs(sy - 1) > 1e-4) tCtx.scale(sx, sy);
+              tCtx.drawImage(sp.canvas, -sp.cx, -sp.cy);
+              tCtx.restore();
+            }
+          } else {
           let glyphCursor = 0;
           const align = tp.align || 'center';
           const drawAnimatedGlyph = (chStr, gx, gy, baseTheta = 0, chW = 0) => {
@@ -4729,6 +5248,7 @@ export class RendererEngine {
                 cursorX += chW + (chStr === ' ' ? wordSpacing : 0) + letterSpacing;
               }
             });
+          }
           }
         } else if (Math.abs(curveDeg) > 1) {
           const absArc = (Math.min(170, Math.abs(curveDeg)) * Math.PI) / 180;
@@ -5607,7 +6127,7 @@ export class RendererEngine {
 
   _resetDefaultShaderUniforms(compositor) {
     const {
-      gl, uAlpha, uPremul, uLightLocal, u3DShade, uZOffset, uExtrudeMode, uSideColor, uSliceShade,
+      gl, uAlpha, uPremul, uDepthDiscard, uLightLocal, u3DShade, uZOffset, uExtrudeMode, uSideColor, uSliceShade,
       uBright, uContrast, uSat, uTemp,
       uTint, uExposure, uHighlights, uShadows, uFade, uSharpen,
       uBlur, uVignette, uGrain, uChromaOn, uOutlineW, uMaskType, uMaskRot,
@@ -5615,6 +6135,7 @@ export class RendererEngine {
     } = compositor;
     gl.uniform1f(uAlpha, 1);
     gl.uniform1f(uPremul, 0);
+    if (uDepthDiscard) gl.uniform1f(uDepthDiscard, 0);
     if (uLightLocal) gl.uniform3f(uLightLocal, 0.42, 0.58, 0.70);
     if (u3DShade) gl.uniform1f(u3DShade, 0);
     if (uZOffset) gl.uniform1f(uZOffset, 0);
@@ -5705,7 +6226,7 @@ export class RendererEngine {
   renderWebGL(compositor, project, frame, mediaMap, outW, outH, isFlat2DPreview = false, allowPending = false) {
     const {
       gl, prog, uMvp, uLightLocal, u3DShade, uZOffset, uExtrudeMode, uSideColor, uSliceShade,
-      uAlpha, uPremul,
+      uAlpha, uPremul, uDepthDiscard,
       uBright, uContrast, uSat, uTemp,
       uTint, uExposure, uHighlights, uShadows, uFade, uSharpen,
       uBlur, uVignette, uGrain, uTexel,
@@ -5715,6 +6236,7 @@ export class RendererEngine {
     } = compositor;
     compositor.lastQuadBuf = null;
     compositor.lastHslZero = false;
+    const baseProjMat = compositor.scratchBaseProjMat || (compositor.scratchBaseProjMat = Mat4.identity());
     const projMat = compositor.scratchProjMat || (compositor.scratchProjMat = Mat4.identity());
     const viewMat = compositor.scratchViewMat || (compositor.scratchViewMat = Mat4.identity());
     const modelMat = compositor.scratchModelMat || (compositor.scratchModelMat = Mat4.identity());
@@ -5809,18 +6331,23 @@ export class RendererEngine {
     const fovRad = (45 * Math.PI) / 180;
     const aspect = project.width / Math.max(1, project.height);
     const camDist = (project.height / 2) / Math.tan(fovRad / 2);
+    const isSceneView = camEnabled && allowPending && Boolean(this.viewport3D?.enabled) && this.viewport3D?.viewMode === 'scene';
     const baseCam = camEnabled ? this.resolveEffectiveCamera(project, frame, isFlat2DPreview, allowPending) : null;
     const effZoom = Math.max(MIN_UNBOUNDED_ZOOM, baseCam?.zoom || 1);
+    const baseEyeDist = isSceneView ? (camDist / effZoom) : camDist;
     const farPlane = Math.max(
-      (camDist * 240) / effZoom,
-      (camDist + Math.abs(baseCam?.z || 0)) * 32 + 240000,
-      1e8
+      baseEyeDist * 30,
+      (camDist * 80) / Math.min(1, effZoom),
+      (camDist + Math.abs(baseCam?.z || 0)) * 20 + 60000,
+      180000
     );
-    const nearPlane = Math.max(0.5, Math.min(4, camDist * 0.002));
+    const nearPlane = isSceneView
+      ? Math.max(8, Math.min(camDist, baseEyeDist) * 0.025)
+      : Math.max(12, camDist * 0.035);
     if (isFlat2DPreview) {
-      Mat4.orthoInto(projMat, -project.width / 2, project.width / 2, -project.height / 2, project.height / 2, -5000, 5000);
+      Mat4.orthoInto(baseProjMat, -project.width / 2, project.width / 2, -project.height / 2, project.height / 2, -5000, 5000);
     } else {
-      Mat4.perspectiveInto(projMat, fovRad, aspect, nearPlane, farPlane);
+      Mat4.perspectiveInto(baseProjMat, fovRad, aspect, nearPlane, farPlane);
     }
     const fps = Math.max(1, project.fps || 30);
     const use3DDepth = !isFlat2DPreview && (camEnabled || this.hasAny3DContentAtFrame(project, frame, allowPending));
@@ -5829,25 +6356,90 @@ export class RendererEngine {
       const subFrame = samples === 1 ? frame : frame - (s / samples) * 0.65;
       const masterAlpha = samples === 1 ? 1.0 : (s === 0 ? 0.85 : 0.22);
 
+      Mat4.copyInto(projMat, baseProjMat);
       Mat4.identityInto(viewMat);
+      const subCam = camEnabled ? this.resolveEffectiveCamera(project, subFrame, isFlat2DPreview, allowPending) : null;
+      const cz = Math.max(MIN_UNBOUNDED_ZOOM, subCam?.zoom || 1);
+      const curEyeDist = isSceneView ? (camDist / cz) : camDist;
       if (!isFlat2DPreview) {
-        Mat4.translateInPlace(viewMat, 0, 0, -camDist);
+        Mat4.translateInPlace(viewMat, 0, 0, -curEyeDist);
       }
 
-      if (camEnabled) {
-        const cam = this.resolveEffectiveCamera(project, subFrame, isFlat2DPreview, allowPending);
-        Mat4.scaleInPlace(viewMat, cam.zoom, cam.zoom, 1);
-        Mat4.rotateZInPlace(viewMat, (-cam.rotZ * Math.PI) / 180);
-        Mat4.rotateXInPlace(viewMat, (cam.rotX * Math.PI) / 180);
-        Mat4.rotateYInPlace(viewMat, (cam.rotY * Math.PI) / 180);
-        Mat4.translateInPlace(viewMat, -cam.x, cam.y, -cam.z);
+      if (subCam) {
+        if (!isFlat2DPreview && !isSceneView && Math.abs(cz - 1) > 1e-6) {
+          projMat[0] *= cz;
+          projMat[5] *= cz;
+        } else if (isFlat2DPreview && Math.abs(cz - 1) > 1e-6) {
+          Mat4.scaleInPlace(viewMat, cz, cz, 1);
+        }
+        Mat4.rotateZInPlace(viewMat, (-subCam.rotZ * Math.PI) / 180);
+        Mat4.rotateXInPlace(viewMat, (subCam.rotX * Math.PI) / 180);
+        Mat4.rotateYInPlace(viewMat, (subCam.rotY * Math.PI) / 180);
+        Mat4.translateInPlace(viewMat, -subCam.x, subCam.y, -subCam.z);
       }
 
       const layerLoopCount = (samples === 1 && framePlan) ? framePlan.visibleIndices.length : project.layers.length;
-      for (let idx = layerLoopCount - 1; idx >= 0; idx--) {
-        const layer = (samples === 1 && framePlan)
-          ? project.layers[framePlan.visibleIndices[idx]]
-          : project.layers[idx];
+      let orderedLayers = null;
+      if (use3DDepth && samples === 1 && layerLoopCount > 1) {
+        orderedLayers = [];
+        let seg = [];
+        const flushSeg = () => {
+          if (seg.length <= 1) {
+            for (let si = 0; si < seg.length; si++) orderedLayers.push(seg[si].layer);
+          } else {
+            const opaques = [];
+            const cutouts = [];
+            for (let si = 0; si < seg.length; si++) {
+              const item = seg[si];
+              if (item.opaque) opaques.push(item);
+              else cutouts.push(item);
+            }
+            cutouts.sort((a, b) => (a.eyeZ - b.eyeZ) || (a.origOrder - b.origOrder));
+            for (let si = 0; si < opaques.length; si++) orderedLayers.push(opaques[si].layer);
+            for (let si = 0; si < cutouts.length; si++) orderedLayers.push(cutouts[si].layer);
+          }
+          seg = [];
+        };
+        let origOrd = 0;
+        for (let idx = layerLoopCount - 1; idx >= 0; idx--) {
+          const cand = (framePlan) ? project.layers[framePlan.visibleIndices[idx]] : project.layers[idx];
+          if (!cand || !cand.visible || cand.type === 'audio' || cand.type === 'group' || cand.type === 'camera') continue;
+          if (allowPending && this.offloadedLayerIds.has(cand.id)) continue;
+          if (subFrame < cand.startFrame || subFrame > cand.endFrame) continue;
+          if (cand.type === 'adjustment') {
+            flushSeg();
+            orderedLayers.push(cand);
+            continue;
+          }
+          const tfC = this.resolveEffectiveTransform(cand, subFrame, allowPending);
+          const trC = this.computeTransitionState(cand, subFrame, project.width, project.height);
+          const pTfC = (cand.parentId && getLayersById().get(cand.parentId))
+            ? this.resolveEffectiveTransform(getLayersById().get(cand.parentId), subFrame, allowPending)
+            : null;
+          let alphaC = masterAlpha * Math.max(0, Math.min(1, tfC.opacity)) * trC.alphaMul;
+          if (pTfC) alphaC *= Math.max(0, Math.min(1, pTfC.opacity));
+          const fxC = cand.fx || {};
+          const maskC = cand.mask || {};
+          const maskSpecC = maskC.type && maskC.type !== 'none' ? MASK_PRESET_BY_ID.get(maskC.type) : null;
+          const chromaC = fxC.removeBgMode !== 'auto' && fxC.removeBgMode !== 'none' && (fxC.removeBgMode === 'chroma' || Boolean(fxC.chromaEnabled));
+          const mediaC = mediaMap?.get?.(cand.mediaId);
+          const hasSoftCutoutC = chromaC || fxC.removeBgMode === 'auto' || Boolean(maskSpecC?.shaderType) ||
+            cand.type === 'text' || cand.type === 'environment' ||
+            (cand.type === 'image' && !_isKnownOpaqueMediaLayer(cand, mediaC));
+          const isOpaqueC = (cand.blendMode || 'normal') === 'normal' && alphaC >= 0.98 && !hasSoftCutoutC;
+          const wx = tfC.x + trC.dx + (pTfC ? pTfC.x : 0);
+          const wyGl = -(tfC.y + trC.dy + (pTfC ? pTfC.y : 0));
+          const wz = (tfC.z || 0) + (pTfC ? (pTfC.z || 0) : 0);
+          const eyeZ = viewMat[2] * wx + viewMat[6] * wyGl + viewMat[10] * wz + viewMat[14];
+          seg.push({ layer: cand, opaque: isOpaqueC, eyeZ, origOrder: origOrd++ });
+        }
+        flushSeg();
+      }
+      const iterCount = orderedLayers ? orderedLayers.length : layerLoopCount;
+      for (let idx = orderedLayers ? 0 : (layerLoopCount - 1); orderedLayers ? (idx < iterCount) : (idx >= 0); orderedLayers ? idx++ : idx--) {
+        const layer = orderedLayers
+          ? orderedLayers[idx]
+          : ((samples === 1 && framePlan) ? project.layers[framePlan.visibleIndices[idx]] : project.layers[idx]);
         if (!layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera') continue;
         if (allowPending && this.offloadedLayerIds.has(layer.id)) continue;
         if (subFrame < layer.startFrame || subFrame > layer.endFrame) continue;
@@ -6099,6 +6691,7 @@ export class RendererEngine {
         gl.uniformMatrix4fv(uMvp, false, mvp);
         gl.uniform1f(uAlpha, alpha);
         gl.uniform1f(uPremul, premul);
+        if (uDepthDiscard) gl.uniform1f(uDepthDiscard, (use3DDepth && !isAdjustment) ? 1 : 0);
         gl.uniform1f(uBright, ((Number(fx.brightness) || 0) * adjScale) + (trState.brightDelta || 0));
         gl.uniform1f(uContrast, 1 + ((fx.contrast ?? 1) - 1) * adjScale);
         gl.uniform1f(uSat, 1 + ((fx.saturation ?? 1) - 1) * adjScale);
@@ -6290,7 +6883,11 @@ export class RendererEngine {
           if (use3DDepth) {
             gl.enable(gl.DEPTH_TEST);
             gl.depthFunc(gl.LEQUAL);
-            gl.depthMask(false);
+            const mediaForDepth = mediaMap?.get?.(layer.mediaId);
+            const isCutoutLayer = chromaActive || fx.removeBgMode === 'auto' || maskShaderType > 0 ||
+              layer.type === 'text' || layer.type === 'environment' ||
+              (layer.type === 'image' && !_isKnownOpaqueMediaLayer(layer, mediaForDepth));
+            gl.depthMask(blend === 'normal' && alpha >= 0.98 && !layerMbActive && !isCutoutLayer);
           } else {
             gl.disable(gl.DEPTH_TEST);
           }
@@ -6715,28 +7312,39 @@ export class RendererEngine {
     const camDist = (project.height / 2) / Math.tan(fovRad / 2);
     const cam = this.resolveEffectiveCamera(project, frame, flat2D, allowPending);
     const effZoom = Math.max(MIN_UNBOUNDED_ZOOM, cam.zoom || 1);
+    const isSceneView = !flat2D && cam.enabled && allowPending && Boolean(this.viewport3D?.enabled) && this.viewport3D?.viewMode === 'scene';
+    const eyeDist = isSceneView ? (camDist / effZoom) : camDist;
     const farPlane = Math.max(
-      (camDist * 240) / effZoom,
-      (camDist + Math.abs(cam.z || 0)) * 32 + 240000,
-      1e8
+      eyeDist * 30,
+      (camDist * 80) / Math.min(1, effZoom),
+      (camDist + Math.abs(cam.z || 0)) * 20 + 60000,
+      180000
     );
-    const nearPlane = Math.max(0.5, Math.min(4, camDist * 0.002));
+    const nearPlane = isSceneView
+      ? Math.max(8, Math.min(camDist, eyeDist) * 0.025)
+      : Math.max(12, camDist * 0.035);
     const projMat = flat2D
       ? Mat4.ortho(-project.width / 2, project.width / 2, -project.height / 2, project.height / 2, -5000, 5000)
       : Mat4.perspective(fovRad, aspect, nearPlane, farPlane);
+    if (!flat2D && cam.enabled && !isSceneView && Math.abs(effZoom - 1) > 1e-6) {
+      projMat[0] *= effZoom;
+      projMat[5] *= effZoom;
+    }
 
     let viewMat = Mat4.identity();
     if (!flat2D) {
-      viewMat = Mat4.translate(viewMat, 0, 0, -camDist);
+      viewMat = Mat4.translate(viewMat, 0, 0, -eyeDist);
     }
     if (cam.enabled) {
-      viewMat = Mat4.scale(viewMat, cam.zoom, cam.zoom, 1);
+      if (flat2D && Math.abs(effZoom - 1) > 1e-6) {
+        viewMat = Mat4.scale(viewMat, effZoom, effZoom, 1);
+      }
       viewMat = Mat4.rotateZ(viewMat, (-cam.rotZ * Math.PI) / 180);
       viewMat = Mat4.rotateX(viewMat, (cam.rotX * Math.PI) / 180);
       viewMat = Mat4.rotateY(viewMat, (cam.rotY * Math.PI) / 180);
       viewMat = Mat4.translate(viewMat, -cam.x, cam.y, -cam.z);
     }
-    return { fovRad, camDist, projMat, viewMat, pvMat: Mat4.multiply(projMat, viewMat), cam };
+    return { fovRad, camDist, eyeDist, nearPlane, isSceneView, projMat, viewMat, pvMat: Mat4.multiply(projMat, viewMat), cam };
   }
 
   projectMatPoint(mvp, x, y, z, ow, oh) {
@@ -6754,33 +7362,53 @@ export class RendererEngine {
     };
   }
 
-  projectClippedSegment(mvp, ax, ay, az, bx, by, bz, ow, oh) {
-    let cx0 = mvp[0] * ax + mvp[4] * ay + mvp[8] * az + mvp[12];
-    let cy0 = mvp[1] * ax + mvp[5] * ay + mvp[9] * az + mvp[13];
-    let cw0 = mvp[3] * ax + mvp[7] * ay + mvp[11] * az + mvp[15];
-    let cx1 = mvp[0] * bx + mvp[4] * by + mvp[8] * bz + mvp[12];
-    let cy1 = mvp[1] * bx + mvp[5] * by + mvp[9] * bz + mvp[13];
-    let cw1 = mvp[3] * bx + mvp[7] * by + mvp[11] * bz + mvp[15];
-    if (!Number.isFinite(cw0) || !Number.isFinite(cw1)) return null;
-    const epsW = 1e-3;
-    if (cw0 <= epsW && cw1 <= epsW) return null;
-    if (cw0 <= epsW) {
-      const t = (epsW - cw0) / (cw1 - cw0);
-      cx0 += (cx1 - cx0) * t;
-      cy0 += (cy1 - cy0) * t;
-      cw0 = epsW;
-    } else if (cw1 <= epsW) {
-      const t = (epsW - cw1) / (cw0 - cw1);
-      cx1 += (cx0 - cx1) * t;
-      cy1 += (cy0 - cy1) * t;
-      cw1 = epsW;
-    }
-    const x0 = ((cx0 / cw0) * 0.5 + 0.5) * ow;
-    const y0 = (0.5 - (cy0 / cw0) * 0.5) * oh;
-    const x1 = ((cx1 / cw1) * 0.5 + 0.5) * ow;
-    const y1 = (0.5 - (cy1 / cw1) * 0.5) * oh;
-    if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) return null;
-    return { x0, y0, x1, y1 };
+  projectClippedSegment(mvp, ax, ay, az, bx, by, bz, ow, oh, epsW = 12) {
+    const x0c = mvp[0] * ax + mvp[4] * ay + mvp[8] * az + mvp[12];
+    const y0c = mvp[1] * ax + mvp[5] * ay + mvp[9] * az + mvp[13];
+    const w0c = mvp[3] * ax + mvp[7] * ay + mvp[11] * az + mvp[15];
+    const x1c = mvp[0] * bx + mvp[4] * by + mvp[8] * bz + mvp[12];
+    const y1c = mvp[1] * bx + mvp[5] * by + mvp[9] * bz + mvp[13];
+    const w1c = mvp[3] * bx + mvp[7] * by + mvp[11] * bz + mvp[15];
+    if (!Number.isFinite(w0c) || !Number.isFinite(w1c)) return null;
+
+    let t0 = 0;
+    let t1 = 1;
+    const dx = x1c - x0c;
+    const dy = y1c - y0c;
+    const dw = w1c - w0c;
+    const clipPlane = (num0, denom) => {
+      if (Math.abs(denom) < 1e-9) return num0 >= 0;
+      const tHit = -num0 / denom;
+      if (denom > 0) {
+        if (tHit > t1) return false;
+        if (tHit > t0) t0 = tHit;
+      } else {
+        if (tHit < t0) return false;
+        if (tHit < t1) t1 = tHit;
+      }
+      return t0 <= t1;
+    };
+
+    const margin = 1.06;
+    if (!clipPlane(w0c - epsW, dw)) return null;
+    if (!clipPlane(margin * w0c + x0c, margin * dw + dx)) return null;
+    if (!clipPlane(margin * w0c - x0c, margin * dw - dx)) return null;
+    if (!clipPlane(margin * w0c + y0c, margin * dw + dy)) return null;
+    if (!clipPlane(margin * w0c - y0c, margin * dw - dy)) return null;
+
+    const cx0 = x0c + dx * t0;
+    const cy0 = y0c + dy * t0;
+    const cw0 = w0c + dw * t0;
+    const cx1 = x0c + dx * t1;
+    const cy1 = y0c + dy * t1;
+    const cw1 = w0c + dw * t1;
+    if (cw0 <= 1e-4 || cw1 <= 1e-4) return null;
+    const sx0 = ((cx0 / cw0) * 0.5 + 0.5) * ow;
+    const sy0 = (0.5 - (cy0 / cw0) * 0.5) * oh;
+    const sx1 = ((cx1 / cw1) * 0.5 + 0.5) * ow;
+    const sy1 = (0.5 - (cy1 / cw1) * 0.5) * oh;
+    if (!Number.isFinite(sx0) || !Number.isFinite(sy0) || !Number.isFinite(sx1) || !Number.isFinite(sy1)) return null;
+    return { x0: sx0, y0: sy0, x1: sx1, y1: sy1 };
   }
 
   _projectClippedPolygon(mvp, localVerts, ow, oh, epsW = 0.5) {
@@ -6824,19 +7452,18 @@ export class RendererEngine {
   }
 
   drawBlender3DFloorAndTriad(octx, project, mats, ow, oh, frame = 0) {
-    const { pvMat, cam, camDist } = mats;
-    const effInvZoom = 1 / Math.max(MIN_UNBOUNDED_ZOOM, cam.zoom || 1);
-    const approxDist = Math.max(16, (camDist + Math.abs(cam.z || 0)) * effInvZoom);
-    // Smooth two-octave grid blending so grid spacing never pops/flickers while orbiting or dollying
+    const { pvMat, viewMat, cam, camDist } = mats;
+    const approxDist = Math.max(16, mats.eyeDist || (camDist / Math.max(MIN_UNBOUNDED_ZOOM, cam.zoom || 1)));
+    // Smooth two-octave grid blending so grid spacing scales strictly with eye distance and stays world-anchored
     const logStep = Math.log2(Math.max(16, approxDist * 0.30));
     const loPow = Math.floor(logStep);
     const frac = Math.max(0, Math.min(1, logStep - loPow));
     const stepFine = Math.pow(2, loPow);
     const stepCoarse = stepFine * 2;
     const fineFade = 1 - Math.max(0, Math.min(1, (frac - 0.25) / 0.7));
-    const halfCells = 8;
+    const halfCells = 12;
     const halfSpan = stepCoarse * halfCells;
-    const floorY = -project.height * 0.45; // World Y down -> negative is bottom half of frame
+    const floorY = -project.height * 0.45; // Fixed world Y floor plane
     const centerX = Math.round((cam.x || 0) / stepCoarse) * stepCoarse;
     const centerZ = Math.round((cam.z || 0) / stepCoarse) * stepCoarse;
     const minX = centerX - halfSpan;
@@ -6845,35 +7472,21 @@ export class RendererEngine {
     const maxZ = centerZ + halfSpan;
     const isSceneView = this.viewport3D?.viewMode === 'scene';
     const axisLock = this.viewport3D?.axisLock || 'free';
+    const segEpsW = Math.max(12, (mats.nearPlane || 16) * 0.85);
 
     octx.save();
     octx.lineCap = 'round';
     octx.lineJoin = 'round';
 
     const drawGridLine = (ax, az, bx, bz, strokeStyle, lineWidth) => {
-      const segs = 3;
-      for (let s = 0; s < segs; s++) {
-        const t0 = s / segs;
-        const t1 = (s + 1) / segs;
-        const seg = this.projectClippedSegment(
-          pvMat,
-          ax + (bx - ax) * t0,
-          floorY,
-          az + (bz - az) * t0,
-          ax + (bx - ax) * t1,
-          floorY,
-          az + (bz - az) * t1,
-          ow,
-          oh
-        );
-        if (!seg) continue;
-        octx.strokeStyle = strokeStyle;
-        octx.lineWidth = lineWidth;
-        octx.beginPath();
-        octx.moveTo(seg.x0, seg.y0);
-        octx.lineTo(seg.x1, seg.y1);
-        octx.stroke();
-      }
+      const seg = this.projectClippedSegment(pvMat, ax, floorY, az, bx, floorY, bz, ow, oh, segEpsW);
+      if (!seg) return;
+      octx.strokeStyle = strokeStyle;
+      octx.lineWidth = lineWidth;
+      octx.beginPath();
+      octx.moveTo(seg.x0, seg.y0);
+      octx.lineTo(seg.x1, seg.y1);
+      octx.stroke();
     };
 
     // Minor fine grid octave (fades smoothly)
@@ -6883,7 +7496,8 @@ export class RendererEngine {
         if (i % 2 === 0) continue; // Coarse pass handles even lines
         const gx = centerX + i * stepFine;
         const gz = centerZ + i * stepFine;
-        const edgeFade = Math.max(0.15, 1 - (Math.abs(i) / (fineCells + 1)) * 0.72);
+        if (Math.abs(gx) < 0.5 || Math.abs(gz) < 0.5) continue;
+        const edgeFade = Math.max(0.14, 1 - (Math.abs(i) / (fineCells + 1)) * 0.74);
         const alpha = (0.14 * fineFade * edgeFade).toFixed(3);
         drawGridLine(gx, minZ, gx, maxZ, `rgba(148, 163, 184, ${alpha})`, 1);
         drawGridLine(minX, gz, maxX, gz, `rgba(148, 163, 184, ${alpha})`, 1);
@@ -6894,7 +7508,7 @@ export class RendererEngine {
     for (let i = -halfCells; i <= halfCells; i++) {
       const gx = centerX + i * stepCoarse;
       const gz = centerZ + i * stepCoarse;
-      const edgeFade = Math.max(0.22, 1 - (Math.abs(i) / (halfCells + 1)) * 0.62);
+      const edgeFade = Math.max(0.20, 1 - (Math.abs(i) / (halfCells + 1)) * 0.65);
       const alpha = (0.22 * edgeFade).toFixed(3);
       if (Math.abs(gx) > 1) {
         drawGridLine(gx, minZ, gx, maxZ, `rgba(148, 163, 184, ${alpha})`, 1);
@@ -6904,40 +7518,58 @@ export class RendererEngine {
       }
     }
 
-    // Permanent, continuous world-anchored Red X-axis (Z = 0) & Blue Z-axis (X = 0) on the 3D floor
-    const axisReach = Math.max(halfSpan * 2.2, Math.abs(cam.x || 0) + halfSpan * 1.6, Math.abs(cam.z || 0) + halfSpan * 1.6, 3600);
+    // Fixed world-anchored Red X-axis (Z = 0) & Blue Z-axis (X = 0) on the 3D floor (clip-exact 4D segments)
+    const WORLD_AXIS_EXTENT = 60000;
     const drawWorldFloorAxis = (isXAxis) => {
       const active = axisLock === (isXAxis ? 'x' : 'z');
       const color = isXAxis
         ? (active ? 'rgba(255, 92, 92, 0.98)' : 'rgba(255, 82, 82, 0.88)')
         : (active ? 'rgba(96, 165, 250, 0.98)' : 'rgba(79, 139, 255, 0.88)');
-      const segs = 8;
+      const seg = isXAxis
+        ? this.projectClippedSegment(pvMat, -WORLD_AXIS_EXTENT, floorY, 0, WORLD_AXIS_EXTENT, floorY, 0, ow, oh, segEpsW)
+        : this.projectClippedSegment(pvMat, 0, floorY, -WORLD_AXIS_EXTENT, 0, floorY, WORLD_AXIS_EXTENT, ow, oh, segEpsW);
+      if (!seg) return;
       octx.strokeStyle = color;
       octx.lineWidth = active ? 2.6 : 1.9;
-      for (let s = 0; s < segs; s++) {
-        const t0 = -axisReach + (2 * axisReach * s) / segs;
-        const t1 = -axisReach + (2 * axisReach * (s + 1)) / segs;
-        const seg = isXAxis
-          ? this.projectClippedSegment(pvMat, t0, floorY, 0, t1, floorY, 0, ow, oh)
-          : this.projectClippedSegment(pvMat, 0, floorY, t0, 0, floorY, t1, ow, oh);
-        if (!seg) continue;
-        octx.beginPath();
-        octx.moveTo(seg.x0, seg.y0);
-        octx.lineTo(seg.x1, seg.y1);
-        octx.stroke();
-      }
+      octx.beginPath();
+      octx.moveTo(seg.x0, seg.y0);
+      octx.lineTo(seg.x1, seg.y1);
+      octx.stroke();
     };
     drawWorldFloorAxis(true);  // Red X-axis
     drawWorldFloorAxis(false); // Blue Z-axis
 
-    const badgeAlpha = this.get3DBadgeAlpha();
-
-    // World Center Origin (0, 0, 0) drop-stem to floor intersection (0, floorY, 0) + crisp origin marker
-    // Automatically fades out & disappears after 2s of inactivity
-    if (badgeAlpha > 0.01) {
+    const pFloorAnchor = this.projectMatPoint(pvMat, 0, floorY, 0, ow, oh);
+    if (pFloorAnchor && pFloorAnchor.w >= segEpsW) {
       octx.save();
-      octx.globalAlpha = badgeAlpha;
-      const originDrop = this.projectClippedSegment(pvMat, 0, 0, 0, 0, floorY, 0, ow, oh);
+      octx.strokeStyle = 'rgba(226, 232, 240, 0.55)';
+      octx.lineWidth = 1.1;
+      octx.beginPath();
+      octx.arc(pFloorAnchor.x, pFloorAnchor.y, 3.2, 0, Math.PI * 2);
+      octx.stroke();
+      octx.restore();
+    }
+
+    // World Center Origin (0, 0, 0): crisp Origin dot is always interactive; dashed drop-stem & label appear only when clicked
+    const pOrigin = this.projectMatPoint(pvMat, 0, 0, 0, ow, oh);
+    this.lastOriginHit = pOrigin ? { x: pOrigin.x, y: pOrigin.y, r: 22 } : null;
+    if (pOrigin) {
+      octx.save();
+      octx.strokeStyle = '#69F0AE';
+      octx.fillStyle = '#0B1220';
+      octx.lineWidth = 1.6;
+      octx.beginPath();
+      octx.arc(pOrigin.x, pOrigin.y, isSceneView ? 5.5 : 4, 0, Math.PI * 2);
+      octx.fill();
+      octx.stroke();
+      octx.fillStyle = '#69F0AE';
+      octx.beginPath();
+      octx.arc(pOrigin.x, pOrigin.y, 1.8, 0, Math.PI * 2);
+      octx.fill();
+      octx.restore();
+    }
+    if (this._originBadgeVisible && !this.isPlaybackActive) {
+      const originDrop = this.projectClippedSegment(pvMat, 0, 0, 0, 0, floorY, 0, ow, oh, segEpsW);
       if (originDrop) {
         octx.save();
         octx.setLineDash([4, 3]);
@@ -6949,20 +7581,8 @@ export class RendererEngine {
         octx.stroke();
         octx.restore();
       }
-      const pOrigin = this.projectMatPoint(pvMat, 0, 0, 0, ow, oh);
       if (pOrigin) {
         octx.save();
-        octx.strokeStyle = '#69F0AE';
-        octx.fillStyle = '#0B1220';
-        octx.lineWidth = 1.6;
-        octx.beginPath();
-        octx.arc(pOrigin.x, pOrigin.y, isSceneView ? 5.5 : 4, 0, Math.PI * 2);
-        octx.fill();
-        octx.stroke();
-        octx.fillStyle = '#69F0AE';
-        octx.beginPath();
-        octx.arc(pOrigin.x, pOrigin.y, 1.8, 0, Math.PI * 2);
-        octx.fill();
         octx.font = 'bold 9px system-ui, sans-serif';
         octx.textAlign = 'left';
         octx.textBaseline = 'middle';
@@ -6976,10 +7596,9 @@ export class RendererEngine {
         octx.fillText(oTxt, ox + 1, oy);
         octx.restore();
       }
-      octx.restore();
     }
 
-    // In Blender Scene Orbit mode, draw a true 3D solid/shaded Render Camera (Body Box + 4-Sided Lens Prism + Frustum)
+    // In Blender Scene Orbit mode, draw a rigid solid/shaded 3D Render Camera (Body Box + Solid 3D EVF + Lens Hood + Coated Front Glass + Frustum)
     if (isSceneView) {
       const rc = this.resolveRenderCameraPose(project, frame, true);
       const invZoom = 1 / Math.max(MIN_UNBOUNDED_ZOOM, rc.zoom || 1);
@@ -6988,14 +7607,19 @@ export class RendererEngine {
       rcWorld = Mat4.rotateY(rcWorld, (-(rc.rotY || 0) * Math.PI) / 180);
       rcWorld = Mat4.rotateX(rcWorld, (-(rc.rotX || 0) * Math.PI) / 180);
       rcWorld = Mat4.rotateZ(rcWorld, ((rc.rotZ || 0) * Math.PI) / 180);
-      rcWorld = Mat4.scale(rcWorld, invZoom, invZoom, 1);
 
       const mvpFrustum = Mat4.multiply(pvMat, rcWorld);
+      const rcEyeMat = Mat4.multiply(viewMat, rcWorld);
+      const xformEye = (v) => [
+        rcEyeMat[0] * v[0] + rcEyeMat[4] * v[1] + rcEyeMat[8] * v[2] + rcEyeMat[12],
+        rcEyeMat[1] * v[0] + rcEyeMat[5] * v[1] + rcEyeMat[9] * v[2] + rcEyeMat[13],
+        rcEyeMat[2] * v[0] + rcEyeMat[6] * v[1] + rcEyeMat[10] * v[2] + rcEyeMat[14]
+      ];
       const depth = camDist * 0.34;
-      const hwFr = (project.width * 0.5) * (depth / camDist) * 0.85;
-      const hhFr = (project.height * 0.5) * (depth / camDist) * 0.85;
+      const hwFr = (project.width * 0.5) * (depth / camDist) * 0.85 * invZoom;
+      const hhFr = (project.height * 0.5) * (depth / camDist) * 0.85 * invZoom;
 
-      // True 3D camera dimensions around eye point (0, 0, camDist)
+      // Rigid 3D cinema camera proportions around optical eye (0, 0, camDist)
       const u = Math.max(54, Math.min(180, camDist * 0.115));
       const bw = u * 0.64;
       const bh = u * 0.44;
@@ -7013,44 +7637,76 @@ export class RendererEngine {
       const b4 = [-bw, bh, zBack];   const b5 = [bw, bh, zBack];
       const b6 = [bw, -bh, zBack];   const b7 = [-bw, -bh, zBack];
 
-      // 4-sided Lens Prism / Pyramid vertices connecting mount on zFront to hood aperture on zPrism
+      // 4-sided Lens Hood Cone vertices connecting mount on zFront to hood aperture on zPrism
       const m0 = [-lw, lh, zFront];  const m1 = [lw, lh, zFront];
       const m2 = [lw, -lh, zFront];  const m3 = [-lw, -lh, zFront];
       const p0 = [-pw, ph, zPrism];  const p1 = [pw, ph, zPrism];
       const p2 = [pw, -ph, zPrism];  const p3 = [-pw, -ph, zPrism];
 
-      // Top Orientation / EVF Viewfinder Triangle above camera roof
-      const evf0 = [-u * 0.26, bh + u * 0.26, zFront + u * 0.12];
-      const evf1 = [u * 0.26, bh + u * 0.26, zFront + u * 0.12];
-      const evf2 = [0, bh + u * 0.56, zFront + u * 0.36];
+      // Solid 3D EVF Viewfinder Prism above camera roof
+      const eb0 = [-u * 0.24, bh, zFront + u * 0.08];
+      const eb1 = [ u * 0.24, bh, zFront + u * 0.08];
+      const eb2 = [ u * 0.20, bh, zFront + u * 0.56];
+      const eb3 = [-u * 0.20, bh, zFront + u * 0.56];
+      const et0 = [-u * 0.16, bh + u * 0.26, zFront + u * 0.14];
+      const et1 = [ u * 0.16, bh + u * 0.26, zFront + u * 0.14];
+      const et2 = [ u * 0.12, bh + u * 0.22, zFront + u * 0.52];
+      const et3 = [-u * 0.12, bh + u * 0.22, zFront + u * 0.52];
 
+      // Vertex order strictly guarantees (v1 - v0) x (v2 - v0) points OUTWARD in local right-handed coords (+X right, +Y up, +Z back)
       const rawFaces = [
-        { verts: [b4, b5, b6, b7], fill: 'rgba(30, 41, 59, 0.94)', stroke: 'rgba(255, 193, 7, 0.92)', tag: 'back' },
-        { verts: [b0, b3, b7, b4], fill: 'rgba(51, 65, 85, 0.90)', stroke: 'rgba(255, 193, 7, 0.86)' },
-        { verts: [b1, b5, b6, b2], fill: 'rgba(71, 85, 105, 0.90)', stroke: 'rgba(255, 193, 7, 0.86)' },
-        { verts: [b0, b4, b5, b1], fill: 'rgba(100, 116, 139, 0.92)', stroke: 'rgba(255, 193, 7, 0.92)' },
-        { verts: [b3, b2, b6, b7], fill: 'rgba(15, 23, 42, 0.92)', stroke: 'rgba(255, 193, 7, 0.80)' },
-        { verts: [b0, b1, b2, b3], fill: 'rgba(38, 50, 70, 0.90)', stroke: 'rgba(255, 193, 7, 0.92)' },
-        // Top EVF pyramid
-        { verts: [evf0, evf1, evf2], fill: 'rgba(255, 193, 7, 0.82)', stroke: 'rgba(255, 235, 140, 0.95)' },
-        // 4-sided Lens Prism cone
-        { verts: [m0, m1, p1, p0], fill: 'rgba(255, 193, 7, 0.24)', stroke: 'rgba(255, 193, 7, 0.95)' },
-        { verts: [m1, m2, p2, p1], fill: 'rgba(245, 158, 11, 0.18)', stroke: 'rgba(255, 193, 7, 0.90)' },
-        { verts: [m2, m3, p3, p2], fill: 'rgba(217, 119, 6, 0.16)', stroke: 'rgba(255, 193, 7, 0.85)' },
-        { verts: [m3, m0, p0, p3], fill: 'rgba(245, 158, 11, 0.20)', stroke: 'rgba(255, 193, 7, 0.90)' }
+        // Camera Body Box (solid opaque)
+        { verts: [b4, b7, b6, b5], fill: 'rgba(30, 41, 59, 0.99)', stroke: 'rgba(255, 193, 7, 0.94)', tag: 'back' },
+        { verts: [b0, b1, b2, b3], fill: 'rgba(38, 50, 70, 0.99)', stroke: 'rgba(255, 193, 7, 0.94)' },
+        { verts: [b4, b0, b3, b7], fill: 'rgba(51, 65, 85, 0.99)', stroke: 'rgba(255, 193, 7, 0.88)' },
+        { verts: [b1, b5, b6, b2], fill: 'rgba(71, 85, 105, 0.99)', stroke: 'rgba(255, 193, 7, 0.88)' },
+        { verts: [b0, b4, b5, b1], fill: 'rgba(100, 116, 139, 0.99)', stroke: 'rgba(255, 193, 7, 0.94)' },
+        { verts: [b3, b2, b6, b7], fill: 'rgba(15, 23, 42, 0.99)', stroke: 'rgba(255, 193, 7, 0.84)' },
+        // Solid 3D EVF Viewfinder Prism
+        { verts: [et0, et3, et2, et1], fill: 'rgba(251, 191, 36, 0.96)', stroke: 'rgba(255, 237, 160, 0.98)' },
+        { verts: [et0, et1, eb1, eb0], fill: 'rgba(245, 158, 11, 0.96)', stroke: 'rgba(255, 224, 130, 0.95)' },
+        { verts: [et3, eb3, eb2, et2], fill: 'rgba(180, 83, 9, 0.96)', stroke: 'rgba(255, 193, 7, 0.92)' },
+        { verts: [et3, et0, eb0, eb3], fill: 'rgba(217, 119, 6, 0.96)', stroke: 'rgba(255, 213, 79, 0.92)' },
+        { verts: [et1, et2, eb2, eb1], fill: 'rgba(245, 158, 11, 0.96)', stroke: 'rgba(255, 224, 130, 0.95)' },
+        // 4-sided Lens Hood & Solid Coated Front Glass
+        { verts: [m0, m1, p1, p0], fill: 'rgba(55, 65, 81, 0.97)', stroke: 'rgba(255, 193, 7, 0.96)' },
+        { verts: [m1, m2, p2, p1], fill: 'rgba(42, 52, 68, 0.97)', stroke: 'rgba(255, 193, 7, 0.92)' },
+        { verts: [m2, m3, p3, p2], fill: 'rgba(17, 24, 39, 0.97)', stroke: 'rgba(255, 193, 7, 0.88)' },
+        { verts: [m3, m0, p0, p3], fill: 'rgba(30, 41, 59, 0.97)', stroke: 'rgba(255, 193, 7, 0.92)' },
+        { verts: [p0, p1, p2, p3], fill: 'rgba(15, 23, 42, 0.90)', stroke: 'rgba(255, 193, 7, 0.96)', tag: 'frontLens' }
       ];
 
-      // Compute clipped screen polygons & painter-sort back-to-front by average clip w (larger w = further from Scene eye)
+      // Eye-space backface culling + unclipped eye-space distance sort so Render Cam stays rock-solid from all 360° angles
+      const clipEpsW = Math.max(12, (mats.nearPlane || 16) * 0.9);
       const sortedFaces = [];
       for (const f of rawFaces) {
-        const pts = this._projectClippedPolygon(mvpFrustum, f.verts, ow, oh, 1.0);
+        const eVerts = f.verts.map(xformEye);
+        const e0 = eVerts[0];
+        const e1 = eVerts[1];
+        const e2 = eVerts[2];
+        const u1 = [e1[0] - e0[0], e1[1] - e0[1], e1[2] - e0[2]];
+        const u2 = [e2[0] - e0[0], e2[1] - e0[1], e2[2] - e0[2]];
+        const nx = u1[1] * u2[2] - u1[2] * u2[1];
+        const ny = u1[2] * u2[0] - u1[0] * u2[2];
+        const nz = u1[0] * u2[1] - u1[1] * u2[0];
+        let cx = 0, cy = 0, cz = 0;
+        for (let vi = 0; vi < eVerts.length; vi++) {
+          cx += eVerts[vi][0];
+          cy += eVerts[vi][1];
+          cz += eVerts[vi][2];
+        }
+        cx /= eVerts.length;
+        cy /= eVerts.length;
+        cz /= eVerts.length;
+        // Backface cull: outward normal must point toward eye origin (dot(normal, centroid) < 0)
+        if (nx * cx + ny * cy + nz * cz >= 0) continue;
+
+        const pts = this._projectClippedPolygon(mvpFrustum, f.verts, ow, oh, clipEpsW);
         if (!pts) continue;
-        let avgW = 0;
-        for (const p of pts) avgW += p.w;
-        avgW /= pts.length;
-        sortedFaces.push({ ...f, pts, avgW });
+        const distSq = cx * cx + cy * cy + cz * cz;
+        sortedFaces.push({ ...f, pts, distSq });
       }
-      sortedFaces.sort((a, b) => b.avgW - a.avgW);
+      sortedFaces.sort((a, b) => b.distSq - a.distSq);
 
       // Draw extended forward sight frustum frame & dashed pyramid rays first
       const frCorners = [
@@ -7064,7 +7720,7 @@ export class RendererEngine {
       for (let i = 0; i < 4; i++) {
         const a = frCorners[i];
         const b = frCorners[(i + 1) % 4];
-        const seg = this.projectClippedSegment(mvpFrustum, a[0], a[1], a[2], b[0], b[1], b[2], ow, oh);
+        const seg = this.projectClippedSegment(mvpFrustum, a[0], a[1], a[2], b[0], b[1], b[2], ow, oh, clipEpsW);
         if (seg) {
           octx.beginPath();
           octx.moveTo(seg.x0, seg.y0);
@@ -7082,7 +7738,8 @@ export class RendererEngine {
           mvpFrustum,
           lensPts[i][0], lensPts[i][1], lensPts[i][2],
           frCorners[i][0], frCorners[i][1], frCorners[i][2],
-          ow, oh
+          ow, oh,
+          clipEpsW
         );
         if (seg) {
           octx.beginPath();
@@ -7093,7 +7750,7 @@ export class RendererEngine {
       }
       octx.restore();
 
-      // Render solid shaded 3D Render Cam body + lens prism back-to-front
+      // Render rigid solid shaded 3D Render Cam body + EVF + lens hood back-to-front
       for (const face of sortedFaces) {
         octx.fillStyle = face.fill;
         octx.strokeStyle = face.stroke;
@@ -7115,10 +7772,10 @@ export class RendererEngine {
             [bw * 0.42, -bh * 0.52, zBack + 1],
             [-bw * 0.62, -bh * 0.52, zBack + 1]
           ];
-          const lcdPts = this._projectClippedPolygon(mvpFrustum, lcdVerts, ow, oh, 1.0);
+          const lcdPts = this._projectClippedPolygon(mvpFrustum, lcdVerts, ow, oh, clipEpsW);
           if (lcdPts) {
-            octx.fillStyle = 'rgba(14, 116, 144, 0.55)';
-            octx.strokeStyle = 'rgba(125, 211, 252, 0.72)';
+            octx.fillStyle = 'rgba(14, 116, 144, 0.65)';
+            octx.strokeStyle = 'rgba(125, 211, 252, 0.80)';
             octx.lineWidth = 1;
             octx.beginPath();
             octx.moveTo(lcdPts[0].x, lcdPts[0].y);
@@ -7128,22 +7785,54 @@ export class RendererEngine {
             octx.stroke();
           }
           const recDot = this.projectMatPoint(mvpFrustum, bw * 0.68, bh * 0.58, zBack + 1, ow, oh);
-          if (recDot) {
+          if (recDot && recDot.w >= clipEpsW) {
             octx.fillStyle = '#EF4444';
             octx.beginPath();
             octx.arc(recDot.x, recDot.y, 3.2, 0, Math.PI * 2);
             octx.fill();
           }
+        } else if (face.tag === 'frontLens') {
+          const pGlassC = this.projectMatPoint(mvpFrustum, 0, 0, zPrism - 1, ow, oh);
+          const pGlassR = this.projectMatPoint(mvpFrustum, pw * 0.42, 0, zPrism - 1, ow, oh);
+          if (pGlassC && pGlassR && pGlassC.w >= clipEpsW && pGlassR.w >= clipEpsW) {
+            const gr = Math.max(2, Math.min(48, Math.hypot(pGlassR.x - pGlassC.x, pGlassR.y - pGlassC.y)));
+            octx.save();
+            octx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
+            octx.fillStyle = 'rgba(14, 116, 144, 0.45)';
+            octx.lineWidth = 1.25;
+            octx.beginPath();
+            octx.arc(pGlassC.x, pGlassC.y, gr, 0, Math.PI * 2);
+            octx.fill();
+            octx.stroke();
+            octx.restore();
+          }
         }
       }
 
-      // Render Cam full (X, Y, Z) badge anchored at top of camera housing (fades out after 2s idle)
-      if (badgeAlpha > 0.01) {
+      // Track Render Cam 2D screen bounds for click-to-toggle badge hit testing
+      let minRcX = Infinity;
+      let minRcY = Infinity;
+      let maxRcX = -Infinity;
+      let maxRcY = -Infinity;
+      const rcHullPts = [b0, b1, b2, b3, b4, b5, b6, b7, p0, p1, p2, p3, et0, et1, et2, et3];
+      for (let i = 0; i < rcHullPts.length; i++) {
+        const hp = this.projectMatPoint(mvpFrustum, rcHullPts[i][0], rcHullPts[i][1], rcHullPts[i][2], ow, oh);
+        if (!hp || hp.w < clipEpsW) continue;
+        if (hp.x < minRcX) minRcX = hp.x;
+        if (hp.y < minRcY) minRcY = hp.y;
+        if (hp.x > maxRcX) maxRcX = hp.x;
+        if (hp.y > maxRcY) maxRcY = hp.y;
+      }
+      this.lastRenderCamHit = (Number.isFinite(minRcX) && Number.isFinite(maxRcX))
+        ? { minX: minRcX, minY: minRcY, maxX: maxRcX, maxY: maxRcY }
+        : null;
+
+      // Render Cam full (X, Y, Z) badge anchored at top of camera housing (shown only on click)
+      if (this._renderCamBadgeVisible && !this.isPlaybackActive) {
         const pCamLabel = this.projectMatPoint(mvpFrustum, 0, bh + u * 0.75, (zFront + zBack) * 0.5, ow, oh)
           || this.projectMatPoint(mvpFrustum, 0, 0, camDist, ow, oh);
         if (pCamLabel) {
           octx.save();
-          octx.globalAlpha = badgeAlpha;
           const lbl = `RENDER CAM (X:${Math.round(rc.x || 0)}, Y:${Math.round(rc.y || 0)}, Z:${Math.round(rc.z || 0)})`;
           octx.font = 'bold 9.5px system-ui, sans-serif';
           const ltw = octx.measureText(lbl).width + 12;
@@ -7174,11 +7863,9 @@ export class RendererEngine {
       octx.moveTo(pad + cLen, oh - pad); octx.lineTo(pad, oh - pad); octx.lineTo(pad, oh - pad - cLen);
       octx.stroke();
 
-      // Render Cam (X,Y,Z) badge in Camera View too when revealed (fades out after 2s idle)
-      if (badgeAlpha > 0.01) {
+      if (this._renderCamBadgeVisible && !this.isPlaybackActive) {
         const rc = this.resolveRenderCameraPose(project, frame, true);
         octx.save();
-        octx.globalAlpha = badgeAlpha;
         const lbl = `RENDER CAM (X:${Math.round(rc.x || 0)}, Y:${Math.round(rc.y || 0)}, Z:${Math.round(rc.z || 0)})`;
         octx.font = 'bold 9.5px system-ui, sans-serif';
         const ltw = octx.measureText(lbl).width + 12;
@@ -7426,6 +8113,8 @@ export class RendererEngine {
         this.lastTrackerBox = null;
         this.lastGizmoHandles = null;
         this.lastTriadHandles = null;
+        this.lastOriginHit = null;
+        this.lastRenderCamHit = null;
         this.renderedLayerQuads = [];
       }
       return;
@@ -7441,6 +8130,8 @@ export class RendererEngine {
     this.lastTrackerBox = null;
     this.lastGizmoHandles = null;
     this.lastTriadHandles = null;
+    this.lastOriginHit = null;
+    this.lastRenderCamHit = null;
     this.renderedLayerQuads = [];
 
     if (this.isPlaybackActive) {
@@ -8361,6 +9052,13 @@ export class RendererEngine {
       }
     }
 
+    if (this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene' && this.lastRenderCamHit) {
+      const rch = this.lastRenderCamHit;
+      if (px >= rch.minX - 12 && px <= rch.maxX + 12 && py >= rch.minY - 12 && py <= rch.maxY + 12) {
+        return 'render_cam_hit';
+      }
+    }
+
     const box = this.lastOverlayBox;
     if (box && !(this.viewport3D?.enabled && this.viewport3D.tool === 'camera')) {
       if (Array.isArray(box.corners) && box.corners.length >= 3) {
@@ -8384,6 +9082,12 @@ export class RendererEngine {
         return 'move';
       }
       if (Math.abs(lx) <= box.bw / 2 + 10 && Math.abs(ly) <= box.bh / 2 + 10) return 'move';
+    }
+
+    if (this.viewport3D?.enabled && this.lastOriginHit) {
+      if (Math.hypot(px - this.lastOriginHit.x, py - this.lastOriginHit.y) <= (this.lastOriginHit.r || 22)) {
+        return 'origin_badge_hit';
+      }
     }
 
     if (this.viewport3D?.enabled) {

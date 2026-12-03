@@ -1053,6 +1053,28 @@ export const KeyframeEngine = {
     const maxPadX = Math.min(520, Math.max(56, Math.ceil(maxAbsDx + 72)));
     const maxPadY = Math.min(360, Math.max(56, Math.ceil(maxAbsDy + 72)));
     const N = Math.max(1, Math.round(charCount) || 1);
+    const LUT_STEPS = 96;
+    for (const c of categories) {
+      if (!c.isCatAnimating) continue;
+      c.charPortion = N <= 1
+        ? 1
+        : (c.cat === 'combo'
+            ? Math.max(0.45, Math.min(0.75, 2.6 / Math.sqrt(N)))
+            : Math.max(0.28, Math.min(0.62, 2.2 / Math.sqrt(N))));
+      c.globalNorm = Math.max(0, Math.min(1, (frame - c.minF) / c.span));
+      c.luts = {};
+      const opts = { onlyPresetTag: c.cat };
+      for (const prop of c.propsUsed) {
+        const defVal = this.getDefaultPropValue(layer, prop);
+        const fb = base[prop] ?? defVal;
+        const lut = new Float32Array(LUT_STEPS + 1);
+        for (let s = 0; s <= LUT_STEPS; s++) {
+          const cf = c.minF + (s / LUT_STEPS) * c.span;
+          lut[s] = this.getValueAtFrame(layer, prop, cf, fb, opts);
+        }
+        c.luts[prop] = lut;
+      }
+    }
 
     return {
       active: true,
@@ -1069,24 +1091,22 @@ export const KeyframeEngine = {
         let dRotY = 0;
         let opMul = 1;
 
-        for (const c of categories) {
+        for (let ci = 0; ci < categories.length; ci++) {
+          const c = categories[ci];
           if (!c.isCatAnimating) continue;
-          const globalNorm = Math.max(0, Math.min(1, (frame - c.minF) / c.span));
-          const charPortion = N <= 1
-            ? 1
-            : (c.cat === 'combo'
-                ? Math.max(0.45, Math.min(0.75, 2.6 / Math.sqrt(N)))
-                : Math.max(0.28, Math.min(0.62, 2.2 / Math.sqrt(N))));
           const idxClamped = Math.max(0, Math.min(N - 1, charIndex));
-          const startNorm = N <= 1 ? 0 : (idxClamped / (N - 1)) * (1 - charPortion);
-          const u = Math.max(0, Math.min(1, (globalNorm - startNorm) / charPortion));
-          const charFrame = c.minF + u * c.span;
-          const opts = { onlyPresetTag: c.cat };
+          const startNorm = N <= 1 ? 0 : (idxClamped / (N - 1)) * (1 - c.charPortion);
+          const u = Math.max(0, Math.min(1, (c.globalNorm - startNorm) / c.charPortion));
+          const fIdx = u * LUT_STEPS;
+          const i0 = Math.min(LUT_STEPS - 1, fIdx | 0);
+          const frac = fIdx - i0;
 
-          for (const prop of c.propsUsed) {
+          for (let pi = 0; pi < c.propsUsed.length; pi++) {
+            const prop = c.propsUsed[pi];
+            const lut = c.luts[prop];
+            const val = lut[i0] + (lut[i0 + 1] - lut[i0]) * frac;
             const defVal = this.getDefaultPropValue(layer, prop);
             const fb = base[prop] ?? defVal;
-            const val = this.getValueAtFrame(layer, prop, charFrame, fb, opts);
             const rest = c.restVals[prop] ?? fb;
             if (prop === 'x') dx += (val - rest);
             else if (prop === 'y') dy += (val - rest);

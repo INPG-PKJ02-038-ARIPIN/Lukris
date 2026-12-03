@@ -526,6 +526,8 @@ export const TimelineEngine = {
       opacity: preset.opacity,
       glow: preset.glow,
       additive: Boolean(preset.additive),
+      parallax: preset.parallax ?? true,
+      parallaxStrength: preset.parallaxStrength ?? 0.78,
       seed: Math.floor(Math.random() * 900000) + 1000,
       colorSeed: Math.floor(Math.random() * 900000) + 1000,
       ...(overrides.envProps || {})
@@ -564,9 +566,15 @@ export const TimelineEngine = {
     const motionMode = ep.motionMode === 'free' ? 'free' : 'directed';
     const colorMode = ep.randomColors === true ? 'random' : (ep.colorMode === 'random' ? 'random' : 'dual');
     const colorSeed = Math.round(Number(ep.colorSeed) || seed);
+    const parallaxEnabled = ep.parallax !== false;
+    const parallaxStrength = Math.max(0, Math.min(2, Number(ep.parallaxStrength ?? 0.78)));
     const isCelestial = shape === 'sun' || shape === 'moon';
     const isCloud = shape === 'cloud';
     const isContinuousCelestial = isCelestial && speed < 45 && Math.abs(gravity) < 5 && Math.abs(wind) < 5;
+
+    const coreSpanX = Math.min(spreadX, Math.max(projW * 2.1, spreadX * 0.42));
+    const coreSpanY = Math.min(spreadY, Math.max(projH * 2.1, spreadY * 0.44));
+    const coreSpanZ = Math.min(spreadZ, Math.max(Math.max(projW, projH) * 2.2, spreadZ * 0.40));
 
     const dirX = Math.cos(el) * Math.sin(az);
     const dirY = Math.sin(el);
@@ -599,6 +607,11 @@ export const TimelineEngine = {
       const rz = hash01(seed + cycle * 43, i, 5) - 0.5;
       const speedScale = 0.65 + hash01(seed + cycle * 47, i, 6) * 0.7;
 
+      const isFocusedBand = !isCelestial && (i % 10) < 7;
+      const effSpanX = isFocusedBand ? coreSpanX : spreadX;
+      const effSpanY = isFocusedBand ? coreSpanY : spreadY;
+      const effSpanZ = isFocusedBand ? coreSpanZ : spreadZ;
+
       let pDirX = dirX;
       let pDirY = dirY;
       let pDirZ = dirZ;
@@ -610,34 +623,41 @@ export const TimelineEngine = {
         pDirZ = Math.cos(fEl) * Math.cos(fAz);
       }
 
-      let x0 = rx * spreadX;
+      let x0 = rx * effSpanX;
       let y0 = isCloud
-        ? (ry * spreadY * 0.55 - spreadY * 0.18)
-        : (ry * spreadY - Math.sign(pDirY * speed + gravity || 0) * (spreadY * 0.14));
-      let z0 = rz * spreadZ;
+        ? (ry * effSpanY * 0.55 - effSpanY * 0.18)
+        : (ry * effSpanY - Math.sign(pDirY * speed + gravity || 0) * (effSpanY * 0.14));
+      let z0 = rz * effSpanZ;
       if (isCelestial) {
         x0 = rx * spreadX * 0.65;
         y0 = -spreadY * (0.22 + 0.24 * hash01(seed + cycle * 13, i, 12));
         z0 = -Math.abs(spreadZ * 0.35) + rz * spreadZ * 0.25;
       }
 
-      const vx = pDirX * speed * speedScale + wind;
-      const vy = pDirY * speed * speedScale;
-      const vz = pDirZ * speed * speedScale;
+      const depthHalfZ = Math.max(400, effSpanZ * 0.5);
+      const spawnDepthNorm = Math.max(-1, Math.min(1, z0 / depthHalfZ));
+      const parallaxSpeedMul = (!isCelestial && parallaxEnabled)
+        ? Math.max(0.45, Math.min(1.65, 1 + spawnDepthNorm * 0.34 * Math.min(1.35, parallaxStrength)))
+        : 1;
+
+      const vx = (pDirX * speed * speedScale + wind) * parallaxSpeedMul;
+      const vy = pDirY * speed * speedScale * parallaxSpeedMul;
+      const vz = pDirZ * speed * speedScale * parallaxSpeedMul;
 
       const phaseW = hash01(seed, i, 7) * Math.PI * 2;
       const freeBoost = motionMode === 'free' ? 1.35 : 1.0;
-      const curlX = Math.sin(tNow * (motionMode === 'free' ? 1.65 : 2.1) + phaseW + i * 0.37) * turb * freeBoost;
-      const curlY = Math.cos(tNow * (motionMode === 'free' ? 1.35 : 1.7) + phaseW * 1.3 + i * 0.29) * (turb * 0.45 * freeBoost);
+      const curlX = Math.sin(tNow * (motionMode === 'free' ? 1.65 : 2.1) + phaseW + i * 0.37) * turb * freeBoost * parallaxSpeedMul;
+      const curlY = Math.cos(tNow * (motionMode === 'free' ? 1.35 : 1.7) + phaseW * 1.3 + i * 0.29) * (turb * 0.45 * freeBoost) * parallaxSpeedMul;
       const curlZ = Math.sin(tNow * (motionMode === 'free' ? 1.25 : 1.5) + phaseW * 0.8 + i * 0.53) * turb * freeBoost;
 
       const driftX = isContinuousCelestial ? Math.sin(tNow * Math.max(0.08, speed * 0.008) + phaseW) * (speed * 2.4) * pDirX : vx * elapsed;
-      const driftY = isContinuousCelestial ? Math.sin(tNow * Math.max(0.08, speed * 0.008) + phaseW * 0.7) * (speed * 1.8) * pDirY : (vy * elapsed + 0.5 * gravity * elapsed * elapsed);
+      const driftY = isContinuousCelestial ? Math.sin(tNow * Math.max(0.08, speed * 0.008) + phaseW * 0.7) * (speed * 1.8) * pDirY : (vy * elapsed + 0.5 * gravity * parallaxSpeedMul * elapsed * elapsed);
       const driftZ = isContinuousCelestial ? Math.cos(tNow * Math.max(0.07, speed * 0.006) + phaseW) * (speed * 2.0) * pDirZ : vz * elapsed;
 
       const px = x0 + driftX + curlX;
       const py = y0 + driftY + curlY;
       const pz = z0 + driftZ + curlZ;
+      const depthNorm = Math.max(-1, Math.min(1, pz / depthHalfZ));
 
       let fadeIn = u < 0.16 ? (u / 0.16) : 1;
       let fadeOut = u > 0.74 ? ((1 - u) / 0.26) : 1;
@@ -658,7 +678,7 @@ export const TimelineEngine = {
 
       const size = sizeMin + hash01(seed + cycle * 53, i, 8) * (sizeMax - sizeMin);
       const colorMix = hash01(seed, i, 9) > 0.45;
-      const tiltAngle = shape === 'rain' ? Math.atan2(vy + gravity * elapsed, vx || 0.001) - Math.PI / 2 : 0;
+      const tiltAngle = shape === 'rain' ? Math.atan2(vy + gravity * parallaxSpeedMul * elapsed, vx || 0.001) - Math.PI / 2 : 0;
       let colorHex = null;
       let colorRgb = null;
       if (colorMode === 'random') {
@@ -675,6 +695,7 @@ export const TimelineEngine = {
         x: px,
         y: py,
         z: pz,
+        depthNorm,
         size,
         alpha,
         tiltAngle,

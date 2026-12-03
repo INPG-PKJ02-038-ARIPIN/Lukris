@@ -2567,16 +2567,22 @@ class NativeGpuPreviewView(
             try { GLES20.glDeleteTextures(1, intArrayOf(entry.texId), 0) } catch (_: Exception) {}
         }
         imageTextures.clear()
-        for (entry in uploadedTextures.values) {
+        for ((key, entry) in uploadedTextures.entries.toList()) {
             if (entry.texId != 0) {
                 try { GLES20.glDeleteTextures(1, intArrayOf(entry.texId), 0) } catch (_: Exception) {}
                 entry.texId = 0
             }
+            if (entry.pendingBmp == null && !entry.dirty) {
+                uploadedTextures.remove(key)
+            }
         }
-        for (entry in lutTextures.values) {
+        for ((key, entry) in lutTextures.entries.toList()) {
             if (entry.texId != 0) {
                 try { GLES20.glDeleteTextures(1, intArrayOf(entry.texId), 0) } catch (_: Exception) {}
                 entry.texId = 0
+            }
+            if (entry.pendingBmp == null && !entry.dirty) {
+                lutTextures.remove(key)
             }
         }
         for (entry in aiMaskTextures.values) {
@@ -3811,7 +3817,7 @@ class NativeGpuPreviewView(
             uvRectY = first.uvRectY,
             uvRectW = first.uvRectW,
             uvRectH = first.uvRectH,
-            depthDiscard = if (useDepth) 1f else 0f
+            depthDiscard = 0f
         )
         for (i in (firstIdx + 1) until particles.size) {
             val p = particles[i]
@@ -3834,6 +3840,7 @@ class NativeGpuPreviewView(
             GLES20.glUniform4f(u.uUvRect, 0f, 0f, 1f, 1f)
         }
         GLES20.glUniform4f(u.uColorTint, 1f, 1f, 1f, 0f)
+        GLES20.glDepthMask(true)
     }
 
     private fun getOrUploadImageTexture(mediaId: String): Int? {

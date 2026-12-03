@@ -2282,6 +2282,15 @@ class MotionFlowApp {
       }
       if (this.isNativeGpuPreviewActive && window.AndroidBridge?.renderNativePreviewScene) {
         const canUploadTextures = Boolean(window.AndroidBridge?.uploadNativeTexture);
+        if (canUploadTextures && this._nativeTexTokens.size > 0 && window.AndroidBridge?.hasNativeTexture) {
+          for (const [tk, tok] of [...this._nativeTexTokens.entries()]) {
+            try {
+              if (!window.AndroidBridge.hasNativeTexture(tk, String(tok || '1'))) {
+                this._nativeTexTokens.delete(tk);
+              }
+            } catch {}
+          }
+        }
         const offload = this.renderer.buildNativeGpuScene(
           activeProject,
           activeFrame,
@@ -3759,6 +3768,8 @@ class MotionFlowApp {
     document.getElementById('btn3DToolRotate')?.classList.toggle('active', tool === 'rotate');
     document.getElementById('btn3DToolScale')?.classList.toggle('active', tool === 'scale');
     document.getElementById('btn3DToolCam')?.classList.toggle('active', tool === 'camera');
+    document.getElementById('btn3DToolPan')?.classList.toggle('active', tool === 'pan');
+    document.getElementById('btn3DToolElev')?.classList.toggle('active', tool === 'elev');
     document.getElementById('btn3DCamAutoRec')?.classList.toggle('active', Boolean(this.viewport3D?.autoRecord));
 
     const axisLock = this.viewport3D?.axisLock || 'free';
@@ -5767,10 +5778,10 @@ class MotionFlowApp {
           this.openSheet('sheetCamera');
         }],
         ['bi-snow2 text-info', 'Environment', () => {
-          const envLayer = this.project.layers.find((l) => l.type === 'environment');
+          const curF = Math.round(this.currentFrame);
+          const envLayer = this.project.layers.find((l) => l.type === 'environment' && curF >= l.startFrame && curF <= l.endFrame);
           if (envLayer) {
             this.selectLayer(envLayer.id);
-            if (!this.viewport3D.enabled) this.setViewport3DEnabled(true);
             this.openSheet('sheetEnvironment');
           } else {
             this.addEnvironmentLayerAndOpen('spheres');
@@ -7047,11 +7058,10 @@ class MotionFlowApp {
       TimelineEngine.normalizeTrackZOrder(this.project);
       this.selectedLayerId = layer.id;
     });
-    if (!this.viewport3D?.enabled) {
-      this.setViewport3DEnabled(true);
-    }
+    this.renderPreview();
     this.openSheet('sheetEnvironment');
-    this.showToast(`Environment 3D (${layer.name}) ditambahkan`);
+    const modeTag = this.viewport3D?.enabled ? '3D' : '2D Paralaks';
+    this.showToast(`Environment ${modeTag} (${layer.name}) ditambahkan`);
     return layer;
   }
 
@@ -7388,6 +7398,17 @@ class MotionFlowApp {
         const startMidY = (pts[0].y + pts[1].y) / 2;
         const isSceneView = this.viewport3D.viewMode === 'scene';
         const stage3D = !isSceneView && !this.viewport3D?.autoRecord;
+        if (gesture && !isSceneView && !stage3D && this.viewport3D?.autoRecord) {
+          if (gesture.mode === 'cam_orbit' && gesture.lastRY !== undefined) {
+            const rotCommit = { rotY: gesture.lastRY, rotX: gesture.lastRX };
+            if (gesture.lastRZ !== undefined) rotCommit.rotZ = gesture.lastRZ;
+            this.setCameraProps(rotCommit, false, true);
+          } else if ((gesture.mode === 'cam_pan' || gesture.mode === 'cam_elev') && gesture.lastX !== undefined) {
+            const posCommit = { x: gesture.lastX, y: gesture.lastY };
+            if (gesture.lastZ !== undefined) posCommit.z = gesture.lastZ;
+            this.setCameraProps(posCommit, false, true);
+          }
+        }
         const alreadyPushed = Boolean(gesture?.undoPushed);
         if (!isSceneView && !stage3D && !alreadyPushed) this.pushUndo();
         const origCam = isSceneView
@@ -7397,7 +7418,7 @@ class MotionFlowApp {
         gesture = {
           mode: 'cam_pinch_pan',
           isSceneView,
-          undoPushed: !isSceneView && !stage3D,
+          undoPushed: Boolean(alreadyPushed || (!isSceneView && !stage3D)),
           staged3DOnly: stage3D,
           dragStarted: true,
           startDist,
@@ -7418,7 +7439,7 @@ class MotionFlowApp {
         return;
       }
 
-      if (pointers.size > 1 || gesture?.mode === 'wait_all_lift') return;
+      if (pointers.size > 1) return;
 
       if (this.chromaPickerState?.active) {
         this.chromaPickerState.dragging = true;
@@ -7485,6 +7506,8 @@ class MotionFlowApp {
           accumDeg: 0,
           th,
           origCam,
+          curPose: { ...origCam },
+          curRotMat: this._buildCamRotMat(origCam.rotX || 0, origCam.rotY || 0, origCam.rotZ || 0),
           lastRecFrame: -999
         };
         return;
@@ -7505,7 +7528,17 @@ class MotionFlowApp {
           createdAt: performance.now(),
           startX: px,
           startY: py,
+          prevX: px,
+          prevY: py,
           origCam,
+          curX: Number(origCam.x || 0),
+          curY: Number(origCam.y || 0),
+          curZ: Number(origCam.z || 0),
+          curPose: { ...origCam },
+          curRotMat: this._buildCamRotMat(origCam.rotX || 0, origCam.rotY || 0, origCam.rotZ || 0),
+          camDist: this._get3DCameraBaseDistance(),
+          sx: Math.max(0.05, rect.width / Math.max(1, this.project.width)),
+          sy: Math.max(0.05, rect.height / Math.max(1, this.project.height)),
           lastRecFrame: -999
         };
         return;
@@ -7516,11 +7549,14 @@ class MotionFlowApp {
         const origCam = isSceneView
           ? { ...(this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam())) }
           : this.getEffectiveCamera(this.currentFrame);
-        const pendingLayerPick = this.viewport3D.tool !== 'camera'
+        const navTool = this.viewport3D?.tool || 'move';
+        const navMode = navTool === 'pan' ? 'cam_pan' : navTool === 'elev' ? 'cam_elev' : 'cam_orbit';
+        const isLockedNavTool = navTool === 'camera' || navTool === 'pan' || navTool === 'elev';
+        const pendingLayerPick = !isLockedNavTool
           ? this.renderer.hitTestAnyLayer(px, py)
           : null;
         gesture = {
-          mode: 'cam_orbit',
+          mode: navMode,
           isSceneView,
           undoPushed: false,
           staged3DOnly: !isSceneView && !this.viewport3D?.autoRecord,
@@ -7528,7 +7564,17 @@ class MotionFlowApp {
           createdAt: performance.now(),
           startX: px,
           startY: py,
+          prevX: px,
+          prevY: py,
           origCam,
+          curX: Number(origCam.x || 0),
+          curY: Number(origCam.y || 0),
+          curZ: Number(origCam.z || 0),
+          curPose: { ...origCam },
+          curRotMat: this._buildCamRotMat(origCam.rotX || 0, origCam.rotY || 0, origCam.rotZ || 0),
+          camDist: this._get3DCameraBaseDistance(),
+          sx: Math.max(0.05, rect.width / Math.max(1, this.project.width)),
+          sy: Math.max(0.05, rect.height / Math.max(1, this.project.height)),
           pendingLayerPick,
           lastRecFrame: -999
         };
@@ -7608,14 +7654,19 @@ class MotionFlowApp {
       if (pointers.has(e.pointerId)) {
         pointers.set(e.pointerId, { x: px, y: py });
       }
-      if (!gesture || gesture.mode === 'wait_all_lift') return;
+      if (!gesture) return;
 
       if (gesture.mode === 'origin_badge_hit' || gesture.mode === 'render_cam_hit') {
         if (pointers.size !== 1) return;
         const dist = Math.hypot(px - gesture.startX, py - gesture.startY);
         if (dist <= 8) return;
-        gesture.mode = 'cam_orbit';
+        const navTool = this.viewport3D?.tool || 'move';
+        gesture.mode = navTool === 'pan' ? 'cam_pan' : navTool === 'elev' ? 'cam_elev' : 'cam_orbit';
         gesture.dragStarted = true;
+        gesture.prevX = px;
+        gesture.prevY = py;
+        gesture.orbitAnchorX = px;
+        gesture.orbitAnchorY = py;
         this.renderer?.hide3DOriginAndCamBadges?.();
         if (!gesture.isSceneView && !gesture.staged3DOnly && !gesture.undoPushed) {
           this.pushUndo();
@@ -7633,22 +7684,35 @@ class MotionFlowApp {
         const curDist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
         const curMidX = (pts[0].x + pts[1].x) / 2;
         const curMidY = (pts[0].y + pts[1].y) / 2;
-        const { origCam, sx, sy, staged3DOnly, isSceneView } = gesture;
+        const { origCam, camDist, sx, sy, staged3DOnly, isSceneView } = gesture;
         const rawZoom = gesture.curZoom * (curDist / Math.max(12, gesture.prevDist || gesture.startDist));
-        const nextZoom = isSceneView
-          ? this._roundUnboundedZoom(Math.max(0.06, Math.min(24, rawZoom)))
-          : this._roundUnboundedZoom(rawZoom);
+        const nextZoom = this._roundUnboundedZoom(rawZoom);
         const stepZoom = this._safePositiveZoom((gesture.curZoom + nextZoom) * 0.5);
         const stepDx = curMidX - (gesture.prevMidX ?? gesture.startMidX);
         const stepDy = curMidY - (gesture.prevMidY ?? gesture.startMidY);
-        const panScaleX = 1 / (stepZoom * sx);
-        const panScaleY = 1 / (stepZoom * sy);
+        const camDistFactor = isSceneView
+          ? 1
+          : Math.max(0.18, Math.abs((camDist || 869) - gesture.curZ) / Math.max(1, camDist || 869));
+        const panScaleX = camDistFactor / (stepZoom * sx);
+        const panScaleY = camDistFactor / (stepZoom * sy);
         const rotM = gesture.origRotMat || (gesture.origRotMat = this._buildCamRotMat(origCam.rotX || 0, origCam.rotY || 0, origCam.rotZ || 0));
         const vx = stepDx * panScaleX;
         const vy = -stepDy * panScaleY;
-        gesture.curX = Number((gesture.curX - (rotM[0] * vx + rotM[1] * vy)).toFixed(1));
-        gesture.curY = Number((gesture.curY + (rotM[4] * vx + rotM[5] * vy)).toFixed(1));
-        gesture.curZ = Number((gesture.curZ - (rotM[8] * vx + rotM[9] * vy)).toFixed(1));
+        const axisLock = this.viewport3D?.axisLock || 'free';
+        const dWx = -(rotM[0] * vx + rotM[1] * vy);
+        const dWy = (rotM[4] * vx + rotM[5] * vy);
+        const dWz = -(rotM[8] * vx + rotM[9] * vy);
+        if (axisLock === 'x') {
+          gesture.curX = Number((gesture.curX + dWx).toFixed(1));
+        } else if (axisLock === 'y') {
+          gesture.curY = Number((gesture.curY + dWy).toFixed(1));
+        } else if (axisLock === 'z') {
+          gesture.curZ = Number((gesture.curZ + dWz + vy * 1.4).toFixed(1));
+        } else {
+          gesture.curX = Number((gesture.curX + dWx).toFixed(1));
+          gesture.curY = Number((gesture.curY + dWy).toFixed(1));
+          gesture.curZ = Number((gesture.curZ + dWz).toFixed(1));
+        }
         gesture.curZoom = nextZoom;
         gesture.prevDist = curDist;
         gesture.prevMidX = curMidX;
@@ -7681,6 +7745,87 @@ class MotionFlowApp {
         return;
       }
 
+      if (gesture.mode === 'cam_pan' || gesture.mode === 'cam_elev') {
+        if (pointers.size !== 1) return;
+        const dist = Math.hypot(px - gesture.startX, py - gesture.startY);
+        if (!gesture.dragStarted && dist < 3) return;
+        if (!gesture.dragStarted) {
+          gesture.dragStarted = true;
+          gesture.prevX = px;
+          gesture.prevY = py;
+          this.renderer?.hide3DOriginAndCamBadges?.();
+          if (!gesture.isSceneView && !gesture.staged3DOnly && !gesture.undoPushed) {
+            this.pushUndo();
+            gesture.undoPushed = true;
+          }
+        }
+        const stepDx = px - (gesture.prevX ?? px);
+        const stepDy = py - (gesture.prevY ?? py);
+        gesture.prevX = px;
+        gesture.prevY = py;
+        const { origCam, camDist, sx, sy, staged3DOnly, isSceneView } = gesture;
+        const curZoom = this._safePositiveZoom(origCam.zoom || 1);
+        const camDistFactor = isSceneView
+          ? 1
+          : Math.max(0.18, Math.abs((camDist || 869) - gesture.curZ) / Math.max(1, camDist || 869));
+        const unitScaleX = camDistFactor / (curZoom * sx);
+        const unitScaleY = camDistFactor / (curZoom * sy);
+        const rotM = gesture.curRotMat || this._buildCamRotMat(origCam.rotX || 0, origCam.rotY || 0, origCam.rotZ || 0);
+        const axisLock = this.viewport3D?.axisLock || 'free';
+        if (gesture.mode === 'cam_pan') {
+          const vx = stepDx * unitScaleX;
+          const vy = -stepDy * unitScaleY;
+          const dWx = -(rotM[0] * vx + rotM[1] * vy);
+          const dWy = (rotM[4] * vx + rotM[5] * vy);
+          const dWz = -(rotM[8] * vx + rotM[9] * vy);
+          if (axisLock !== 'y' && axisLock !== 'z') gesture.curX = Number((gesture.curX + dWx).toFixed(1));
+          if (axisLock !== 'x' && axisLock !== 'z') gesture.curY = Number((gesture.curY + dWy).toFixed(1));
+          if (axisLock === 'free' || axisLock === 'z') gesture.curZ = Number((gesture.curZ + (axisLock === 'z' ? vy * 1.6 : dWz)).toFixed(1));
+        } else {
+          // cam_elev: Vertical drag moves strictly Up/Down in World Y; Horizontal drag dollies forward/backward along view ray
+          if (axisLock !== 'x' && axisLock !== 'z') {
+            gesture.curY = Number((gesture.curY + stepDy * unitScaleY * 1.15).toFixed(1));
+          }
+          if (axisLock === 'x') {
+            gesture.curX = Number((gesture.curX - stepDx * unitScaleX).toFixed(1));
+          } else if (axisLock !== 'y') {
+            const dolly = -stepDx * unitScaleX * 1.45;
+            if (isSceneView) {
+              gesture.curX = Number((gesture.curX + rotM[2] * dolly).toFixed(1));
+              gesture.curY = Number((gesture.curY - rotM[6] * dolly).toFixed(1));
+              gesture.curZ = Number((gesture.curZ + rotM[10] * dolly).toFixed(1));
+            } else {
+              gesture.curZ = Number((gesture.curZ + dolly).toFixed(1));
+            }
+          }
+        }
+        const nextX = gesture.curX;
+        const nextY = gesture.curY;
+        const nextZ = gesture.curZ;
+        if (isSceneView) {
+          this.viewport3D.sceneCam.x = nextX;
+          this.viewport3D.sceneCam.y = nextY;
+          this.viewport3D.sceneCam.z = nextZ;
+          this.syncViewport3DUI();
+          this.renderPreview();
+          return;
+        }
+        const canKeyNow = !staged3DOnly && (!this.isPlaying || Math.abs(this.currentFrame - (gesture.lastRecFrame ?? -999)) >= 2);
+        this.setCameraProps(
+          { x: nextX, y: nextY, z: nextZ },
+          false,
+          staged3DOnly ? false : (canKeyNow ? null : false)
+        );
+        if (canKeyNow) gesture.lastRecFrame = this.currentFrame;
+        gesture.lastX = nextX;
+        gesture.lastY = nextY;
+        gesture.lastZ = nextZ;
+        const recPrefix = staged3DOnly ? 'Pending 3D · ' : (this.viewport3D.autoRecord ? 'REC · ' : '');
+        const tag = gesture.mode === 'cam_elev' ? 'Naik/Turun' : 'Pan 3D';
+        this.set3DHudReadout(`${recPrefix}${tag} (${Math.round(nextX)}, ${Math.round(nextY)}, ${Math.round(nextZ)})`);
+        return;
+      }
+
       if (gesture.mode === 'cam_orbit') {
         if (pointers.size !== 1) return;
         const dist = Math.hypot(px - gesture.startX, py - gesture.startY);
@@ -7689,33 +7834,56 @@ class MotionFlowApp {
           gesture.dragStarted = true;
           gesture.orbitAnchorX = px;
           gesture.orbitAnchorY = py;
+          gesture.prevX = px;
+          gesture.prevY = py;
           this.renderer?.hide3DOriginAndCamBadges?.();
           if (!gesture.isSceneView && !gesture.staged3DOnly && !gesture.undoPushed) {
             this.pushUndo();
             gesture.undoPushed = true;
           }
         }
-        const dx = px - (gesture.orbitAnchorX ?? gesture.startX);
-        const dy = py - (gesture.orbitAnchorY ?? gesture.startY);
-        const degPerPx = 180 / Math.max(260, Math.min(rect.width, rect.height) * 0.85);
+        const stepDx = px - (gesture.prevX ?? px);
+        const stepDy = py - (gesture.prevY ?? py);
+        gesture.prevX = px;
+        gesture.prevY = py;
+        const degPerPx = 180 / Math.max(240, Math.min(rect.width, rect.height) * 0.82);
         const axisLock = this.viewport3D?.axisLock || 'free';
-        const nextRY = axisLock === 'x' ? (gesture.origCam.rotY || 0) : Number(((gesture.origCam.rotY || 0) + dx * degPerPx).toFixed(1));
-        const nextRX = axisLock === 'y' ? (gesture.origCam.rotX || 0) : Number(((gesture.origCam.rotX || 0) + dy * degPerPx).toFixed(1));
+        const mCur = gesture.curRotMat || this._buildCamRotMat(gesture.origCam.rotX || 0, gesture.origCam.rotY || 0, gesture.origCam.rotZ || 0);
+        const refPose = gesture.curPose || gesture.origCam;
+        const dYawRad = (axisLock === 'x' || axisLock === 'z') ? 0 : (stepDx * degPerPx * Math.PI) / 180;
+        const dPitchRad = (axisLock === 'y' || axisLock === 'z') ? 0 : (stepDy * degPerPx * Math.PI) / 180;
+        const dRollRad = axisLock === 'z' ? (stepDx * degPerPx * Math.PI) / 180 : 0;
+        let mNext = mCur;
+        if (Math.abs(dPitchRad) > 1e-7) {
+          mNext = Mat4.multiply(Mat4.rotateX(Mat4.identity(), dPitchRad), mNext);
+        }
+        if (Math.abs(dYawRad) > 1e-7) {
+          mNext = Mat4.multiply(mNext, Mat4.rotateY(Mat4.identity(), dYawRad));
+        }
+        if (Math.abs(dRollRad) > 1e-7) {
+          mNext = Mat4.multiply(Mat4.rotateZ(Mat4.identity(), -dRollRad), mNext);
+        }
+        const dec = this._decomposeCamRotMat(mNext, refPose);
+        gesture.curRotMat = mNext;
+        gesture.curPose = dec;
+        const nextRY = Number(dec.rotY.toFixed(1));
+        const nextRX = Number(dec.rotX.toFixed(1));
+        const nextRZ = Number(dec.rotZ.toFixed(1));
         if (gesture.isSceneView) {
           this.viewport3D.sceneCam.rotY = nextRY;
           this.viewport3D.sceneCam.rotX = nextRX;
+          this.viewport3D.sceneCam.rotZ = nextRZ;
           this.syncViewport3DUI();
           this.renderPreview();
           return;
         }
         const canKeyNow = !gesture.staged3DOnly && (!this.isPlaying || Math.abs(this.currentFrame - (gesture.lastRecFrame ?? -999)) >= 2);
-        const rotUpdates = {};
-        if (axisLock !== 'x') rotUpdates.rotY = nextRY;
-        if (axisLock !== 'y') rotUpdates.rotX = nextRX;
+        const rotUpdates = { rotX: nextRX, rotY: nextRY, rotZ: nextRZ };
         this.setCameraProps(rotUpdates, false, gesture.staged3DOnly ? false : (canKeyNow ? null : false));
         if (canKeyNow) gesture.lastRecFrame = this.currentFrame;
         gesture.lastRY = nextRY;
         gesture.lastRX = nextRX;
+        gesture.lastRZ = nextRZ;
         const recPrefix = gesture.staged3DOnly ? 'Pending 3D · ' : (this.viewport3D.autoRecord ? 'REC · ' : '');
         this.set3DHudReadout(`${recPrefix}Orbit Y:${Math.round(nextRY)}° X:${Math.round(nextRX)}°`);
         return;
@@ -7813,26 +7981,35 @@ class MotionFlowApp {
           return;
         }
 
-        // triad_orbit or dragged triad_axis_*: free dual-axis sphere orbit
-        const dx = px - gesture.startX;
-        const dy = py - gesture.startY;
+        // triad_orbit or dragged triad_axis_*: free gimbal-free dual-axis sphere orbit
         const axisLock = this.viewport3D?.axisLock || 'free';
-        const nextRY = axisLock === 'x' ? (gesture.origCam.rotY || 0) : Number(((gesture.origCam.rotY || 0) + dx * 0.65).toFixed(1));
-        const nextRX = axisLock === 'y' ? (gesture.origCam.rotX || 0) : Number(((gesture.origCam.rotX || 0) + dy * 0.65).toFixed(1));
+        const mCur = gesture.curRotMat || this._buildCamRotMat(gesture.origCam.rotX || 0, gesture.origCam.rotY || 0, gesture.origCam.rotZ || 0);
+        const refPose = gesture.curPose || gesture.origCam;
+        const dYawRad = (axisLock === 'x' || axisLock === 'z') ? 0 : (dxStep * 0.65 * Math.PI) / 180;
+        const dPitchRad = (axisLock === 'y' || axisLock === 'z') ? 0 : (dyStep * 0.65 * Math.PI) / 180;
+        const dRollRad = axisLock === 'z' ? (dxStep * 0.65 * Math.PI) / 180 : 0;
+        let mNext = mCur;
+        if (Math.abs(dPitchRad) > 1e-7) mNext = Mat4.multiply(Mat4.rotateX(Mat4.identity(), dPitchRad), mNext);
+        if (Math.abs(dYawRad) > 1e-7) mNext = Mat4.multiply(mNext, Mat4.rotateY(Mat4.identity(), dYawRad));
+        if (Math.abs(dRollRad) > 1e-7) mNext = Mat4.multiply(Mat4.rotateZ(Mat4.identity(), -dRollRad), mNext);
+        const dec = this._decomposeCamRotMat(mNext, refPose);
+        gesture.curRotMat = mNext;
+        gesture.curPose = dec;
+        const nextRY = Number(dec.rotY.toFixed(1));
+        const nextRX = Number(dec.rotX.toFixed(1));
+        const nextRZ = Number(dec.rotZ.toFixed(1));
         if (gesture.isSceneView) {
           this.viewport3D.sceneCam.rotY = nextRY;
           this.viewport3D.sceneCam.rotX = nextRX;
+          this.viewport3D.sceneCam.rotZ = nextRZ;
           this.syncViewport3DUI();
           this.renderPreview();
         } else {
           const canKeyNow = !gesture.staged3DOnly && (!this.isPlaying || Math.abs(this.currentFrame - (gesture.lastRecFrame ?? -999)) >= 2);
-          const rotUpdates = {};
-          if (axisLock !== 'x') rotUpdates.rotY = nextRY;
-          if (axisLock !== 'y') rotUpdates.rotX = nextRX;
+          const rotUpdates = { rotX: nextRX, rotY: nextRY, rotZ: nextRZ };
           this.setCameraProps(rotUpdates, false, gesture.staged3DOnly ? false : (canKeyNow ? null : false));
           if (canKeyNow) gesture.lastRecFrame = this.currentFrame;
-          gesture.lastRY = nextRY;
-          gesture.lastRX = nextRX;
+          gesture.lastRot = rotUpdates;
           const recPrefix = gesture.staged3DOnly ? 'Pending 3D · ' : (this.viewport3D.autoRecord ? 'REC · ' : '');
           this.set3DHudReadout(`${recPrefix}Sphere Orbit Y:${Math.round(nextRY)}° X:${Math.round(nextRX)}°`);
         }
@@ -8063,21 +8240,42 @@ class MotionFlowApp {
 
     const endGesture = (e) => {
       pointers.delete(e.pointerId);
-      if (pointers.size > 0 && gesture?.mode === 'cam_pinch_pan') {
+      if (pointers.size === 1 && gesture?.mode === 'cam_pinch_pan') {
         if (!gesture.isSceneView && !gesture.staged3DOnly && this.viewport3D.autoRecord && gesture.lastZoom !== undefined) {
           const commitProps = { zoom: gesture.lastZoom, x: gesture.lastX, y: gesture.lastY };
           if (gesture.lastZ !== undefined) commitProps.z = gesture.lastZ;
           this.setCameraProps(commitProps, false, true);
         }
-        const wasStaged = gesture.staged3DOnly || gesture.isSceneView;
-        gesture = { mode: 'wait_all_lift', undoPushed: false };
-        if (wasStaged) {
-          this.updateTransportLabels();
-          this.syncViewport3DUI();
-          this.renderPreview();
-        } else {
-          this.onTimelineMutated();
-        }
+        const remPt = [...pointers.values()][0];
+        const rect = overlay.getBoundingClientRect();
+        const curCam = gesture.isSceneView
+          ? { ...(this.viewport3D.sceneCam || this._getDefaultSceneCam()) }
+          : this.getEffectiveCamera(this.currentFrame);
+        const navTool = this.viewport3D?.tool || 'move';
+        const nextNavMode = navTool === 'pan' ? 'cam_pan' : navTool === 'elev' ? 'cam_elev' : 'cam_orbit';
+        gesture = {
+          mode: nextNavMode,
+          isSceneView: gesture.isSceneView,
+          undoPushed: Boolean(gesture.undoPushed),
+          staged3DOnly: Boolean(gesture.staged3DOnly),
+          dragStarted: true,
+          startX: remPt.x,
+          startY: remPt.y,
+          prevX: remPt.x,
+          prevY: remPt.y,
+          orbitAnchorX: remPt.x,
+          orbitAnchorY: remPt.y,
+          origCam: curCam,
+          curX: Number(curCam.x || 0),
+          curY: Number(curCam.y || 0),
+          curZ: Number(curCam.z || 0),
+          curPose: { ...curCam },
+          curRotMat: this._buildCamRotMat(curCam.rotX || 0, curCam.rotY || 0, curCam.rotZ || 0),
+          camDist: this._get3DCameraBaseDistance(),
+          sx: Math.max(0.05, rect.width / Math.max(1, this.project.width)),
+          sy: Math.max(0.05, rect.height / Math.max(1, this.project.height)),
+          lastRecFrame: -999
+        };
         return;
       }
       if (pointers.size === 0) {
@@ -8160,7 +8358,7 @@ class MotionFlowApp {
             if (hadSnapGuides) this.renderPreview();
             return;
           }
-          if (g.mode === 'cam_orbit' && !g.dragStarted) {
+          if ((g.mode === 'cam_orbit' || g.mode === 'cam_pan' || g.mode === 'cam_elev') && !g.dragStarted) {
             if (g.pendingLayerPick) {
               this.selectLayer(g.pendingLayerPick);
             }
@@ -8168,7 +8366,14 @@ class MotionFlowApp {
             return;
           }
           if (g.mode === 'cam_orbit' && !g.isSceneView && !g.staged3DOnly && this.viewport3D.autoRecord && g.lastRY !== undefined) {
-            this.setCameraProps({ rotY: g.lastRY, rotX: g.lastRX }, false, true);
+            const rotCommit = { rotY: g.lastRY, rotX: g.lastRX };
+            if (g.lastRZ !== undefined) rotCommit.rotZ = g.lastRZ;
+            this.setCameraProps(rotCommit, false, true);
+          }
+          if ((g.mode === 'cam_pan' || g.mode === 'cam_elev') && g.dragStarted && !g.isSceneView && !g.staged3DOnly && this.viewport3D.autoRecord && g.lastX !== undefined) {
+            const posCommit = { x: g.lastX, y: g.lastY };
+            if (g.lastZ !== undefined) posCommit.z = g.lastZ;
+            this.setCameraProps(posCommit, false, true);
           }
           if (g.mode === 'cam_pinch_pan' && !g.isSceneView && !g.staged3DOnly && this.viewport3D.autoRecord && g.lastZoom !== undefined) {
             const commitProps = { zoom: g.lastZoom, x: g.lastX, y: g.lastY };
@@ -10124,6 +10329,8 @@ class MotionFlowApp {
     document.getElementById('btn3DToolRotate').onclick = () => this.setViewport3DTool('rotate');
     document.getElementById('btn3DToolScale').onclick = () => this.setViewport3DTool('scale');
     document.getElementById('btn3DToolCam').onclick = () => this.setViewport3DTool('camera');
+    document.getElementById('btn3DToolPan')?.addEventListener('click', () => this.setViewport3DTool('pan'));
+    document.getElementById('btn3DToolElev')?.addEventListener('click', () => this.setViewport3DTool('elev'));
     document.getElementById('btn3DAxisLock')?.addEventListener('click', () => this.cycleViewport3DAxisLock());
     document.getElementById('btn3DViewToggle')?.addEventListener('click', () => this.toggleViewport3DViewMode());
     document.getElementById('btn3DSnapCam')?.addEventListener('click', () => this.snapActiveCameraToSceneView());
@@ -10137,7 +10344,8 @@ class MotionFlowApp {
       this.openSheet('sheetCamera');
     };
     document.getElementById('btn3DAddEnv')?.addEventListener('click', () => {
-      const envLayer = this.project.layers.find((l) => l.type === 'environment');
+      const curF = Math.round(this.currentFrame);
+      const envLayer = this.project.layers.find((l) => l.type === 'environment' && curF >= l.startFrame && curF <= l.endFrame);
       if (envLayer) {
         this.selectLayer(envLayer.id);
         this.openSheet('sheetEnvironment');

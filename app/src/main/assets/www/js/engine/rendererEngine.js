@@ -477,6 +477,12 @@ export class RendererEngine {
 
   _encodeCanvasDataUrl(canvas) {
     if (!canvas || typeof canvas.toDataURL !== 'function') return '';
+    if ((canvas.width || 0) <= 256 && (canvas.height || 0) <= 256) {
+      try {
+        const png = canvas.toDataURL('image/png');
+        if (typeof png === 'string' && png.startsWith('data:image/png')) return png;
+      } catch {}
+    }
     if (this._webpEncodeSupported !== false) {
       try {
         const webp = canvas.toDataURL('image/webp', 0.9);
@@ -750,8 +756,10 @@ export class RendererEngine {
     return c;
   }
 
-  _buildEnvParticleMvps(layer, subFrame, fps, project, viewMat, projMat, isFlat2DPreview, parentTf, tf, trState) {
+  _buildEnvParticleMvps(layer, subFrame, fps, project, viewMat, projMat, isFlat2DPreview, parentTf = null, tf = null, trState = null) {
     const ep = layer.envProps || {};
+    const effTf = tf || this.resolveEffectiveTransform(layer, subFrame, true);
+    const effTr = trState || this.computeTransitionState(layer, subFrame, project.width, project.height);
     const clipSpeed = Number(layer.speed) || 1;
     const mediaOff = Number(layer.mediaOffsetFrames) || 0;
     const timeSec = Math.max(0, ((subFrame - (layer.startFrame || 0)) * clipSpeed + mediaOff) / Math.max(1, fps));
@@ -768,15 +776,15 @@ export class RendererEngine {
       }
       layerWorld = Mat4.scale(layerWorld, parentTf.scaleX, parentTf.scaleY, parentTf.scaleZ ?? 1);
     }
-    layerWorld = Mat4.translate(layerWorld, tf.x + trState.dx, -(tf.y + trState.dy), isFlat2DPreview ? 0 : (tf.z || 0));
-    layerWorld = Mat4.rotateZ(layerWorld, (-(tf.rotation + (trState.rotDelta || 0)) * Math.PI) / 180);
+    layerWorld = Mat4.translate(layerWorld, effTf.x + (effTr.dx || 0), -(effTf.y + (effTr.dy || 0)), isFlat2DPreview ? 0 : (effTf.z || 0));
+    layerWorld = Mat4.rotateZ(layerWorld, (-((effTf.rotation || 0) + (effTr.rotDelta || 0)) * Math.PI) / 180);
     if (!isFlat2DPreview) {
-      layerWorld = Mat4.rotateX(layerWorld, ((tf.rotX || 0) * Math.PI) / 180);
-      layerWorld = Mat4.rotateY(layerWorld, ((tf.rotY || 0) * Math.PI) / 180);
+      layerWorld = Mat4.rotateX(layerWorld, ((effTf.rotX || 0) * Math.PI) / 180);
+      layerWorld = Mat4.rotateY(layerWorld, ((effTf.rotY || 0) * Math.PI) / 180);
     }
-    const sx = (tf.scaleX ?? 1) * (trState.scaleMul ?? 1);
-    const sy = (tf.scaleY ?? 1) * (trState.scaleMul ?? 1);
-    const sz = tf.scaleZ ?? 1;
+    const sx = (effTf.scaleX ?? 1) * (effTr.scaleMul ?? 1);
+    const sy = (effTf.scaleY ?? 1) * (effTr.scaleMul ?? 1);
+    const sz = effTf.scaleZ ?? 1;
     layerWorld = Mat4.scale(layerWorld, sx, sy, sz);
 
     const layerView = Mat4.multiply(viewMat, layerWorld);
@@ -787,6 +795,19 @@ export class RendererEngine {
 
     const shapeScaleX = ep.shape === 'rain' ? 0.36 : ep.shape === 'cloud' ? 1.75 : 1;
     const shapeScaleY = ep.shape === 'rain' ? 1.85 : ep.shape === 'cloud' ? 0.95 : 1;
+    const parallaxEnabled = ep.parallax !== false;
+    const parallaxStr = Math.max(0, Math.min(2, Number(ep.parallaxStrength ?? 0.78)));
+    const isCelestial = ep.shape === 'sun' || ep.shape === 'moon';
+    const isSceneView = !isFlat2DPreview && Boolean(this.viewport3D?.enabled) && this.viewport3D?.viewMode === 'scene';
+    const baseCamDist = Math.max(400, (project.height / 2) / Math.tan((45 * Math.PI) / 360));
+    const depthSpan2D = Math.max(650, project.height * 1.25);
+    const sway2dX = isFlat2DPreview && parallaxEnabled && !isCelestial
+      ? Math.sin(timeSec * 0.48) * project.width * 0.032 * parallaxStr
+      : 0;
+    const sway2dY = isFlat2DPreview && parallaxEnabled && !isCelestial
+      ? Math.cos(timeSec * 0.37) * project.height * 0.022 * parallaxStr
+      : 0;
+
     const out = [];
     const m0 = layerView[0], m1 = layerView[1], m2 = layerView[2];
     const m4 = layerView[4], m5 = layerView[5], m6 = layerView[6];
@@ -802,19 +823,34 @@ export class RendererEngine {
       const wx = p.x;
       const wy = -p.y;
       const wz = p.z;
-      const vx = m0 * wx + m4 * wy + m8 * wz + m12;
-      const vy = m1 * wx + m5 * wy + m9 * wz + m13;
-      const vz = m2 * wx + m6 * wy + m10 * wz + m14;
+      let vx = m0 * wx + m4 * wy + m8 * wz + m12;
+      let vy = m1 * wx + m5 * wy + m9 * wz + m13;
+      let vz = m2 * wx + m6 * wy + m10 * wz + m14;
       let nearFade = 1;
-      if (!isFlat2DPreview) {
-        if (vz > -24) continue;
-        if (vz > -180) nearFade = Math.max(0, Math.min(1, (-vz - 24) / 156));
+      let depthScaleMul = 1;
+      let depthAlphaMul = 1;
+      if (isFlat2DPreview) {
+        if (parallaxEnabled && !isCelestial) {
+          const zNorm = Math.max(-1.25, Math.min(0.85, vz / depthSpan2D));
+          const persp = Math.max(0.32, Math.min(2.25, 1 / (1 - zNorm * 0.44 * parallaxStr)));
+          vx = vx * persp + sway2dX * (zNorm * 0.85) + m12 * (zNorm * 0.32 * parallaxStr);
+          vy = vy * persp + sway2dY * (zNorm * 0.85) + m13 * (zNorm * 0.32 * parallaxStr);
+          depthScaleMul = persp;
+          depthAlphaMul = 0.58 + 0.42 * Math.min(1.15, persp);
+        }
+        vz = Math.max(-4200, Math.min(4200, vz));
+      } else {
+        if (vz > -12) continue;
+        if (vz > -110) nearFade = Math.max(0, Math.min(1, (-vz - 12) / 98));
+        if (isSceneView && -vz > baseCamDist) {
+          depthScaleMul = Math.min(1.9, Math.max(1, Math.pow(-vz / baseCamDist, 0.28)));
+        }
       }
-      const effAlpha = p.alpha * nearFade;
+      const effAlpha = Math.max(0, Math.min(1, p.alpha * nearFade * depthAlphaMul));
       if (effAlpha <= 0.005) continue;
 
-      const pw = p.size * shapeScaleX * billboardScale;
-      const ph = p.size * shapeScaleY * billboardScale;
+      const pw = p.size * shapeScaleX * billboardScale * depthScaleMul;
+      const ph = p.size * shapeScaleY * billboardScale * depthScaleMul;
       const cosT = p.tiltAngle ? Math.cos(p.tiltAngle) : 1;
       const sinT = p.tiltAngle ? Math.sin(p.tiltAngle) : 0;
       mv[0] = cosT * pw;
@@ -5527,9 +5563,8 @@ export class RendererEngine {
     if (project.camera?.enabled) return true;
     for (let i = 0; i < (project.layers?.length || 0); i++) {
       const l = project.layers[i];
-      if (!l.visible || l.type === 'audio' || l.type === 'group' || l.type === 'camera') continue;
+      if (!l.visible || l.type === 'audio' || l.type === 'group' || l.type === 'camera' || l.type === 'environment') continue;
       if (frame < l.startFrame || frame > l.endFrame) continue;
-      if (l.type === 'environment') return true;
       const tf = this.resolveEffectiveTransform(l, frame, allowPending);
       if (Math.abs(tf.z || 0) > 0.5 || Math.abs(tf.rotX || 0) > 0.5 || Math.abs(tf.rotY || 0) > 0.5 || (tf.extrudeDepth || 0) > 0.5) {
         return true;
@@ -6516,6 +6551,14 @@ export class RendererEngine {
             this.getOrCreateTexture(compositor, envTexKey, sprite, envTexTok);
             this._resetDefaultShaderUniforms(compositor);
             this.bindCompositorQuadBuffer(compositor, compositor.posBuf);
+            gl.enable(gl.BLEND);
+            if (use3DDepth) {
+              gl.enable(gl.DEPTH_TEST);
+              gl.depthFunc(gl.LEQUAL);
+            } else {
+              gl.disable(gl.DEPTH_TEST);
+            }
+            gl.depthMask(false);
             const envBlend = ep.additive ? 'add' : (layer.blendMode || 'normal');
             if (envBlend === 'add') {
               gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
@@ -6546,6 +6589,7 @@ export class RendererEngine {
               gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
             }
             if (uColorTint) gl.uniform4f(uColorTint, 1, 1, 1, 0);
+            gl.depthMask(true);
             continue;
           }
 
@@ -9060,7 +9104,11 @@ export class RendererEngine {
     }
 
     const box = this.lastOverlayBox;
-    if (box && !(this.viewport3D?.enabled && this.viewport3D.tool === 'camera')) {
+    const isNavTool = Boolean(
+      this.viewport3D?.enabled &&
+      (this.viewport3D.tool === 'camera' || this.viewport3D.tool === 'pan' || this.viewport3D.tool === 'elev')
+    );
+    if (box && !isNavTool) {
       if (Array.isArray(box.corners) && box.corners.length >= 3) {
         for (const c of box.corners) {
           if (Math.hypot(px - c.x, py - c.y) <= 18) return 'scale';

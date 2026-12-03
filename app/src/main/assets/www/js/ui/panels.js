@@ -8336,6 +8336,8 @@ export class PanelsUI {
     const envSizeMinVal = Math.max(4, Math.min(360, Math.round(ep.sizeMin ?? 12)));
     const envSizeMaxVal = Math.max(6, Math.min(420, Math.round(ep.sizeMax ?? 42)));
     const envOpVal = Math.max(10, Math.min(100, Math.round((ep.opacity ?? 0.88) * 100)));
+    const envParallaxActive = ep.parallax !== false;
+    const envParallaxVal = Math.max(0, Math.min(180, Math.round((ep.parallaxStrength ?? 0.78) * 100)));
 
     body.innerHTML = `
       <div class="d-flex justify-content-between align-items-center mb-1 gap-2">
@@ -8499,6 +8501,20 @@ export class PanelsUI {
         <input class="form-check-input" type="checkbox" id="chkEnvAdditive" ${ep.additive ? 'checked' : ''} />
         <label class="form-check-label small" for="chkEnvAdditive">Mode Pijar Cahaya (Additive Glow)</label>
       </div>
+      <div class="d-flex flex-column gap-2 mt-2 pt-2 border-top border-secondary-subtle">
+        <div class="form-check form-switch mb-0">
+          <input class="form-check-input" type="checkbox" id="chkEnvParallax" ${envParallaxActive ? 'checked' : ''} />
+          <label class="form-check-label small" for="chkEnvParallax">Efek Paralaks (Kedalaman Nyata)</label>
+        </div>
+        <div>
+          ${this._sliderHeadHtml({
+            labelHtml: `Kekuatan Paralaks <span id="lblEnvParallax" class="text-info">${envParallaxVal}%</span>`,
+            infoTitle: 'Kekuatan Paralaks Kedalaman',
+            infoText: 'Memberi lapisan kedalaman depan-belakang yang nyata pada partikel environment baik di mode 2D maupun 3D.'
+          })}
+          <input id="rngEnvParallax" type="range" class="form-range" min="0" max="180" step="5" value="${envParallaxVal}" aria-label="Kekuatan Paralaks" />
+        </div>
+      </div>
     `;
 
     const applyEnvUpdate = (mutateFn, commit = false) => {
@@ -8581,7 +8597,9 @@ export class PanelsUI {
             randomColors: (preset.colorMode || prevColorMode) === 'random',
             opacity: preset.opacity,
             glow: preset.glow,
-            additive: Boolean(preset.additive)
+            additive: Boolean(preset.additive),
+            parallax: preset.parallax ?? envLayer.envProps?.parallax ?? true,
+            parallaxStrength: preset.parallaxStrength ?? envLayer.envProps?.parallaxStrength ?? 0.78
           };
         });
         this.renderEnvironmentPanel({ force: true });
@@ -8673,6 +8691,9 @@ export class PanelsUI {
       (v) => Math.max(Number(envLayer.envProps?.sizeMin ?? 4), v)
     );
     bindRange('#rngEnvOp', '#lblEnvOp', '%', Number, (p, v) => { p.opacity = Math.max(0.05, Math.min(1, v / 100)); });
+    bindRange('#rngEnvParallax', '#lblEnvParallax', '%', Number, (p, v) => {
+      p.parallaxStrength = Math.max(0, Math.min(1.8, v / 100));
+    });
 
     body.querySelector('#colEnv1')?.addEventListener('input', (e) => {
       applyEnvUpdate((p) => { p.color = e.target.value; }, false);
@@ -8692,6 +8713,9 @@ export class PanelsUI {
         envLayer.envProps.additive = e.target.checked;
         envLayer.blendMode = e.target.checked ? 'add' : 'normal';
       }, {});
+    });
+    body.querySelector('#chkEnvParallax')?.addEventListener('change', (e) => {
+      applyEnvUpdate((p) => { p.parallax = e.target.checked; }, true);
     });
   }
 

@@ -428,6 +428,15 @@ class MainActivity : ComponentActivity() {
             onStatusChanged = { statusJson ->
                 val literal = statusJson.toString()
                 evalJs("window.__mfNative && window.__mfNative.onProxyWorkerStatus && window.__mfNative.onProxyWorkerStatus($literal);")
+            },
+            onProxyProgress = { mediaId, progressPct ->
+                val idLit = JSONObject.quote(mediaId)
+                evalJs("window.__mfNative && window.__mfNative.onMediaProxyProgress && window.__mfNative.onMediaProxyProgress($idLit, $progressPct);")
+            },
+            onProxyError = { mediaId, errMsg ->
+                val idLit = JSONObject.quote(mediaId)
+                val msgLit = JSONObject.quote(errMsg)
+                evalJs("window.__mfNative && window.__mfNative.onMediaProxyError && window.__mfNative.onMediaProxyError($idLit, $msgLit);")
             }
         )
         nativeVideoAnalyzer = NativeVideoAnalyzer(
@@ -596,14 +605,32 @@ class MainActivity : ComponentActivity() {
         NativeRuntimeLogStore.log("import", "info", "Memulai impor native ${uris.size} file (chunked 64KB)", "MainActivity")
         evalJs("window.__mfNative && window.__mfNative.onMediaImportStarted && window.__mfNative.onMediaImportStarted(${uris.size});")
         ioScope.launch {
-            var errorText: String? = null
             val totalFiles = uris.size.coerceAtLeast(1)
-            val importedArray = withContext(Dispatchers.IO) {
-                val arr = JSONArray()
+            val probes = withContext(Dispatchers.IO) {
+                uris.map { uri -> storageHelper.probeUriQuick(uri, forcedCategory) }
+            }
+            val queuedArr = JSONArray().apply {
+                for (p in probes) {
+                    put(JSONObject().apply {
+                        put("id", p.id)
+                        put("name", p.name)
+                        put("type", p.type)
+                        put("sizeBytes", p.sizeBytes)
+                    })
+                }
+            }
+            evalJs("window.__mfNative && window.__mfNative.onMediaImportQueued && window.__mfNative.onMediaImportQueued(${queuedArr.toString()});")
+
+            var successCount = 0
+            var lastErrorText: String? = null
+            withContext(Dispatchers.IO) {
                 for ((idx, uri) in uris.withIndex()) {
+                    val probe = probes[idx]
+                    val idLit = JSONObject.quote(probe.id)
                     try {
-                        var lastSentPct = -1
-                        storageHelper.importUri(uri, forcedCategory) { copiedBytes, totalBytes ->
+                        var lastOverallPct = -1
+                        var lastItemPct = -1
+                        val importedObj = storageHelper.importUri(uri, forcedCategory, probe.id) { copiedBytes, totalBytes ->
                             val fileFrac = if (totalBytes > 0L) {
                                 (copiedBytes.toDouble() / totalBytes.toDouble()).coerceIn(0.0, 1.0)
                             } else {
@@ -612,28 +639,52 @@ class MainActivity : ComponentActivity() {
                             val overallPct = (((idx.toDouble() + fileFrac) / totalFiles.toDouble()) * 100.0)
                                 .toInt()
                                 .coerceIn(0, 99)
-                            if (overallPct != lastSentPct) {
-                                lastSentPct = overallPct
+                            if (overallPct != lastOverallPct) {
+                                lastOverallPct = overallPct
                                 evalJs("window.__mfNative && window.__mfNative.onMediaImportProgress && window.__mfNative.onMediaImportProgress(${idx + 1}, $totalFiles, $overallPct);")
                             }
-                        }?.let { arr.put(it) }
+                            val itemPct = if (probe.type == "video") {
+                                (fileFrac * 50.0).toInt().coerceIn(0, 49)
+                            } else {
+                                (fileFrac * 99.0).toInt().coerceIn(0, 99)
+                            }
+                            if (itemPct != lastItemPct) {
+                                lastItemPct = itemPct
+                                evalJs("window.__mfNative && window.__mfNative.onMediaImportItemProgress && window.__mfNative.onMediaImportItemProgress($idLit, $itemPct, 'copying');")
+                            }
+                        }
+                        if (importedObj != null) {
+                            successCount++
+                            val itemLit = importedObj.toString()
+                            if (importedObj.optString("type") == "video") {
+                                evalJs("window.__mfNative && window.__mfNative.onMediaItemCopyDone && window.__mfNative.onMediaItemCopyDone($itemLit);")
+                                if (::videoProxyWorker.isInitialized) {
+                                    videoProxyWorker.clearImportDefer()
+                                    val arr = JSONArray().apply { put(importedObj) }
+                                    enqueueHdVideosFromJsonArray(arr)
+                                } else {
+                                    evalJs("window.__mfNative && window.__mfNative.onMediaItemReady && window.__mfNative.onMediaItemReady($itemLit);")
+                                }
+                            } else {
+                                evalJs("window.__mfNative && window.__mfNative.onMediaItemReady && window.__mfNative.onMediaItemReady($itemLit);")
+                            }
+                        } else {
+                            lastErrorText = "Gagal membaca ${probe.name}"
+                            val errLit = JSONObject.quote(lastErrorText)
+                            evalJs("window.__mfNative && window.__mfNative.onMediaImportItemError && window.__mfNative.onMediaImportItemError($idLit, $errLit);")
+                        }
                     } catch (t: Throwable) {
-                        errorText = t.message ?: "Gagal membaca file"
+                        lastErrorText = t.message ?: "Gagal membaca file"
                         NativeRuntimeLogStore.log("import", "error", "Exception impor URI: ${t.message}", "MainActivity")
+                        val errLit = JSONObject.quote(lastErrorText)
+                        evalJs("window.__mfNative && window.__mfNative.onMediaImportItemError && window.__mfNative.onMediaImportItemError($idLit, $errLit);")
                     }
                 }
-                arr
             }
-            if (importedArray.length() > 0) {
-                if (::videoProxyWorker.isInitialized) {
-                    videoProxyWorker.deferForImport(2_000L)
-                }
+            if (successCount > 0) {
                 evalJs("window.__mfNative && window.__mfNative.onMediaImportProgress && window.__mfNative.onMediaImportProgress($totalFiles, $totalFiles, 100);")
-                val jsonLiteral = importedArray.toString()
-                evalJs("window.__mfNative && window.__mfNative.onMediaImported && window.__mfNative.onMediaImported($jsonLiteral);")
-                enqueueHdVideosFromJsonArray(importedArray)
             } else {
-                val msgLit = JSONObject.quote(errorText ?: "Tidak ada media yang dapat dibaca")
+                val msgLit = JSONObject.quote(lastErrorText ?: "Tidak ada media yang dapat dibaca")
                 evalJs("window.__mfNative && window.__mfNative.onMediaImportError && window.__mfNative.onMediaImportError($msgLit);")
             }
         }

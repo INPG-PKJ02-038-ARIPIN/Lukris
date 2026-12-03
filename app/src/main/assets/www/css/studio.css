@@ -4065,14 +4065,14 @@ html.mf-theme-light .mf-anim-dur-card.is-sticky {
 }
 
 html.mf-theme-light .mf-badge-anim {
-  background: #ecfccb;
+  background: var(--lk-accent-soft);
   color: var(--mf-accent-emphasis);
-  border-color: #84cc16;
+  border-color: var(--mf-accent);
 }
 
 html.mf-theme-light .mf-anim-slot-pill.has-val {
-  background: #ecfccb;
-  border-color: #65a30d;
+  background: var(--lk-accent-soft);
+  border-color: var(--mf-accent);
 }
 
 html.mf-theme-light .mf-tile-label {
@@ -4720,7 +4720,7 @@ html.mf-theme-light .mf-diag-kv > strong {
   color: #0f172a;
 }
 html.mf-theme-light .mf-telemetry-card-clickable.is-selected {
-  background: #ecfccb;
+  background: var(--lk-accent-soft);
   border-color: var(--mf-accent);
 }
 html.mf-theme-light .mf-telemetry-detail-panel {
@@ -4962,14 +4962,14 @@ html.mf-theme-light .mf-text-anim-shortcut {
 }
 html.mf-theme-light .mf-text-anim-shortcut:hover,
 html.mf-theme-light .mf-text-anim-shortcut:active {
-  background: #ecfccb;
+  background: var(--lk-accent-soft);
 }
 html.mf-theme-light .mf-text-kf-header-meta {
   background: #f1f5f9;
   border: none;
 }
 html.mf-theme-light .mf-text-kf-scope-bar {
-  background: #ecfccb;
+  background: var(--lk-accent-soft);
   border: none;
 }
 html.mf-theme-light .mf-text-kf-param-card {
@@ -4977,7 +4977,7 @@ html.mf-theme-light .mf-text-kf-param-card {
   border: none;
 }
 html.mf-theme-light .mf-text-kf-param-card.has-kf {
-  background: #ecfccb;
+  background: var(--lk-accent-soft);
   border: none;
 }
 html.mf-theme-light .mf-text-kf-scope-pill {
@@ -5818,6 +5818,78 @@ html.mf-theme-light .mf-all-log-cat {
   padding: 0 8px;
 }
 
+.mf-media-card.is-processing {
+  border-color: rgba(var(--mf-accent-rgb), 0.48);
+}
+
+.mf-media-card.is-processing .mf-media-thumb-wrap {
+  cursor: wait;
+}
+
+.mf-media-card.is-processing .mf-media-add-btn:disabled,
+.mf-media-card.is-processing .mf-media-del-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.mf-media-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 8px;
+  background: rgba(7, 10, 16, 0.78);
+  backdrop-filter: blur(2px);
+  color: #f8fafc;
+  pointer-events: none;
+}
+
+.mf-media-spinner {
+  width: 24px;
+  height: 24px;
+  border: 2.5px solid rgba(255, 255, 255, 0.24);
+  border-top-color: var(--mf-accent);
+  border-radius: 50%;
+  animation: mfMediaSpin 0.8s linear infinite;
+}
+
+@keyframes mfMediaSpin {
+  to { transform: rotate(360deg); }
+}
+
+.mf-media-progress-pct {
+  font-size: 0.78rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
+.mf-media-progress-stage {
+  font-size: 0.62rem;
+  color: rgba(248, 250, 252, 0.84);
+  line-height: 1.1;
+}
+
+.mf-media-progress-track {
+  width: 78%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  overflow: hidden;
+}
+
+.mf-media-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--mf-accent);
+  transition: width 0.15s linear;
+}
+
 .mf-media-filter-chip {
   height: 32px;
   padding: 0 11px;
@@ -5958,7 +6030,7 @@ html.mf-theme-light .mf-all-log-cat {
 
 /* ==================== ENVIRONMENT 3D TRACK & CORNER HOLD FEEDBACK ==================== */
 .mf-clip-environment {
-  background: linear-gradient(135deg, rgba(61, 122, 0, 0.82), rgba(34, 84, 6, 0.82)) !important;
+  background: linear-gradient(135deg, rgba(var(--mf-accent-rgb), 0.78), rgba(var(--mf-accent-rgb), 0.54)) !important;
   border-color: rgba(var(--mf-accent-rgb), 0.78) !important;
 }
 

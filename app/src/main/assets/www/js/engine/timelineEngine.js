@@ -517,6 +517,7 @@ export const TimelineEngine = {
       turbulence: preset.turbulence,
       sizeMin: preset.sizeMin,
       sizeMax: preset.sizeMax,
+      density: 1.0,
       spreadX: defaultSpread.spreadX,
       spreadY: defaultSpread.spreadY,
       spreadZ: defaultSpread.spreadZ,
@@ -526,8 +527,6 @@ export const TimelineEngine = {
       opacity: preset.opacity,
       glow: preset.glow,
       additive: Boolean(preset.additive),
-      parallax: preset.parallax ?? true,
-      parallaxStrength: preset.parallaxStrength ?? 0.78,
       seed: Math.floor(Math.random() * 900000) + 1000,
       colorSeed: Math.floor(Math.random() * 900000) + 1000,
       ...(overrides.envProps || {})
@@ -553,6 +552,8 @@ export const TimelineEngine = {
     const spreadX = Math.max(200, Number(ep.spreadX) || defaultSpread.spreadX);
     const spreadY = Math.max(200, Number(ep.spreadY) || defaultSpread.spreadY);
     const spreadZ = Math.max(200, Number(ep.spreadZ) || defaultSpread.spreadZ);
+    const density = Math.max(0.25, Math.min(3.0, Number(ep.density) || 1.0));
+    const densityScale = 1 / Math.cbrt(density);
     const sizeMin = Math.max(3, Number(ep.sizeMin) || 12);
     const sizeMax = Math.max(sizeMin, Number(ep.sizeMax) || 44);
     const az = ((Number(ep.dirAzimuth) || 0) * Math.PI) / 180;
@@ -566,15 +567,9 @@ export const TimelineEngine = {
     const motionMode = ep.motionMode === 'free' ? 'free' : 'directed';
     const colorMode = ep.randomColors === true ? 'random' : (ep.colorMode === 'random' ? 'random' : 'dual');
     const colorSeed = Math.round(Number(ep.colorSeed) || seed);
-    const parallaxEnabled = ep.parallax !== false;
-    const parallaxStrength = Math.max(0, Math.min(2, Number(ep.parallaxStrength ?? 0.78)));
     const isCelestial = shape === 'sun' || shape === 'moon';
     const isCloud = shape === 'cloud';
     const isContinuousCelestial = isCelestial && speed < 45 && Math.abs(gravity) < 5 && Math.abs(wind) < 5;
-
-    const coreSpanX = Math.min(spreadX, Math.max(projW * 2.1, spreadX * 0.42));
-    const coreSpanY = Math.min(spreadY, Math.max(projH * 2.1, spreadY * 0.44));
-    const coreSpanZ = Math.min(spreadZ, Math.max(Math.max(projW, projH) * 2.2, spreadZ * 0.40));
 
     const dirX = Math.cos(el) * Math.sin(az);
     const dirY = Math.sin(el);
@@ -588,102 +583,112 @@ export const TimelineEngine = {
       return (x >>> 0) / 4294967296;
     };
 
+    const effSpreadX = Math.max(140, spreadX * densityScale);
+    const effSpreadY = Math.max(140, (isCloud ? spreadY * 0.55 : spreadY) * densityScale);
+    const effSpreadZ = Math.max(140, spreadZ * densityScale);
+    const yCloudOffset = isCloud ? -(spreadY * 0.12) : 0;
+
+    let nx = 1;
+    let ny = 1;
+    let nz = 1;
+    if (!isCelestial) {
+      const vol = Math.max(1, effSpreadX * effSpreadY * effSpreadZ);
+      const cellTarget = Math.cbrt(vol / count);
+      nx = Math.max(1, Math.round(effSpreadX / cellTarget));
+      ny = Math.max(1, Math.round(effSpreadY / cellTarget));
+      nz = Math.max(1, Math.round(effSpreadZ / cellTarget));
+      while (nx * ny * nz < count) {
+        if (effSpreadX / nx >= effSpreadY / ny && effSpreadX / nx >= effSpreadZ / nz) nx++;
+        else if (effSpreadY / ny >= effSpreadZ / nz) ny++;
+        else nz++;
+      }
+    }
+    const totalCells = nx * ny * nz;
+    const wrapSigned = (v, span) => ((((v + span * 0.5) % span) + span) % span) - span * 0.5;
+
     const particles = new Array(count);
     for (let i = 0; i < count; i++) {
-      const life = isCelestial
-        ? 14.0 + hash01(seed, i, 1) * 4.0
-        : isCloud
-          ? 7.0 + hash01(seed, i, 1) * 5.0
-          : 2.0 + hash01(seed, i, 1) * 3.0;
-      const phaseOffset = isCelestial ? hash01(seed, i, 2) * 3.0 : hash01(seed, i, 2) * life;
-      const rawT = tNow + phaseOffset;
-      const cycle = isContinuousCelestial ? 0 : Math.floor(rawT / life);
-      const u = isContinuousCelestial ? ((rawT % life) / life) : ((rawT - cycle * life) / life);
-      const elapsed = isContinuousCelestial ? tNow : u * life;
-
-      // Fresh random spawn position every cycle so disappearing particles respawn infinitely
-      const rx = hash01(seed + cycle * 31, i, 3) - 0.5;
-      const ry = hash01(seed + cycle * 37, i, 4) - 0.5;
-      const rz = hash01(seed + cycle * 43, i, 5) - 0.5;
-      const speedScale = 0.65 + hash01(seed + cycle * 47, i, 6) * 0.7;
-
-      const isFocusedBand = !isCelestial && (i % 10) < 7;
-      const effSpanX = isFocusedBand ? coreSpanX : spreadX;
-      const effSpanY = isFocusedBand ? coreSpanY : spreadY;
-      const effSpanZ = isFocusedBand ? coreSpanZ : spreadZ;
-
       let pDirX = dirX;
       let pDirY = dirY;
       let pDirZ = dirZ;
       if (motionMode === 'free') {
-        const fAz = hash01(seed + cycle * 19, i, 10) * Math.PI * 2;
-        const fEl = (hash01(seed + cycle * 23, i, 11) - 0.5) * Math.PI;
+        const fAz = hash01(seed, i, 10) * Math.PI * 2;
+        const fEl = (hash01(seed, i, 11) - 0.5) * Math.PI;
         pDirX = Math.cos(fEl) * Math.sin(fAz);
         pDirY = Math.sin(fEl);
         pDirZ = Math.cos(fEl) * Math.cos(fAz);
       }
 
-      let x0 = rx * effSpanX;
-      let y0 = isCloud
-        ? (ry * effSpanY * 0.55 - effSpanY * 0.18)
-        : (ry * effSpanY - Math.sign(pDirY * speed + gravity || 0) * (effSpanY * 0.14));
-      let z0 = rz * effSpanZ;
-      if (isCelestial) {
-        x0 = rx * spreadX * 0.65;
-        y0 = -spreadY * (0.22 + 0.24 * hash01(seed + cycle * 13, i, 12));
-        z0 = -Math.abs(spreadZ * 0.35) + rz * spreadZ * 0.25;
-      }
-
-      const depthHalfZ = Math.max(400, effSpanZ * 0.5);
-      const spawnDepthNorm = Math.max(-1, Math.min(1, z0 / depthHalfZ));
-      const parallaxSpeedMul = (!isCelestial && parallaxEnabled)
-        ? Math.max(0.45, Math.min(1.65, 1 + spawnDepthNorm * 0.34 * Math.min(1.35, parallaxStrength)))
-        : 1;
-
-      const vx = (pDirX * speed * speedScale + wind) * parallaxSpeedMul;
-      const vy = pDirY * speed * speedScale * parallaxSpeedMul;
-      const vz = pDirZ * speed * speedScale * parallaxSpeedMul;
-
+      const speedScale = 0.65 + hash01(seed, i, 6) * 0.7;
       const phaseW = hash01(seed, i, 7) * Math.PI * 2;
       const freeBoost = motionMode === 'free' ? 1.35 : 1.0;
-      const curlX = Math.sin(tNow * (motionMode === 'free' ? 1.65 : 2.1) + phaseW + i * 0.37) * turb * freeBoost * parallaxSpeedMul;
-      const curlY = Math.cos(tNow * (motionMode === 'free' ? 1.35 : 1.7) + phaseW * 1.3 + i * 0.29) * (turb * 0.45 * freeBoost) * parallaxSpeedMul;
+      const curlX = Math.sin(tNow * (motionMode === 'free' ? 1.65 : 2.1) + phaseW + i * 0.37) * turb * freeBoost;
+      const curlY = Math.cos(tNow * (motionMode === 'free' ? 1.35 : 1.7) + phaseW * 1.3 + i * 0.29) * (turb * 0.45 * freeBoost);
       const curlZ = Math.sin(tNow * (motionMode === 'free' ? 1.25 : 1.5) + phaseW * 0.8 + i * 0.53) * turb * freeBoost;
 
-      const driftX = isContinuousCelestial ? Math.sin(tNow * Math.max(0.08, speed * 0.008) + phaseW) * (speed * 2.4) * pDirX : vx * elapsed;
-      const driftY = isContinuousCelestial ? Math.sin(tNow * Math.max(0.08, speed * 0.008) + phaseW * 0.7) * (speed * 1.8) * pDirY : (vy * elapsed + 0.5 * gravity * parallaxSpeedMul * elapsed * elapsed);
-      const driftZ = isContinuousCelestial ? Math.cos(tNow * Math.max(0.07, speed * 0.006) + phaseW) * (speed * 2.0) * pDirZ : vz * elapsed;
+      let px;
+      let py;
+      let pz;
+      let cycle = 0;
+      let alpha = baseOpacity;
+      let vyNow = pDirY * speed * speedScale;
+      let vxNow = pDirX * speed * speedScale + wind;
 
-      const px = x0 + driftX + curlX;
-      const py = y0 + driftY + curlY;
-      const pz = z0 + driftZ + curlZ;
-      const depthNorm = Math.max(-1, Math.min(1, pz / depthHalfZ));
-
-      let fadeIn = u < 0.16 ? (u / 0.16) : 1;
-      let fadeOut = u > 0.74 ? ((1 - u) / 0.26) : 1;
       if (isCelestial) {
-        if (isContinuousCelestial) {
-          fadeIn = 1;
-          fadeOut = 1;
-        } else {
-          fadeIn = u < 0.08 ? (u / 0.08) : 1;
-          fadeOut = u > 0.90 ? ((1 - u) / 0.10) : 1;
-        }
-      } else if (isCloud) {
-        fadeIn = u < 0.18 ? (u / 0.18) : 1;
-        fadeOut = u > 0.80 ? ((1 - u) / 0.20) : 1;
-      }
-      const twinkle = shape === 'star' ? (0.55 + 0.45 * Math.sin(tNow * 5.2 + phaseW * 2)) : 1;
-      const alpha = Math.max(0, Math.min(1, baseOpacity * fadeIn * fadeOut * twinkle));
+        const life = 14.0 + hash01(seed, i, 1) * 4.0;
+        const phaseOffset = hash01(seed, i, 2) * 3.0;
+        const rawT = tNow + phaseOffset;
+        cycle = isContinuousCelestial ? 0 : Math.floor(rawT / life);
+        const u = isContinuousCelestial ? ((rawT % life) / life) : ((rawT - cycle * life) / life);
+        const elapsed = isContinuousCelestial ? tNow : u * life;
+        const rx = hash01(seed + cycle * 31, i, 3) - 0.5;
+        const rz = hash01(seed + cycle * 43, i, 5) - 0.5;
+        const x0 = rx * spreadX * 0.65;
+        const y0 = -spreadY * (0.22 + 0.24 * hash01(seed + cycle * 13, i, 12));
+        const z0 = -Math.abs(spreadZ * 0.35) + rz * spreadZ * 0.25;
+        const driftX = isContinuousCelestial ? Math.sin(tNow * Math.max(0.08, speed * 0.008) + phaseW) * (speed * 2.4) * pDirX : vxNow * elapsed;
+        const driftY = isContinuousCelestial ? Math.sin(tNow * Math.max(0.08, speed * 0.008) + phaseW * 0.7) * (speed * 1.8) * pDirY : (vyNow * elapsed + 0.5 * gravity * elapsed * elapsed);
+        const driftZ = isContinuousCelestial ? Math.cos(tNow * Math.max(0.07, speed * 0.006) + phaseW) * (speed * 2.0) * pDirZ : (pDirZ * speed * speedScale) * elapsed;
+        px = x0 + driftX + curlX;
+        py = y0 + driftY + curlY;
+        pz = z0 + driftZ + curlZ;
+        const fadeIn = isContinuousCelestial ? 1 : (u < 0.08 ? (u / 0.08) : 1);
+        const fadeOut = isContinuousCelestial ? 1 : (u > 0.90 ? ((1 - u) / 0.10) : 1);
+        alpha = Math.max(0, Math.min(1, baseOpacity * fadeIn * fadeOut));
+      } else {
+        const cellIdx = Math.floor(((i + 0.5) * totalCells) / count) % totalCells;
+        const ix = cellIdx % nx;
+        const iy = Math.floor(cellIdx / nx) % ny;
+        const iz = Math.floor(cellIdx / (nx * ny)) % nz;
+        const jx = (hash01(seed, i, 3) - 0.5) * 0.76;
+        const jy = (hash01(seed, i, 4) - 0.5) * 0.76;
+        const jz = (hash01(seed, i, 5) - 0.5) * 0.76;
+        const x0 = (((ix + 0.5 + jx) / nx) - 0.5) * effSpreadX;
+        const y0 = (((iy + 0.5 + jy) / ny) - 0.5) * effSpreadY;
+        const z0 = (((iz + 0.5 + jz) / nz) - 0.5) * effSpreadZ;
 
-      const size = sizeMin + hash01(seed + cycle * 53, i, 8) * (sizeMax - sizeMin);
+        vyNow = pDirY * speed * speedScale + gravity * 0.65;
+        const vzNow = pDirZ * speed * speedScale;
+        px = wrapSigned(x0 + vxNow * tNow + curlX, effSpreadX);
+        const wrappedY = wrapSigned(y0 + vyNow * tNow + curlY, effSpreadY);
+        py = wrappedY + yCloudOffset;
+        pz = wrapSigned(z0 + vzNow * tNow + curlZ, effSpreadZ);
+
+        const edgeDistY = effSpreadY * 0.5 - Math.abs(wrappedY);
+        const edgeMargin = Math.max(18, effSpreadY * 0.08);
+        const edgeFade = Math.abs(vyNow) > 1 ? Math.min(1, Math.max(0.18, edgeDistY / edgeMargin)) : 1;
+        const twinkle = shape === 'star' ? (0.55 + 0.45 * Math.sin(tNow * 5.2 + phaseW * 2)) : 1;
+        alpha = Math.max(0, Math.min(1, baseOpacity * edgeFade * twinkle));
+      }
+
+      const size = sizeMin + hash01(seed, i, 8) * (sizeMax - sizeMin);
       const colorMix = hash01(seed, i, 9) > 0.45;
-      const tiltAngle = shape === 'rain' ? Math.atan2(vy + gravity * parallaxSpeedMul * elapsed, vx || 0.001) - Math.PI / 2 : 0;
+      const tiltAngle = shape === 'rain' ? Math.atan2(vyNow, vxNow || 0.001) - Math.PI / 2 : 0;
       let colorHex = null;
       let colorRgb = null;
       if (colorMode === 'random') {
         const palEntry = ENVIRONMENT_RANDOM_PALETTE[
-          Math.floor(hash01(colorSeed + cycle * 61, i, 14) * ENVIRONMENT_RANDOM_PALETTE.length) % ENVIRONMENT_RANDOM_PALETTE.length
+          Math.floor(hash01(colorSeed, i, 14) * ENVIRONMENT_RANDOM_PALETTE.length) % ENVIRONMENT_RANDOM_PALETTE.length
         ];
         colorHex = palEntry.hex;
         colorRgb = palEntry.rgb;
@@ -695,7 +700,6 @@ export const TimelineEngine = {
         x: px,
         y: py,
         z: pz,
-        depthNorm,
         size,
         alpha,
         tiltAngle,

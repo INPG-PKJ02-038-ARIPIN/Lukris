@@ -88,10 +88,9 @@ export function evaluateProxyDecision(project, frame, opts = {}) {
   if (proxyMode === 'half') {
     return { useProxy: true, reason: 'mode_half', proxyMode, threshold, atFrameCount, peakConcurrentItems, concurrentItems };
   }
-  const useProxy = concurrentItems >= threshold;
   return {
-    useProxy,
-    reason: useProxy ? 'auto_threshold' : 'auto_below_threshold',
+    useProxy: true,
+    reason: 'auto_always',
     proxyMode,
     threshold,
     atFrameCount,
@@ -477,12 +476,6 @@ export class RendererEngine {
 
   _encodeCanvasDataUrl(canvas) {
     if (!canvas || typeof canvas.toDataURL !== 'function') return '';
-    if ((canvas.width || 0) <= 256 && (canvas.height || 0) <= 256) {
-      try {
-        const png = canvas.toDataURL('image/png');
-        if (typeof png === 'string' && png.startsWith('data:image/png')) return png;
-      } catch {}
-    }
     if (this._webpEncodeSupported !== false) {
       try {
         const webp = canvas.toDataURL('image/webp', 0.9);
@@ -756,10 +749,8 @@ export class RendererEngine {
     return c;
   }
 
-  _buildEnvParticleMvps(layer, subFrame, fps, project, viewMat, projMat, isFlat2DPreview, parentTf = null, tf = null, trState = null) {
+  _buildEnvParticleMvps(layer, subFrame, fps, project, viewMat, projMat, isFlat2DPreview, parentTf, tf, trState) {
     const ep = layer.envProps || {};
-    const effTf = tf || this.resolveEffectiveTransform(layer, subFrame, true);
-    const effTr = trState || this.computeTransitionState(layer, subFrame, project.width, project.height);
     const clipSpeed = Number(layer.speed) || 1;
     const mediaOff = Number(layer.mediaOffsetFrames) || 0;
     const timeSec = Math.max(0, ((subFrame - (layer.startFrame || 0)) * clipSpeed + mediaOff) / Math.max(1, fps));
@@ -776,15 +767,15 @@ export class RendererEngine {
       }
       layerWorld = Mat4.scale(layerWorld, parentTf.scaleX, parentTf.scaleY, parentTf.scaleZ ?? 1);
     }
-    layerWorld = Mat4.translate(layerWorld, effTf.x + (effTr.dx || 0), -(effTf.y + (effTr.dy || 0)), isFlat2DPreview ? 0 : (effTf.z || 0));
-    layerWorld = Mat4.rotateZ(layerWorld, (-((effTf.rotation || 0) + (effTr.rotDelta || 0)) * Math.PI) / 180);
+    layerWorld = Mat4.translate(layerWorld, tf.x + trState.dx, -(tf.y + trState.dy), isFlat2DPreview ? 0 : (tf.z || 0));
+    layerWorld = Mat4.rotateZ(layerWorld, (-(tf.rotation + (trState.rotDelta || 0)) * Math.PI) / 180);
     if (!isFlat2DPreview) {
-      layerWorld = Mat4.rotateX(layerWorld, ((effTf.rotX || 0) * Math.PI) / 180);
-      layerWorld = Mat4.rotateY(layerWorld, ((effTf.rotY || 0) * Math.PI) / 180);
+      layerWorld = Mat4.rotateX(layerWorld, ((tf.rotX || 0) * Math.PI) / 180);
+      layerWorld = Mat4.rotateY(layerWorld, ((tf.rotY || 0) * Math.PI) / 180);
     }
-    const sx = (effTf.scaleX ?? 1) * (effTr.scaleMul ?? 1);
-    const sy = (effTf.scaleY ?? 1) * (effTr.scaleMul ?? 1);
-    const sz = effTf.scaleZ ?? 1;
+    const sx = (tf.scaleX ?? 1) * (trState.scaleMul ?? 1);
+    const sy = (tf.scaleY ?? 1) * (trState.scaleMul ?? 1);
+    const sz = tf.scaleZ ?? 1;
     layerWorld = Mat4.scale(layerWorld, sx, sy, sz);
 
     const layerView = Mat4.multiply(viewMat, layerWorld);
@@ -795,19 +786,6 @@ export class RendererEngine {
 
     const shapeScaleX = ep.shape === 'rain' ? 0.36 : ep.shape === 'cloud' ? 1.75 : 1;
     const shapeScaleY = ep.shape === 'rain' ? 1.85 : ep.shape === 'cloud' ? 0.95 : 1;
-    const parallaxEnabled = ep.parallax !== false;
-    const parallaxStr = Math.max(0, Math.min(2, Number(ep.parallaxStrength ?? 0.78)));
-    const isCelestial = ep.shape === 'sun' || ep.shape === 'moon';
-    const isSceneView = !isFlat2DPreview && Boolean(this.viewport3D?.enabled) && this.viewport3D?.viewMode === 'scene';
-    const baseCamDist = Math.max(400, (project.height / 2) / Math.tan((45 * Math.PI) / 360));
-    const depthSpan2D = Math.max(650, project.height * 1.25);
-    const sway2dX = isFlat2DPreview && parallaxEnabled && !isCelestial
-      ? Math.sin(timeSec * 0.48) * project.width * 0.032 * parallaxStr
-      : 0;
-    const sway2dY = isFlat2DPreview && parallaxEnabled && !isCelestial
-      ? Math.cos(timeSec * 0.37) * project.height * 0.022 * parallaxStr
-      : 0;
-
     const out = [];
     const m0 = layerView[0], m1 = layerView[1], m2 = layerView[2];
     const m4 = layerView[4], m5 = layerView[5], m6 = layerView[6];
@@ -823,34 +801,19 @@ export class RendererEngine {
       const wx = p.x;
       const wy = -p.y;
       const wz = p.z;
-      let vx = m0 * wx + m4 * wy + m8 * wz + m12;
-      let vy = m1 * wx + m5 * wy + m9 * wz + m13;
-      let vz = m2 * wx + m6 * wy + m10 * wz + m14;
+      const vx = m0 * wx + m4 * wy + m8 * wz + m12;
+      const vy = m1 * wx + m5 * wy + m9 * wz + m13;
+      const vz = m2 * wx + m6 * wy + m10 * wz + m14;
       let nearFade = 1;
-      let depthScaleMul = 1;
-      let depthAlphaMul = 1;
-      if (isFlat2DPreview) {
-        if (parallaxEnabled && !isCelestial) {
-          const zNorm = Math.max(-1.25, Math.min(0.85, vz / depthSpan2D));
-          const persp = Math.max(0.32, Math.min(2.25, 1 / (1 - zNorm * 0.44 * parallaxStr)));
-          vx = vx * persp + sway2dX * (zNorm * 0.85) + m12 * (zNorm * 0.32 * parallaxStr);
-          vy = vy * persp + sway2dY * (zNorm * 0.85) + m13 * (zNorm * 0.32 * parallaxStr);
-          depthScaleMul = persp;
-          depthAlphaMul = 0.58 + 0.42 * Math.min(1.15, persp);
-        }
-        vz = Math.max(-4200, Math.min(4200, vz));
-      } else {
-        if (vz > -12) continue;
-        if (vz > -110) nearFade = Math.max(0, Math.min(1, (-vz - 12) / 98));
-        if (isSceneView && -vz > baseCamDist) {
-          depthScaleMul = Math.min(1.9, Math.max(1, Math.pow(-vz / baseCamDist, 0.28)));
-        }
+      if (!isFlat2DPreview) {
+        if (vz > -24) continue;
+        if (vz > -180) nearFade = Math.max(0, Math.min(1, (-vz - 24) / 156));
       }
-      const effAlpha = Math.max(0, Math.min(1, p.alpha * nearFade * depthAlphaMul));
+      const effAlpha = p.alpha * nearFade;
       if (effAlpha <= 0.005) continue;
 
-      const pw = p.size * shapeScaleX * billboardScale * depthScaleMul;
-      const ph = p.size * shapeScaleY * billboardScale * depthScaleMul;
+      const pw = p.size * shapeScaleX * billboardScale;
+      const ph = p.size * shapeScaleY * billboardScale;
       const cosT = p.tiltAngle ? Math.cos(p.tiltAngle) : 1;
       const sinT = p.tiltAngle ? Math.sin(p.tiltAngle) : 0;
       mv[0] = cosT * pw;
@@ -1167,7 +1130,13 @@ export class RendererEngine {
             model = Mat4.rotateX(model, ((pTf.rotX || 0) * Math.PI) / 180);
             model = Mat4.rotateY(model, ((pTf.rotY || 0) * Math.PI) / 180);
           }
-          model = Mat4.scale(model, pTf.scaleX, pTf.scaleY, 1);
+          const childHasRot = Math.abs(tf.rotation + (trState.rotDelta || 0)) > 0.05 ||
+            Math.abs(tf.rotX || 0) > 0.05 ||
+            Math.abs(tf.rotY || 0) > 0.05;
+          const pIso = (pTf.scaleX + pTf.scaleY) * 0.5;
+          const effPSX = (!isFlat2DPreview && childHasRot && Math.abs(pTf.scaleX - pTf.scaleY) > 0.01) ? pIso : pTf.scaleX;
+          const effPSY = (!isFlat2DPreview && childHasRot && Math.abs(pTf.scaleX - pTf.scaleY) > 0.01) ? pIso : pTf.scaleY;
+          model = Mat4.scale(model, effPSX, effPSY, 1);
         }
         const flipSX = layer.flipX ? -1 : 1;
         const flipSY = layer.flipY ? -1 : 1;
@@ -1733,7 +1702,7 @@ export class RendererEngine {
     const fullNative = Boolean(opts?.fullNative);
     const isDirectExport = Boolean(opts?.isDirectExport);
     if (!fullNative || isDirectExport || !project || !Array.isArray(project.layers)) return null;
-    if (this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') return null;
+    if (this.viewport3D?.enabled) return null;
 
     const f0 = Math.floor(Number(startFrame));
     if (!Number.isFinite(f0) || f0 < 0) return null;
@@ -2011,7 +1980,13 @@ export class RendererEngine {
                 model = Mat4.rotateX(model, ((pTf.rotX || 0) * Math.PI) / 180);
                 model = Mat4.rotateY(model, ((pTf.rotY || 0) * Math.PI) / 180);
               }
-              model = Mat4.scale(model, pTf.scaleX, pTf.scaleY, 1);
+              const childHasRot = Math.abs(tf.rotation + (trState.rotDelta || 0)) > 0.05 ||
+                Math.abs(tf.rotX || 0) > 0.05 ||
+                Math.abs(tf.rotY || 0) > 0.05;
+              const pIso = (pTf.scaleX + pTf.scaleY) * 0.5;
+              const effPSX = (!baseFlat2D && childHasRot && Math.abs(pTf.scaleX - pTf.scaleY) > 0.01) ? pIso : pTf.scaleX;
+              const effPSY = (!baseFlat2D && childHasRot && Math.abs(pTf.scaleX - pTf.scaleY) > 0.01) ? pIso : pTf.scaleY;
+              model = Mat4.scale(model, effPSX, effPSY, 1);
             }
             const flipSX = layer.flipX ? -1 : 1;
             const flipSY = layer.flipY ? -1 : 1;
@@ -2214,13 +2189,14 @@ export class RendererEngine {
   resolveRenderCameraPose(project, frame, allowPending = false) {
     const cam = KeyframeEngine.getCameraAtFrame(project.camera, frame);
     if (allowPending && this.pending3DCamPose && this.pending3DCamPose.props) {
+      const manual3D = Boolean(this.viewport3D?.enabled && !this.viewport3D?.autoRecord);
       const sameFrame = Math.round(frame) === Math.round(this.pending3DCamPose.frame);
       const camKfs = project.camera?.keyframes || {};
       const merged = { ...cam };
       let applied = false;
       for (const [prop, val] of Object.entries(this.pending3DCamPose.props)) {
         const kfLen = Array.isArray(camKfs[prop]) ? camKfs[prop].length : 0;
-        if (sameFrame || kfLen < 2) {
+        if (manual3D || sameFrame || kfLen < 2) {
           merged[prop] = val;
           applied = true;
         }
@@ -5563,8 +5539,9 @@ export class RendererEngine {
     if (project.camera?.enabled) return true;
     for (let i = 0; i < (project.layers?.length || 0); i++) {
       const l = project.layers[i];
-      if (!l.visible || l.type === 'audio' || l.type === 'group' || l.type === 'camera' || l.type === 'environment') continue;
+      if (!l.visible || l.type === 'audio' || l.type === 'group' || l.type === 'camera') continue;
       if (frame < l.startFrame || frame > l.endFrame) continue;
+      if (l.type === 'environment') return true;
       const tf = this.resolveEffectiveTransform(l, frame, allowPending);
       if (Math.abs(tf.z || 0) > 0.5 || Math.abs(tf.rotX || 0) > 0.5 || Math.abs(tf.rotY || 0) > 0.5 || (tf.extrudeDepth || 0) > 0.5) {
         return true;
@@ -6551,14 +6528,6 @@ export class RendererEngine {
             this.getOrCreateTexture(compositor, envTexKey, sprite, envTexTok);
             this._resetDefaultShaderUniforms(compositor);
             this.bindCompositorQuadBuffer(compositor, compositor.posBuf);
-            gl.enable(gl.BLEND);
-            if (use3DDepth) {
-              gl.enable(gl.DEPTH_TEST);
-              gl.depthFunc(gl.LEQUAL);
-            } else {
-              gl.disable(gl.DEPTH_TEST);
-            }
-            gl.depthMask(false);
             const envBlend = ep.additive ? 'add' : (layer.blendMode || 'normal');
             if (envBlend === 'add') {
               gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
@@ -6589,7 +6558,6 @@ export class RendererEngine {
               gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
             }
             if (uColorTint) gl.uniform4f(uColorTint, 1, 1, 1, 0);
-            gl.depthMask(true);
             continue;
           }
 
@@ -6627,7 +6595,13 @@ export class RendererEngine {
                 Mat4.rotateXInPlace(modelMat, ((layerParentTf.rotX || 0) * Math.PI) / 180);
                 Mat4.rotateYInPlace(modelMat, ((layerParentTf.rotY || 0) * Math.PI) / 180);
               }
-              Mat4.scaleInPlace(modelMat, layerParentTf.scaleX, layerParentTf.scaleY, layerParentTf.scaleZ ?? 1);
+              const childHasRot = Math.abs(tf.rotation + (trState.rotDelta || 0)) > 0.05 ||
+                Math.abs(tf.rotX || 0) > 0.05 ||
+                Math.abs(tf.rotY || 0) > 0.05;
+              const pIso = (layerParentTf.scaleX + layerParentTf.scaleY) * 0.5;
+              const effPSX = (!isFlat2DPreview && childHasRot && Math.abs(layerParentTf.scaleX - layerParentTf.scaleY) > 0.01) ? pIso : layerParentTf.scaleX;
+              const effPSY = (!isFlat2DPreview && childHasRot && Math.abs(layerParentTf.scaleX - layerParentTf.scaleY) > 0.01) ? pIso : layerParentTf.scaleY;
+              Mat4.scaleInPlace(modelMat, effPSX, effPSY, layerParentTf.scaleZ ?? 1);
             }
 
             const flipSX = layer.flipX ? -1 : 1;
@@ -7191,154 +7165,257 @@ export class RendererEngine {
 
         const blendMap = { add: 'lighter', screen: 'screen', multiply: 'multiply' };
         ctx.globalCompositeOperation = blendMap[layer.blendMode] || 'source-over';
-        ctx.translate(project.width / 2, project.height / 2);
-        if (cam.enabled) {
-          const zDenom = 1 + (cam.z || 0) / 1100;
-          const camZScale = zDenom > 1e-4 ? (1 / zDenom) : 1e4;
-          const camZoomSafe = Math.max(MIN_UNBOUNDED_ZOOM, Number(cam.zoom) > 0 ? Number(cam.zoom) : 1);
-          ctx.scale(camZoomSafe * camZScale, camZoomSafe * camZScale);
-          ctx.rotate(((cam.rotZ || 0) * Math.PI) / 180);
-          ctx.translate(-(cam.x || 0), -(cam.y || 0));
-        }
-        if (layerParentTf) {
-          ctx.translate(layerParentTf.x, layerParentTf.y);
-          ctx.rotate((layerParentTf.rotation * Math.PI) / 180);
-          ctx.scale(layerParentTf.scaleX, layerParentTf.scaleY);
-        }
-        const camDist2d = (project.height / 2) / Math.tan((45 * Math.PI) / 360);
-        const nearPlane2d = 2;
-        const denom2d = camDist2d - (tf.z || 0);
-        if (!isFlat2DPreview && denom2d <= nearPlane2d) {
-          continue;
-        }
-        const zPersp = !isFlat2DPreview && Math.abs(tf.z || 0) > 0.5
-          ? Math.max(0.15, Math.min(24, camDist2d / Math.max(nearPlane2d, denom2d)))
-          : 1;
-        const scaleZMul = !isFlat2DPreview ? Math.max(0.15, 1 + ((tf.scaleZ ?? 1) - 1) * 0.22) : 1;
-        ctx.translate((tf.x + trState.dx) * zPersp, (tf.y + trState.dy) * zPersp);
-        ctx.rotate(((tf.rotation + (trState.rotDelta || 0)) * Math.PI) / 180);
-        if (!isFlat2DPreview && (Math.abs(tf.rotX || 0) > 0.05 || Math.abs(tf.rotY || 0) > 0.05)) {
-          const rx = ((tf.rotX || 0) * Math.PI) / 180;
-          const ry = ((tf.rotY || 0) * Math.PI) / 180;
-          const cx = Math.cos(rx);
-          const cy = Math.cos(ry);
-          const sx = Math.sin(rx);
-          const sy = Math.sin(ry);
-          ctx.transform(
-            Math.abs(cy) < 0.04 ? (cy >= 0 ? 0.04 : -0.04) : cy,
-            sx * (sy >= 0 ? -0.18 : 0.18),
-            sy * (cx >= 0 ? 0.18 : -0.18),
-            Math.abs(cx) < 0.04 ? (cx >= 0 ? 0.04 : -0.04) : cx,
-            0,
-            0
-          );
-        }
-        ctx.scale(
-          tf.scaleX * trState.scaleMul * zPersp * scaleZMul * (layer.flipX ? -1 : 1),
-          tf.scaleY * trState.scaleMul * zPersp * scaleZMul * (layer.flipY ? -1 : 1)
-        );
-        ctx.translate(-tf.anchorX, -tf.anchorY);
         ctx.globalAlpha = alpha;
-        const extrude2d = !isFlat2DPreview ? Math.max(0, Number(tf.extrudeDepth) || 0) : 0;
-        if (extrude2d > 0.5) {
-          const steps2d = Math.min(10, Math.max(2, Math.round(extrude2d / 16)));
-          const rotYRad = ((tf.rotY || 0) * Math.PI) / 180;
-          const rotXRad = ((tf.rotX || 0) * Math.PI) / 180;
-          const offX = -Math.sin(rotYRad) * 0.45 * extrude2d - 0.12 * extrude2d;
-          const offY = Math.sin(rotXRad) * 0.45 * extrude2d + 0.12 * extrude2d;
-          for (let ei = steps2d; ei >= 1; ei--) {
-            const frac = ei / steps2d;
-            ctx.save();
-            ctx.globalAlpha = alpha * 0.24;
-            ctx.translate(offX * frac, offY * frac);
-            ctx.drawImage(drawable.el, -drawable.w / 2, -drawable.h / 2, drawable.w, drawable.h);
-            ctx.restore();
-          }
-        }
-        if (trState.wipeType > 0) {
-          const p = Math.max(0, Math.min(1, trState.wipeProgress));
-          ctx.beginPath();
-          if (trState.wipeType === 1) ctx.rect(-drawable.w / 2, -drawable.h / 2, drawable.w * p, drawable.h);
-          else if (trState.wipeType === 2) ctx.rect(drawable.w * (0.5 - p), -drawable.h / 2, drawable.w * p, drawable.h);
-          else if (trState.wipeType === 3) ctx.rect(-drawable.w / 2, drawable.h * (0.5 - p), drawable.w, drawable.h * p);
-          else if (trState.wipeType === 4) ctx.rect(-drawable.w / 2, -drawable.h / 2, drawable.w, drawable.h * p);
-          else ctx.arc(0, 0, Math.hypot(drawable.w, drawable.h) * 0.52 * p, 0, Math.PI * 2);
-          ctx.clip();
-        }
-        const crop = layer.crop;
-        if (crop && ((crop.left || 0) > 0 || (crop.right || 0) > 0 || (crop.top || 0) > 0 || (crop.bottom || 0) > 0)) {
-          const cL = Math.max(0, Math.min(0.49, Number(crop.left) || 0));
-          const cR = Math.max(0, Math.min(0.49, Number(crop.right) || 0));
-          const cT = Math.max(0, Math.min(0.49, Number(crop.top) || 0));
-          const cB = Math.max(0, Math.min(0.49, Number(crop.bottom) || 0));
-          const cw = Math.max(0, (1 - cL - cR) * drawable.w);
-          const ch = Math.max(0, (1 - cT - cB) * drawable.h);
-          ctx.beginPath();
-          ctx.rect(-drawable.w / 2 + cL * drawable.w, -drawable.h / 2 + cT * drawable.h, cw, ch);
-          ctx.clip();
-        }
-        const stab = getStabilizerAtFrame(layer, effFrame, project.fps || 30);
-        if (stab.cropScale > 1.0005 || Math.abs(stab.dx) > 0.05 || Math.abs(stab.dy) > 0.05 || Math.abs(stab.rot) > 0.0001 || Math.abs(stab.shearX || 0) > 0.0001) {
-          ctx.beginPath();
-          ctx.rect(-drawable.w / 2, -drawable.h / 2, drawable.w, drawable.h);
-          ctx.clip();
-          ctx.scale(stab.cropScale, stab.cropScale);
-          if (Math.abs(stab.shearX || 0) > 0.0001) {
-            ctx.transform(1, 0, stab.shearX * (drawable.w / Math.max(1, drawable.h)), 1, 0, 0);
-          }
-          ctx.rotate(stab.rot);
-          ctx.translate(stab.dx, stab.dy);
-        }
+
         const fx = layer.fx || {};
+        const crop = layer.crop;
+        const hasCrop2d = Boolean(crop && ((crop.left || 0) > 0 || (crop.right || 0) > 0 || (crop.top || 0) > 0 || (crop.bottom || 0) > 0));
+        const stab = getStabilizerAtFrame(layer, effFrame, project.fps || 30);
+        const hasStab2d = stab.cropScale > 1.0005 || Math.abs(stab.dx) > 0.05 || Math.abs(stab.dy) > 0.05 || Math.abs(stab.rot) > 0.0001 || Math.abs(stab.shearX || 0) > 0.0001;
         const chroma2dOn = fx.removeBgMode !== 'auto' && fx.removeBgMode !== 'none' &&
           (fx.removeBgMode === 'chroma' || Boolean(fx.chromaEnabled));
-        if (chroma2dOn && (layer.type === 'video' || layer.type === 'image')) {
-          const cScale = Math.min(1, 256 / Math.max(1, drawable.w, drawable.h));
-          const cw = Math.max(8, Math.round(drawable.w * cScale));
-          const ch = Math.max(8, Math.round(drawable.h * cScale));
-          if (!this._chroma2dCanvas) this._chroma2dCanvas = document.createElement('canvas');
-          if (this._chroma2dCanvas.width !== cw || this._chroma2dCanvas.height !== ch) {
-            this._chroma2dCanvas.width = cw;
-            this._chroma2dCanvas.height = ch;
+        const hasTint2d = !(chroma2dOn && (layer.type === 'video' || layer.type === 'image')) &&
+          layer.type !== 'text' && layer.type !== 'shape' && (layer.keyframes?.color?.length || 0) > 0;
+
+        const has3DPersp = !isFlat2DPreview && (
+          Math.abs(tf.rotX || 0) > 0.05 ||
+          Math.abs(tf.rotY || 0) > 0.05 ||
+          Math.abs(tf.z || 0) > 0.5 ||
+          Math.abs(layerParentTf?.rotX || 0) > 0.05 ||
+          Math.abs(layerParentTf?.rotY || 0) > 0.05 ||
+          Math.abs(layerParentTf?.z || 0) > 0.5 ||
+          (cam.enabled && (
+            Math.abs(cam.rotX || 0) > 0.05 ||
+            Math.abs(cam.rotY || 0) > 0.05 ||
+            Boolean(allowPending && this.viewport3D?.enabled)
+          ))
+        );
+
+        const prepare2DSourceElement = () => {
+          let baseEl = drawable.el;
+          if (chroma2dOn && (layer.type === 'video' || layer.type === 'image')) {
+            const cScale = Math.min(1, 256 / Math.max(1, drawable.w, drawable.h));
+            const cw = Math.max(8, Math.round(drawable.w * cScale));
+            const ch = Math.max(8, Math.round(drawable.h * cScale));
+            if (!this._chroma2dCanvas) this._chroma2dCanvas = document.createElement('canvas');
+            if (this._chroma2dCanvas.width !== cw || this._chroma2dCanvas.height !== ch) {
+              this._chroma2dCanvas.width = cw;
+              this._chroma2dCanvas.height = ch;
+            }
+            const cctx = this._chroma2dCanvas.getContext('2d', { willReadFrequently: true });
+            cctx.clearRect(0, 0, cw, ch);
+            cctx.drawImage(drawable.el, 0, 0, cw, ch);
+            const idata = cctx.getImageData(0, 0, cw, ch);
+            applyChromaKeyToRgba(
+              idata.data,
+              cw,
+              ch,
+              hexToRgb255(fx.chromaColor || '#00FF00'),
+              fx.chromaSimilarity ?? 0.35,
+              fx.chromaSmoothness ?? 0.12,
+              fx.chromaSpill ?? 0.5
+            );
+            cctx.putImageData(idata, 0, 0);
+            baseEl = this._chroma2dCanvas;
+          } else if (hasTint2d) {
+            const tintHex = KeyframeEngine.getColorAtFrame(layer, effFrame, layer.fx?.tintColor || '#FFFFFF');
+            const tw = Math.max(2, Math.min(1024, Math.round(drawable.w)));
+            const th = Math.max(2, Math.min(1024, Math.round(drawable.h)));
+            if (!this._tint2dCanvas) this._tint2dCanvas = document.createElement('canvas');
+            if (this._tint2dCanvas.width !== tw || this._tint2dCanvas.height !== th) {
+              this._tint2dCanvas.width = tw;
+              this._tint2dCanvas.height = th;
+            }
+            const tctx = this._tint2dCanvas.getContext('2d');
+            tctx.clearRect(0, 0, tw, th);
+            tctx.globalCompositeOperation = 'source-over';
+            tctx.globalAlpha = 1;
+            tctx.drawImage(drawable.el, 0, 0, tw, th);
+            tctx.globalCompositeOperation = 'source-atop';
+            tctx.globalAlpha = 0.42;
+            tctx.fillStyle = tintHex;
+            tctx.fillRect(0, 0, tw, th);
+            tctx.globalCompositeOperation = 'source-over';
+            tctx.globalAlpha = 1;
+            baseEl = this._tint2dCanvas;
           }
-          const cctx = this._chroma2dCanvas.getContext('2d', { willReadFrequently: true });
-          cctx.clearRect(0, 0, cw, ch);
-          cctx.drawImage(drawable.el, 0, 0, cw, ch);
-          const idata = cctx.getImageData(0, 0, cw, ch);
-          applyChromaKeyToRgba(
-            idata.data,
-            cw,
-            ch,
-            hexToRgb255(fx.chromaColor || '#00FF00'),
-            fx.chromaSimilarity ?? 0.35,
-            fx.chromaSmoothness ?? 0.12,
-            fx.chromaSpill ?? 0.5
-          );
-          cctx.putImageData(idata, 0, 0);
-          ctx.drawImage(this._chroma2dCanvas, -drawable.w / 2, -drawable.h / 2, drawable.w, drawable.h);
-        } else if (layer.type !== 'text' && layer.type !== 'shape' && layer.keyframes?.color?.length > 0) {
-          const tintHex = KeyframeEngine.getColorAtFrame(layer, effFrame, layer.fx?.tintColor || '#FFFFFF');
-          const tw = Math.max(2, Math.min(1024, Math.round(drawable.w)));
-          const th = Math.max(2, Math.min(1024, Math.round(drawable.h)));
-          if (!this._tint2dCanvas) this._tint2dCanvas = document.createElement('canvas');
-          if (this._tint2dCanvas.width !== tw || this._tint2dCanvas.height !== th) {
-            this._tint2dCanvas.width = tw;
-            this._tint2dCanvas.height = th;
+
+          if (trState.wipeType <= 0 && !hasCrop2d && !hasStab2d) {
+            return {
+              el: baseEl,
+              srcW: baseEl.naturalWidth || baseEl.videoWidth || baseEl.width || drawable.w,
+              srcH: baseEl.naturalHeight || baseEl.videoHeight || baseEl.height || drawable.h
+            };
           }
-          const tctx = this._tint2dCanvas.getContext('2d');
-          tctx.clearRect(0, 0, tw, th);
-          tctx.globalCompositeOperation = 'source-over';
-          tctx.globalAlpha = 1;
-          tctx.drawImage(drawable.el, 0, 0, tw, th);
-          tctx.globalCompositeOperation = 'source-atop';
-          tctx.globalAlpha = 0.42;
-          tctx.fillStyle = tintHex;
-          tctx.fillRect(0, 0, tw, th);
-          tctx.globalCompositeOperation = 'source-over';
-          tctx.globalAlpha = 1;
-          ctx.drawImage(this._tint2dCanvas, -drawable.w / 2, -drawable.h / 2, drawable.w, drawable.h);
+
+          const prepMax = 960;
+          const prepScale = Math.min(1, prepMax / Math.max(1, drawable.w, drawable.h));
+          const pw = Math.max(2, Math.round(drawable.w * prepScale));
+          const ph = Math.max(2, Math.round(drawable.h * prepScale));
+          if (!this._quad2dPrepCanvas) this._quad2dPrepCanvas = document.createElement('canvas');
+          if (this._quad2dPrepCanvas.width !== pw || this._quad2dPrepCanvas.height !== ph) {
+            this._quad2dPrepCanvas.width = pw;
+            this._quad2dPrepCanvas.height = ph;
+          }
+          const pctx = this._quad2dPrepCanvas.getContext('2d');
+          pctx.clearRect(0, 0, pw, ph);
+          pctx.save();
+          pctx.translate(pw / 2, ph / 2);
+          pctx.scale(pw / Math.max(1, drawable.w), ph / Math.max(1, drawable.h));
+          if (trState.wipeType > 0) {
+            const p = Math.max(0, Math.min(1, trState.wipeProgress));
+            pctx.beginPath();
+            if (trState.wipeType === 1) pctx.rect(-drawable.w / 2, -drawable.h / 2, drawable.w * p, drawable.h);
+            else if (trState.wipeType === 2) pctx.rect(drawable.w * (0.5 - p), -drawable.h / 2, drawable.w * p, drawable.h);
+            else if (trState.wipeType === 3) pctx.rect(-drawable.w / 2, drawable.h * (0.5 - p), drawable.w, drawable.h * p);
+            else if (trState.wipeType === 4) pctx.rect(-drawable.w / 2, -drawable.h / 2, drawable.w, drawable.h * p);
+            else pctx.arc(0, 0, Math.hypot(drawable.w, drawable.h) * 0.52 * p, 0, Math.PI * 2);
+            pctx.clip();
+          }
+          if (hasCrop2d) {
+            const cL = Math.max(0, Math.min(0.49, Number(crop.left) || 0));
+            const cR = Math.max(0, Math.min(0.49, Number(crop.right) || 0));
+            const cT = Math.max(0, Math.min(0.49, Number(crop.top) || 0));
+            const cB = Math.max(0, Math.min(0.49, Number(crop.bottom) || 0));
+            const cw = Math.max(0, (1 - cL - cR) * drawable.w);
+            const ch = Math.max(0, (1 - cT - cB) * drawable.h);
+            pctx.beginPath();
+            pctx.rect(-drawable.w / 2 + cL * drawable.w, -drawable.h / 2 + cT * drawable.h, cw, ch);
+            pctx.clip();
+          }
+          if (hasStab2d) {
+            pctx.beginPath();
+            pctx.rect(-drawable.w / 2, -drawable.h / 2, drawable.w, drawable.h);
+            pctx.clip();
+            pctx.scale(stab.cropScale, stab.cropScale);
+            if (Math.abs(stab.shearX || 0) > 0.0001) {
+              pctx.transform(1, 0, stab.shearX * (drawable.w / Math.max(1, drawable.h)), 1, 0, 0);
+            }
+            pctx.rotate(stab.rot);
+            pctx.translate(stab.dx, stab.dy);
+          }
+          pctx.drawImage(baseEl, -drawable.w / 2, -drawable.h / 2, drawable.w, drawable.h);
+          pctx.restore();
+          return { el: this._quad2dPrepCanvas, srcW: pw, srcH: ph };
+        };
+
+        if (has3DPersp) {
+          const mats = this.computeCameraMatrices(project, effFrame, false, allowPending);
+          let model3d = Mat4.identity();
+          if (layerParentTf) {
+            model3d = Mat4.translate(model3d, layerParentTf.x, -layerParentTf.y, layerParentTf.z || 0);
+            model3d = Mat4.rotateZ(model3d, (-layerParentTf.rotation * Math.PI) / 180);
+            model3d = Mat4.rotateX(model3d, ((layerParentTf.rotX || 0) * Math.PI) / 180);
+            model3d = Mat4.rotateY(model3d, ((layerParentTf.rotY || 0) * Math.PI) / 180);
+            const childHasRot = Math.abs(tf.rotation + (trState.rotDelta || 0)) > 0.05 ||
+              Math.abs(tf.rotX || 0) > 0.05 ||
+              Math.abs(tf.rotY || 0) > 0.05;
+            const pIso = (layerParentTf.scaleX + layerParentTf.scaleY) * 0.5;
+            const effPSX = (childHasRot && Math.abs(layerParentTf.scaleX - layerParentTf.scaleY) > 0.01) ? pIso : layerParentTf.scaleX;
+            const effPSY = (childHasRot && Math.abs(layerParentTf.scaleX - layerParentTf.scaleY) > 0.01) ? pIso : layerParentTf.scaleY;
+            model3d = Mat4.scale(model3d, effPSX, effPSY, layerParentTf.scaleZ ?? 1);
+          }
+          const flipSX = layer.flipX ? -1 : 1;
+          const flipSY = layer.flipY ? -1 : 1;
+          model3d = Mat4.translate(model3d, tf.x + trState.dx, -(tf.y + trState.dy), tf.z || 0);
+          model3d = Mat4.rotateZ(model3d, (-(tf.rotation + (trState.rotDelta || 0)) * Math.PI) / 180);
+          model3d = Mat4.rotateX(model3d, ((tf.rotX || 0) * Math.PI) / 180);
+          model3d = Mat4.rotateY(model3d, ((tf.rotY || 0) * Math.PI) / 180);
+          model3d = Mat4.scale(model3d, tf.scaleX * trState.scaleMul * flipSX, tf.scaleY * trState.scaleMul * flipSY, tf.scaleZ ?? 1);
+          model3d = Mat4.translate(model3d, -tf.anchorX, tf.anchorY, 0);
+          model3d = Mat4.scale(model3d, drawable.w, drawable.h, 1);
+
+          const mvp3d = Mat4.multiply(mats.pvMat, model3d);
+          const prepped = prepare2DSourceElement();
+          const sw = Math.max(1, prepped.srcW);
+          const sh = Math.max(1, prepped.srcH);
+          const gridN = 8;
+          const pts = new Array((gridN + 1) * (gridN + 1));
+          const maxCoord = Math.max(project.width, project.height) * 8;
+          for (let gy = 0; gy <= gridN; gy++) {
+            const ly = 0.5 - gy / gridN;
+            for (let gx = 0; gx <= gridN; gx++) {
+              const lx = gx / gridN - 0.5;
+              const p = this.projectMatPoint(mvp3d, lx, ly, 0, project.width, project.height);
+              pts[gy * (gridN + 1) + gx] = (p && Math.abs(p.x) < maxCoord && Math.abs(p.y) < maxCoord) ? p : null;
+            }
+          }
+
+          const drawProjectiveTri = (p0, p1, p2, u0, v0, u1, v1, u2, v2) => {
+            if (!p0 || !p1 || !p2) return;
+            const sDen = (u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0);
+            if (Math.abs(sDen) < 1e-6) return;
+            const dArea = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
+            if (Math.abs(dArea) < 0.05) return;
+            const inv = 1 / sDen;
+            const a = ((p1.x - p0.x) * (v2 - v0) - (p2.x - p0.x) * (v1 - v0)) * inv;
+            const b = ((p1.y - p0.y) * (v2 - v0) - (p2.y - p0.y) * (v1 - v0)) * inv;
+            const c = ((u1 - u0) * (p2.x - p0.x) - (u2 - u0) * (p1.x - p0.x)) * inv;
+            const d = ((u1 - u0) * (p2.y - p0.y) - (u2 - u0) * (p1.y - p0.y)) * inv;
+            const e = p0.x - a * u0 - c * v0;
+            const f = p0.y - b * u0 - d * v0;
+            const cxTri = (p0.x + p1.x + p2.x) / 3;
+            const cyTri = (p0.y + p1.y + p2.y) / 3;
+            const expandPt = (pt) => {
+              const dx = pt.x - cxTri;
+              const dy = pt.y - cyTri;
+              const len = Math.hypot(dx, dy) || 1;
+              return [pt.x + (dx / len) * 0.65, pt.y + (dy / len) * 0.65];
+            };
+            const q0 = expandPt(p0);
+            const q1 = expandPt(p1);
+            const q2 = expandPt(p2);
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(q0[0], q0[1]);
+            ctx.lineTo(q1[0], q1[1]);
+            ctx.lineTo(q2[0], q2[1]);
+            ctx.closePath();
+            ctx.clip();
+            ctx.transform(a, b, c, d, e, f);
+            ctx.drawImage(prepped.el, 0, 0, sw, sh);
+            ctx.restore();
+          };
+
+          for (let gy = 0; gy < gridN; gy++) {
+            const v0 = (gy / gridN) * sh;
+            const v1 = ((gy + 1) / gridN) * sh;
+            for (let gx = 0; gx < gridN; gx++) {
+              const u0 = (gx / gridN) * sw;
+              const u1 = ((gx + 1) / gridN) * sw;
+              const i00 = gy * (gridN + 1) + gx;
+              const i10 = i00 + 1;
+              const i01 = i00 + (gridN + 1);
+              const i11 = i01 + 1;
+              drawProjectiveTri(pts[i00], pts[i10], pts[i11], u0, v0, u1, v0, u1, v1);
+              drawProjectiveTri(pts[i00], pts[i11], pts[i01], u0, v0, u1, v1, u0, v1);
+            }
+          }
         } else {
-          ctx.drawImage(drawable.el, -drawable.w / 2, -drawable.h / 2, drawable.w, drawable.h);
+          ctx.translate(project.width / 2, project.height / 2);
+          if (cam.enabled) {
+            const zDenom = 1 + (cam.z || 0) / 1100;
+            const camZScale = zDenom > 1e-4 ? (1 / zDenom) : 1e4;
+            const camZoomSafe = Math.max(MIN_UNBOUNDED_ZOOM, Number(cam.zoom) > 0 ? Number(cam.zoom) : 1);
+            ctx.scale(camZoomSafe * camZScale, camZoomSafe * camZScale);
+            ctx.rotate(((cam.rotZ || 0) * Math.PI) / 180);
+            ctx.translate(-(cam.x || 0), -(cam.y || 0));
+          }
+          if (layerParentTf) {
+            ctx.translate(layerParentTf.x, layerParentTf.y);
+            ctx.rotate((layerParentTf.rotation * Math.PI) / 180);
+            ctx.scale(layerParentTf.scaleX, layerParentTf.scaleY);
+          }
+          const scaleZMul = !isFlat2DPreview ? Math.max(0.15, 1 + ((tf.scaleZ ?? 1) - 1) * 0.22) : 1;
+          ctx.translate(tf.x + trState.dx, tf.y + trState.dy);
+          ctx.rotate(((tf.rotation + (trState.rotDelta || 0)) * Math.PI) / 180);
+          ctx.scale(
+            tf.scaleX * trState.scaleMul * scaleZMul * (layer.flipX ? -1 : 1),
+            tf.scaleY * trState.scaleMul * scaleZMul * (layer.flipY ? -1 : 1)
+          );
+          ctx.translate(-tf.anchorX, -tf.anchorY);
+          const prepped = prepare2DSourceElement();
+          ctx.drawImage(prepped.el, -drawable.w / 2, -drawable.h / 2, drawable.w, drawable.h);
         }
         } catch (layer2dErr) {
           console.warn('Canvas 2D layer skipped:', layer?.id, layer2dErr);
@@ -8239,7 +8316,13 @@ export class RendererEngine {
           model = Mat4.rotateX(model, ((parentTf.rotX || 0) * Math.PI) / 180);
           model = Mat4.rotateY(model, ((parentTf.rotY || 0) * Math.PI) / 180);
         }
-        model = Mat4.scale(model, parentTf.scaleX, parentTf.scaleY, parentTf.scaleZ ?? 1);
+        const childHasRot = Math.abs(tf.rotation) > 0.05 ||
+          Math.abs(tf.rotX || 0) > 0.05 ||
+          Math.abs(tf.rotY || 0) > 0.05;
+        const pIso = (parentTf.scaleX + parentTf.scaleY) * 0.5;
+        const effPSX = (usePerspectiveOverlay && childHasRot && Math.abs(parentTf.scaleX - parentTf.scaleY) > 0.01) ? pIso : parentTf.scaleX;
+        const effPSY = (usePerspectiveOverlay && childHasRot && Math.abs(parentTf.scaleX - parentTf.scaleY) > 0.01) ? pIso : parentTf.scaleY;
+        model = Mat4.scale(model, effPSX, effPSY, parentTf.scaleZ ?? 1);
       }
       model = Mat4.translate(model, tf.x, -tf.y, usePerspectiveOverlay ? (tf.z || 0) : 0);
       model = Mat4.rotateZ(model, (-tf.rotation * Math.PI) / 180);
@@ -9104,11 +9187,7 @@ export class RendererEngine {
     }
 
     const box = this.lastOverlayBox;
-    const isNavTool = Boolean(
-      this.viewport3D?.enabled &&
-      (this.viewport3D.tool === 'camera' || this.viewport3D.tool === 'pan' || this.viewport3D.tool === 'elev')
-    );
-    if (box && !isNavTool) {
+    if (box && !(this.viewport3D?.enabled && this.viewport3D.tool === 'camera')) {
       if (Array.isArray(box.corners) && box.corners.length >= 3) {
         for (const c of box.corners) {
           if (Math.hypot(px - c.x, py - c.y) <= 18) return 'scale';

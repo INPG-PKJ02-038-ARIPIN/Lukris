@@ -1255,45 +1255,67 @@ export class PanelsUI {
     filtered.forEach((item) => {
       const col = document.createElement('div');
       col.className = 'col-6 col-sm-4 col-md-3';
-      const isPreviewing = this.app.activeMediaPreviewId === item.id;
+      const isReady = this.app.isMediaItemReady ? this.app.isMediaItemReady(item) : true;
+      const isPreviewing = isReady && this.app.activeMediaPreviewId === item.id;
+      const pct = Math.max(0, Math.min(100, Math.round(item.progressPct ?? (isReady ? 100 : 0))));
+      const stageLabel = item.importStage === 'proxy'
+        ? 'Proxy...'
+        : (item.importStage === 'copying' ? 'Menyalin...' : 'Memproses...');
       const typeIcon = item.type === 'video' ? 'bi-camera-video-fill' : (item.type === 'audio' ? 'bi-music-note-beamed' : 'bi-image');
       const durBadge = item.durationMs ? `<span class="mf-media-dur-pill">${formatDurationMs(item.durationMs)}</span>` : '';
       const typeBadge = `<span class="mf-media-type-pill"><i class="bi ${typeIcon}"></i></span>`;
       const thumbInner = item.thumbUrl
         ? `<img src="${item.thumbUrl}" class="mf-media-thumb" alt="${this.esc(item.name)}" loading="lazy" decoding="async" />`
         : `<div class="mf-media-thumb d-flex align-items-center justify-content-center"><i class="bi ${item.type === 'audio' ? 'bi-music-note-beamed text-warning' : 'bi-film text-info'} fs-2"></i></div>`;
+      const loadingOverlay = !isReady
+        ? `<div class="mf-media-loading-overlay">
+            <div class="mf-media-spinner" aria-hidden="true"></div>
+            <div class="mf-media-progress-pct">${pct}%</div>
+            <div class="mf-media-progress-stage">${stageLabel}</div>
+            <div class="mf-media-progress-track"><div class="mf-media-progress-fill" style="width:${pct}%"></div></div>
+          </div>`
+        : '';
 
-      const resLabel = item.type === 'audio' ? formatDurationMs(item.durationMs) : `${item.width}×${item.height}`;
-      const proxyBadge = item.type === 'video' && item.proxyStatus === 'ready'
+      const resLabel = item.type === 'audio'
+        ? (item.durationMs ? formatDurationMs(item.durationMs) : 'Audio')
+        : ((item.width && item.height) ? `${item.width}×${item.height}` : stageLabel);
+      const proxyBadge = isReady && item.type === 'video' && item.proxyStatus === 'ready'
         ? '<span class="mf-media-proxy-pill">PROXY</span>'
         : '';
-      const addBtnTitle = isReplace && sel ? 'Replace' : (isOverlay && item.type !== 'audio' ? 'Overlay' : 'Tambah');
+      const addBtnTitle = !isReady
+        ? `${pct}%`
+        : (isReplace && sel ? 'Replace' : (isOverlay && item.type !== 'audio' ? 'Overlay' : 'Tambah'));
       col.innerHTML = `
-        <div class="mf-media-card ${isPreviewing ? 'is-previewing' : ''} h-100 d-flex flex-column">
-          <div class="mf-media-thumb-wrap" data-act="preview" role="button" tabindex="0" aria-label="Preview ${this.esc(item.name)}">
+        <div class="mf-media-card ${isPreviewing ? 'is-previewing' : ''} ${!isReady ? 'is-processing' : ''} h-100 d-flex flex-column">
+          <div class="mf-media-thumb-wrap" data-act="preview" role="button" tabindex="${isReady ? '0' : '-1'}" aria-disabled="${!isReady}" aria-label="Preview ${this.esc(item.name)}">
             ${thumbInner}
             ${typeBadge}
             ${durBadge}
-            ${item.type === 'video' ? '<span class="mf-media-play-hint"><i class="bi bi-play-fill"></i></span>' : ''}
+            ${isReady && item.type === 'video' ? '<span class="mf-media-play-hint"><i class="bi bi-play-fill"></i></span>' : ''}
+            ${loadingOverlay}
           </div>
           <div class="mf-media-body d-flex flex-column justify-content-between flex-grow-1">
-            <div data-act="preview" style="cursor:pointer;">
+            <div data-act="preview" style="cursor:${isReady ? 'pointer' : 'wait'};">
               <div class="mf-media-name text-truncate" title="${this.esc(item.name)}">${this.esc(item.name)}</div>
               <div class="mf-media-meta">${resLabel} · ${formatBytes(item.sizeBytes)}${proxyBadge}</div>
             </div>
             <div class="d-flex align-items-center gap-1 mt-2">
-              <button type="button" class="btn btn-xs mf-btn-accent mf-media-add-btn flex-grow-1" data-act="add" title="Tambahkan ke Timeline">
-                <i class="bi ${isReplace ? 'bi-arrow-left-right' : 'bi-plus-lg'}"></i><span>${addBtnTitle}</span>
+              <button type="button" class="btn btn-xs mf-btn-accent mf-media-add-btn flex-grow-1" data-act="add" title="${isReady ? 'Tambahkan ke Timeline' : 'Menunggu proses selesai'}" ${!isReady ? 'disabled aria-disabled="true"' : ''}>
+                <i class="bi ${!isReady ? 'bi-hourglass-split' : (isReplace ? 'bi-arrow-left-right' : 'bi-plus-lg')}"></i><span>${addBtnTitle}</span>
               </button>
-              <button type="button" class="btn btn-xs btn-outline-danger mf-media-del-btn" data-act="del" aria-label="Hapus Media"><i class="bi bi-trash"></i></button>
+              <button type="button" class="btn btn-xs btn-outline-danger mf-media-del-btn" data-act="del" aria-label="Hapus Media" ${!isReady ? 'disabled aria-disabled="true"' : ''}><i class="bi bi-trash"></i></button>
             </div>
           </div>
         </div>
       `;
-      const triggerPreview = () => this.app.previewMediaLibraryItem?.(item);
+      const triggerPreview = () => {
+        if (!isReady) return;
+        this.app.previewMediaLibraryItem?.(item);
+      };
       col.querySelectorAll('[data-act="preview"]').forEach((el) => {
         el.onclick = triggerPreview;
         el.onkeydown = (e) => {
+          if (!isReady) return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             triggerPreview();
@@ -1302,6 +1324,7 @@ export class PanelsUI {
       });
       col.querySelector('[data-act="add"]').onclick = (e) => {
         e.stopPropagation();
+        if (!isReady) return;
         if (this.app.mediaPickerContext === 'replace' && this.app.getSelectedLayer()) {
           this.app.replaceSelectedWithMedia(item);
         } else {
@@ -1310,6 +1333,7 @@ export class PanelsUI {
       };
       col.querySelector('[data-act="del"]').onclick = (e) => {
         e.stopPropagation();
+        if (!isReady) return;
         this.app.deleteMediaFromLibrary(item);
       };
       frag.appendChild(col);
@@ -8333,11 +8357,10 @@ export class PanelsUI {
     const envWindVal = Math.max(-300, Math.min(300, Math.round(ep.wind ?? 0)));
     const envTurbVal = Math.max(0, Math.min(180, Math.round(ep.turbulence ?? 30)));
     const envSpreadVal = Math.max(30, Math.min(300, spreadScale));
+    const envDensityVal = Math.max(25, Math.min(300, Math.round((ep.density ?? 1.0) * 100)));
     const envSizeMinVal = Math.max(4, Math.min(360, Math.round(ep.sizeMin ?? 12)));
     const envSizeMaxVal = Math.max(6, Math.min(420, Math.round(ep.sizeMax ?? 42)));
     const envOpVal = Math.max(10, Math.min(100, Math.round((ep.opacity ?? 0.88) * 100)));
-    const envParallaxActive = ep.parallax !== false;
-    const envParallaxVal = Math.max(0, Math.min(180, Math.round((ep.parallaxStrength ?? 0.78) * 100)));
 
     body.innerHTML = `
       <div class="d-flex justify-content-between align-items-center mb-1 gap-2">
@@ -8448,6 +8471,14 @@ export class PanelsUI {
         </div>
         <div class="col-6">
           ${this._sliderHeadHtml({
+            labelHtml: `Kerapatan <span id="lblEnvDensity" class="text-info">${envDensityVal}%</span>`,
+            infoTitle: 'Kerapatan Partikel',
+            infoText: 'Mengatur tingkat kerapatan penyebaran partikel environment secara merata di seluruh ruang 3D.'
+          })}
+          <input id="rngEnvDensity" type="range" class="form-range" min="25" max="300" step="5" value="${envDensityVal}" aria-label="Kerapatan" />
+        </div>
+        <div class="col-6">
+          ${this._sliderHeadHtml({
             labelHtml: `Ukuran Min <span id="lblEnvSizeMin" class="text-info">${envSizeMinVal}px</span>`,
             infoTitle: 'Ukuran Minimum',
             infoText: 'Mengatur ukuran terkecil dari partikel environment 3D yang dimunculkan.'
@@ -8500,20 +8531,6 @@ export class PanelsUI {
       <div class="form-check form-switch mt-1">
         <input class="form-check-input" type="checkbox" id="chkEnvAdditive" ${ep.additive ? 'checked' : ''} />
         <label class="form-check-label small" for="chkEnvAdditive">Mode Pijar Cahaya (Additive Glow)</label>
-      </div>
-      <div class="d-flex flex-column gap-2 mt-2 pt-2 border-top border-secondary-subtle">
-        <div class="form-check form-switch mb-0">
-          <input class="form-check-input" type="checkbox" id="chkEnvParallax" ${envParallaxActive ? 'checked' : ''} />
-          <label class="form-check-label small" for="chkEnvParallax">Efek Paralaks (Kedalaman Nyata)</label>
-        </div>
-        <div>
-          ${this._sliderHeadHtml({
-            labelHtml: `Kekuatan Paralaks <span id="lblEnvParallax" class="text-info">${envParallaxVal}%</span>`,
-            infoTitle: 'Kekuatan Paralaks Kedalaman',
-            infoText: 'Memberi lapisan kedalaman depan-belakang yang nyata pada partikel environment baik di mode 2D maupun 3D.'
-          })}
-          <input id="rngEnvParallax" type="range" class="form-range" min="0" max="180" step="5" value="${envParallaxVal}" aria-label="Kekuatan Paralaks" />
-        </div>
       </div>
     `;
 
@@ -8588,6 +8605,7 @@ export class PanelsUI {
             turbulence: preset.turbulence,
             sizeMin: preset.sizeMin,
             sizeMax: preset.sizeMax,
+            density: envLayer.envProps?.density ?? 1.0,
             spreadX: defaultSpread.spreadX,
             spreadY: defaultSpread.spreadY,
             spreadZ: defaultSpread.spreadZ,
@@ -8597,9 +8615,7 @@ export class PanelsUI {
             randomColors: (preset.colorMode || prevColorMode) === 'random',
             opacity: preset.opacity,
             glow: preset.glow,
-            additive: Boolean(preset.additive),
-            parallax: preset.parallax ?? envLayer.envProps?.parallax ?? true,
-            parallaxStrength: preset.parallaxStrength ?? envLayer.envProps?.parallaxStrength ?? 0.78
+            additive: Boolean(preset.additive)
           };
         });
         this.renderEnvironmentPanel({ force: true });
@@ -8675,6 +8691,9 @@ export class PanelsUI {
       p.spreadY = Math.round(baseSpread.spreadY * mul);
       p.spreadZ = Math.round(baseSpread.spreadZ * mul);
     });
+    bindRange('#rngEnvDensity', '#lblEnvDensity', '%', Number, (p, v) => {
+      p.density = Math.max(0.25, Math.min(3.0, v / 100));
+    });
     bindRange('#rngEnvSizeMin', '#lblEnvSizeMin', 'px', Number, (p, v) => {
       p.sizeMin = v;
       if ((p.sizeMax || v) < v) {
@@ -8691,9 +8710,6 @@ export class PanelsUI {
       (v) => Math.max(Number(envLayer.envProps?.sizeMin ?? 4), v)
     );
     bindRange('#rngEnvOp', '#lblEnvOp', '%', Number, (p, v) => { p.opacity = Math.max(0.05, Math.min(1, v / 100)); });
-    bindRange('#rngEnvParallax', '#lblEnvParallax', '%', Number, (p, v) => {
-      p.parallaxStrength = Math.max(0, Math.min(1.8, v / 100));
-    });
 
     body.querySelector('#colEnv1')?.addEventListener('input', (e) => {
       applyEnvUpdate((p) => { p.color = e.target.value; }, false);
@@ -8713,9 +8729,6 @@ export class PanelsUI {
         envLayer.envProps.additive = e.target.checked;
         envLayer.blendMode = e.target.checked ? 'add' : 'normal';
       }, {});
-    });
-    body.querySelector('#chkEnvParallax')?.addEventListener('change', (e) => {
-      applyEnvUpdate((p) => { p.parallax = e.target.checked; }, true);
     });
   }
 

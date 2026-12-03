@@ -388,7 +388,13 @@ class MotionFlowApp {
 
   async init() {
     WasmBridge.tryInit();
-    this.mediaItems = await ProjectStorage.listMediaItems();
+    this.mediaItems = (await ProjectStorage.listMediaItems()).map((m) => {
+      if (!m || typeof m !== 'object') return m;
+      if (m.importing) {
+        return { ...m, importing: false, progressPct: 100, importStage: 'ready' };
+      }
+      return m;
+    });
     this.rebuildMediaMap();
 
     this.customFonts = await ProjectStorage.listFontItems();
@@ -1305,7 +1311,6 @@ class MotionFlowApp {
     const lbl = document.getElementById('lblSettingProxyStatus');
     if (!lbl) return;
     const videos = (this.mediaItems || []).filter((m) => m && m.type === 'video');
-    const hdCount = videos.filter((m) => Math.max(Number(m.width) || 0, Number(m.height) || 0) >= 1280 || Math.min(Number(m.width) || 0, Number(m.height) || 0) >= 720).length;
     const readyCount = videos.filter((m) => m.proxyStatus === 'ready').length;
     let workerStatus = this._proxyWorkerStatus;
     if (!workerStatus && typeof window !== 'undefined' && window.AndroidBridge?.getProxyWorkerStatusJson) {
@@ -1314,9 +1319,9 @@ class MotionFlowApp {
     const dec = this.renderer?.evaluateProjectProxy?.(this.project, this.currentFrame, false);
     const busy = (Number(workerStatus?.queued) || 0) + (Number(workerStatus?.processing) || 0);
     const activeTxt = dec?.useProxy
-      ? `Aktif sekarang (${dec.concurrentItems} item ≥ ${dec.threshold})`
-      : `Standby (${dec?.concurrentItems || 0}/${dec?.threshold || 3} item)`;
-    lbl.textContent = `${activeTxt} · Proxy HD siap: ${readyCount}/${hdCount}${busy > 0 ? ` · Memproses ${busy}...` : ''}`;
+      ? 'Proxy aktif otomatis untuk semua video'
+      : 'Full-Res Preview (Mode Manual)';
+    lbl.textContent = `${activeTxt} · Proxy siap: ${readyCount}/${videos.length}${busy > 0 ? ` · Memproses ${busy}...` : ''}`;
   }
 
   applyThemeMode(mode) {
@@ -1633,13 +1638,14 @@ class MotionFlowApp {
     const base = KeyframeEngine.getCameraAtFrame(this.project?.camera, frame);
     const f = Math.round(frame);
     if (this._pending3DCamPose && this._pending3DCamPose.props) {
+      const manual3D = Boolean(this.viewport3D?.enabled && !this.viewport3D?.autoRecord);
       const sameFrame = this._pending3DCamPose.frame === f;
       const camKfs = this.project?.camera?.keyframes || {};
       const out = { ...base };
       let applied = false;
       for (const [prop, val] of Object.entries(this._pending3DCamPose.props)) {
         const kfLen = Array.isArray(camKfs[prop]) ? camKfs[prop].length : 0;
-        if (sameFrame || kfLen < 2) {
+        if (manual3D || sameFrame || kfLen < 2) {
           out[prop] = val;
           applied = true;
         }
@@ -2282,15 +2288,6 @@ class MotionFlowApp {
       }
       if (this.isNativeGpuPreviewActive && window.AndroidBridge?.renderNativePreviewScene) {
         const canUploadTextures = Boolean(window.AndroidBridge?.uploadNativeTexture);
-        if (canUploadTextures && this._nativeTexTokens.size > 0 && window.AndroidBridge?.hasNativeTexture) {
-          for (const [tk, tok] of [...this._nativeTexTokens.entries()]) {
-            try {
-              if (!window.AndroidBridge.hasNativeTexture(tk, String(tok || '1'))) {
-                this._nativeTexTokens.delete(tk);
-              }
-            } catch {}
-          }
-        }
         const offload = this.renderer.buildNativeGpuScene(
           activeProject,
           activeFrame,
@@ -2605,8 +2602,9 @@ class MotionFlowApp {
       this.clearPending3DPose(false, { keepCamera: true });
     }
     if (this._pending3DCamPose && this._pending3DCamPose.frame !== clamped) {
+      const manual3D = Boolean(this.viewport3D?.enabled && !this.viewport3D?.autoRecord);
       const camKfs = this.project?.camera?.keyframes || {};
-      const hasStickyCamProp = Object.keys(this._pending3DCamPose.props || {}).some(
+      const hasStickyCamProp = manual3D || Object.keys(this._pending3DCamPose.props || {}).some(
         (p) => (camKfs[p]?.length || 0) < 2
       );
       if (!hasStickyCamProp) {
@@ -2648,8 +2646,9 @@ class MotionFlowApp {
       this.clearPending3DPose(false, { keepCamera: true });
     }
     if (this._pending3DCamPose && this._pending3DCamPose.frame !== clamped) {
+      const manual3D = Boolean(this.viewport3D?.enabled && !this.viewport3D?.autoRecord);
       const camKfs = this.project?.camera?.keyframes || {};
-      const hasStickyCamProp = Object.keys(this._pending3DCamPose.props || {}).some(
+      const hasStickyCamProp = manual3D || Object.keys(this._pending3DCamPose.props || {}).some(
         (p) => (camKfs[p]?.length || 0) < 2
       );
       if (!hasStickyCamProp) {
@@ -3318,6 +3317,8 @@ class MotionFlowApp {
         this._pending3DCamPose.props[prop] = numVal;
       }
       this.renderer.setPending3DPose(this._pending3DLayerPose, this._pending3DCamPose);
+      this._lastNativeSceneJsonSent = '';
+      this.renderer?.invalidateNativeBakedChunk?.();
       this.updateTransportLabels();
       this.syncViewport3DUI();
       if (pushHistory) {
@@ -3350,6 +3351,8 @@ class MotionFlowApp {
       this.renderer?.setPending3DPose?.(this._pending3DLayerPose, this._pending3DCamPose);
       this._syncCameraTimelineItemIfNeeded(Boolean(this.viewport3D?.autoRecord));
     };
+    this._lastNativeSceneJsonSent = '';
+    this.renderer?.invalidateNativeBakedChunk?.();
     if (pushHistory) {
       this.mutateProject(applyFn, { clearCameraPending: true });
     } else {
@@ -3498,6 +3501,8 @@ class MotionFlowApp {
       }
     }
     this.renderer.setViewport3DState(this.viewport3D);
+    this._lastNativeSceneJsonSent = '';
+    this.renderer?.invalidateNativeBakedChunk?.();
     this.syncViewport3DUI();
     this.updateTransportLabels();
     this.panels?.renderCameraPanel();
@@ -3544,6 +3549,8 @@ class MotionFlowApp {
       this.viewport3D.sceneCam = this._getDefaultSceneCam();
     }
     this.renderer.setViewport3DState(this.viewport3D);
+    this._lastNativeSceneJsonSent = '';
+    this.renderer?.invalidateNativeBakedChunk?.();
     this.syncViewport3DUI();
     this.panels?.renderCameraPanel();
     this.renderPreview();
@@ -3622,6 +3629,8 @@ class MotionFlowApp {
         zoom: 0.76
       };
       this.renderer.setViewport3DState(this.viewport3D);
+      this._lastNativeSceneJsonSent = '';
+      this.renderer?.invalidateNativeBakedChunk?.();
       this.renderer?.hide3DOriginAndCamBadges?.();
       this.syncViewport3DUI();
       this.panels?.renderCameraPanel();
@@ -3639,6 +3648,8 @@ class MotionFlowApp {
     this.renderer?.hide3DOriginAndCamBadges?.();
     if (this.viewport3D.viewMode === 'scene') {
       Object.assign(this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam()), p);
+      this._lastNativeSceneJsonSent = '';
+      this.renderer?.invalidateNativeBakedChunk?.();
       this.syncViewport3DUI();
       this.renderPreview();
       this.showToast(`Scene View -> Sumbu ${axis.toUpperCase()}`);
@@ -3658,6 +3669,8 @@ class MotionFlowApp {
       sc.rotX = def.rotX;
       sc.rotY = def.rotY;
       sc.rotZ = def.rotZ;
+      this._lastNativeSceneJsonSent = '';
+      this.renderer?.invalidateNativeBakedChunk?.();
       this.syncViewport3DUI();
       this.panels?.renderCameraPanel();
       this.renderPreview();
@@ -3768,8 +3781,6 @@ class MotionFlowApp {
     document.getElementById('btn3DToolRotate')?.classList.toggle('active', tool === 'rotate');
     document.getElementById('btn3DToolScale')?.classList.toggle('active', tool === 'scale');
     document.getElementById('btn3DToolCam')?.classList.toggle('active', tool === 'camera');
-    document.getElementById('btn3DToolPan')?.classList.toggle('active', tool === 'pan');
-    document.getElementById('btn3DToolElev')?.classList.toggle('active', tool === 'elev');
     document.getElementById('btn3DCamAutoRec')?.classList.toggle('active', Boolean(this.viewport3D?.autoRecord));
 
     const axisLock = this.viewport3D?.axisLock || 'free';
@@ -4573,6 +4584,10 @@ class MotionFlowApp {
   async replaceSelectedWithMedia(mediaItem) {
     const layer = this.getSelectedLayer();
     if (!layer || !mediaItem) return;
+    if (!this.isMediaItemReady(mediaItem)) {
+      this.showToast('Media masih diproses, tunggu hingga 100% siap');
+      return;
+    }
     const existingOthers = this.project.layers.filter((l) => l.id !== layer.id);
     const visualLayers = this.project.layers.filter((l) => l.type === 'video' || l.type === 'image');
     const videoLayers = this.project.layers.filter((l) => l.type === 'video');
@@ -5778,10 +5793,10 @@ class MotionFlowApp {
           this.openSheet('sheetCamera');
         }],
         ['bi-snow2 text-info', 'Environment', () => {
-          const curF = Math.round(this.currentFrame);
-          const envLayer = this.project.layers.find((l) => l.type === 'environment' && curF >= l.startFrame && curF <= l.endFrame);
+          const envLayer = this.project.layers.find((l) => l.type === 'environment');
           if (envLayer) {
             this.selectLayer(envLayer.id);
+            if (!this.viewport3D.enabled) this.setViewport3DEnabled(true);
             this.openSheet('sheetEnvironment');
           } else {
             this.addEnvironmentLayerAndOpen('spheres');
@@ -6774,7 +6789,134 @@ class MotionFlowApp {
     }, layer.name || 'Clip');
   }
 
+  isMediaItemReady(item) {
+    if (!item) return false;
+    if (item.importing === true) return false;
+    if (Number.isFinite(Number(item.progressPct)) && Number(item.progressPct) < 100) return false;
+    if (item.type === 'video' && (item.proxyStatus === 'queued' || item.proxyStatus === 'processing')) return false;
+    return true;
+  }
+
+  async _applyCompletedImportIntent(imported, intent) {
+    if (!Array.isArray(imported) || imported.length === 0) return;
+    if (intent === 'replace_selected' && this.getSelectedLayer()) {
+      await Promise.race([
+        this.replaceSelectedWithMedia(imported[0]),
+        new Promise((res) => setTimeout(res, 2500))
+      ]);
+      this.panels.renderMediaLibrary(this.mediaItems, { force: true });
+      return;
+    }
+    if (intent === 'main_append' || intent === 'overlay_at_playhead' || intent === 'audio_at_playhead') {
+      this.mediaPickerContext = null;
+      this.panels.renderMediaLibrary(this.mediaItems, { force: true });
+      const existingBeforeImport = [...this.project.layers];
+      const shouldAutoMatchRatio = TimelineEngine.shouldAutoMatchFirstMedia(this.project, existingBeforeImport);
+      const shouldAutoMatchFps = TimelineEngine.shouldAutoMatchFirstVideoFps(this.project, existingBeforeImport);
+      const createdLayers = [];
+      let cursor = intent === 'main_append'
+        ? TimelineEngine.getMainTrackEndFrame(this.project)
+        : this.currentFrame;
+
+      let firstCreated = null;
+      let lastCreated = null;
+      let matchedRatioLabel = '';
+      let matchedFpsLabel = '';
+      this.mutateProject(() => {
+        if (shouldAutoMatchRatio && (intent === 'main_append' || intent === 'overlay_at_playhead')) {
+          const firstVis = imported.find((m) => (m.type === 'video' || m.type === 'image') && m.width > 0 && m.height > 0);
+          if (firstVis) {
+            TimelineEngine.applyAutoRatioFromMedia(this.project, firstVis.width, firstVis.height);
+            matchedRatioLabel = this.project.settings?.autoMatchedRatioLabel || `${this.project.width}x${this.project.height}`;
+          }
+        }
+        if (shouldAutoMatchFps && (intent === 'main_append' || intent === 'overlay_at_playhead')) {
+          const firstVid = imported.find((m) => m?.type === 'video' && Number(m.fps) > 0.5);
+          if (firstVid) {
+            const fpsRes = TimelineEngine.applyAutoFpsFromVideo(this.project, firstVid.fps);
+            if (fpsRes.changed) {
+              const ratio = fpsRes.fps / Math.max(1, fpsRes.prevFps);
+              cursor = Math.max(0, Math.round(cursor * ratio));
+              this.currentFrame = Math.max(0, Math.round(this.currentFrame * ratio));
+              matchedFpsLabel = `${fpsRes.fps} FPS`;
+            }
+          }
+        }
+        for (const item of imported) {
+          if (intent === 'main_append' && item.type !== 'audio') {
+            const layer = TimelineEngine.createMediaLayer(this.project, item, cursor, {
+              trackRole: 'main',
+              fillCanvas: true
+            });
+            TimelineEngine.addToMainTrack(this.project, layer);
+            createdLayers.push(layer);
+            if (!firstCreated) firstCreated = layer;
+            lastCreated = layer;
+            cursor = layer.endFrame;
+          } else {
+            const role = (intent === 'overlay_at_playhead' && item.type !== 'audio') ? 'overlay' : null;
+            const layer = TimelineEngine.createMediaLayer(this.project, item, cursor, {
+              trackRole: role,
+              fillCanvas: Boolean(shouldAutoMatchRatio && item === imported.find((m) => m.type === 'video' || m.type === 'image'))
+            });
+            TimelineEngine.addLayer(this.project, layer);
+            TimelineEngine.normalizeTrackZOrder(this.project);
+            createdLayers.push(layer);
+            if (!firstCreated) firstCreated = layer;
+            lastCreated = layer;
+            cursor = layer.endFrame;
+          }
+        }
+        if (lastCreated) this.selectedLayerId = lastCreated.id;
+      });
+      if (matchedRatioLabel) {
+        this.renderer?.markPreviewLayoutDirty?.();
+        this._lastNativeViewportSig = '';
+        this.syncNativePreviewViewport(true);
+      }
+      if (matchedFpsLabel) {
+        this.renderer?.invalidateNativeStaticScene?.();
+        this.renderer?.invalidateNativeBakedChunk?.();
+        this.updateExportSpecPill();
+      }
+      this.hideOpenSheets();
+      if (firstCreated) {
+        await Promise.race([
+          this.seekToFrame(firstCreated.startFrame),
+          new Promise((res) => setTimeout(res, 2000))
+        ]);
+      }
+      const pool = [...existingBeforeImport];
+      let matchedAny = false;
+      for (const created of createdLayers) {
+        if ((created.type === 'video' || created.type === 'image') && pool.length > 0) {
+          try {
+            const matched = await Promise.race([
+              this.autoMatchLayerColor(created, pool, { silent: true }),
+              new Promise((res) => setTimeout(() => res(false), 1600))
+            ]);
+            if (matched) matchedAny = true;
+          } catch {}
+        }
+        if (created.type === 'video' || created.type === 'image') {
+          pool.push(created);
+        }
+      }
+      const ratioNote = matchedRatioLabel ? ` · Rasio ${matchedRatioLabel}` : '';
+      const fpsNote = matchedFpsLabel ? ` · ${matchedFpsLabel}` : '';
+      this.showToast(
+        matchedAny
+          ? `Added ${imported.length} clip(s)${ratioNote}${fpsNote} · Auto color matched`
+          : `Added ${imported.length} clip(s) to timeline${ratioNote}${fpsNote}`
+      );
+    }
+  }
+
   async addMediaToTimeline(mediaItem, opts = {}) {
+    if (!this.isMediaItemReady(mediaItem)) {
+      this.showToast('Media masih diproses, tunggu hingga 100% siap');
+      return;
+    }
     if (this.activeMediaPreviewId) {
       this.closeMediaPreview({ skipRestore: true });
     }
@@ -6937,6 +7079,10 @@ class MotionFlowApp {
 
   previewMediaLibraryItem(item) {
     if (!item) return;
+    if (!this.isMediaItemReady(item)) {
+      this.showToast('Media masih diproses, tunggu hingga 100% siap');
+      return;
+    }
     this._bindMediaPreviewOverlayEvents();
     if (this.isPlaying) this.pause();
 
@@ -7058,10 +7204,11 @@ class MotionFlowApp {
       TimelineEngine.normalizeTrackZOrder(this.project);
       this.selectedLayerId = layer.id;
     });
-    this.renderPreview();
+    if (!this.viewport3D?.enabled) {
+      this.setViewport3DEnabled(true);
+    }
     this.openSheet('sheetEnvironment');
-    const modeTag = this.viewport3D?.enabled ? '3D' : '2D Paralaks';
-    this.showToast(`Environment ${modeTag} (${layer.name}) ditambahkan`);
+    this.showToast(`Environment 3D (${layer.name}) ditambahkan`);
     return layer;
   }
 
@@ -7231,6 +7378,10 @@ class MotionFlowApp {
   }
 
   async deleteMediaFromLibrary(mediaItem) {
+    if (!mediaItem || !this.isMediaItemReady(mediaItem)) {
+      this.showToast('Tidak dapat menghapus media yang sedang diproses');
+      return;
+    }
     await ProjectStorage.deleteMediaItem(mediaItem.id);
     this.audioEngine.purgeMediaCache(mediaItem.id);
     this.renderer.purgeMediaCache(mediaItem.id);
@@ -7398,17 +7549,6 @@ class MotionFlowApp {
         const startMidY = (pts[0].y + pts[1].y) / 2;
         const isSceneView = this.viewport3D.viewMode === 'scene';
         const stage3D = !isSceneView && !this.viewport3D?.autoRecord;
-        if (gesture && !isSceneView && !stage3D && this.viewport3D?.autoRecord) {
-          if (gesture.mode === 'cam_orbit' && gesture.lastRY !== undefined) {
-            const rotCommit = { rotY: gesture.lastRY, rotX: gesture.lastRX };
-            if (gesture.lastRZ !== undefined) rotCommit.rotZ = gesture.lastRZ;
-            this.setCameraProps(rotCommit, false, true);
-          } else if ((gesture.mode === 'cam_pan' || gesture.mode === 'cam_elev') && gesture.lastX !== undefined) {
-            const posCommit = { x: gesture.lastX, y: gesture.lastY };
-            if (gesture.lastZ !== undefined) posCommit.z = gesture.lastZ;
-            this.setCameraProps(posCommit, false, true);
-          }
-        }
         const alreadyPushed = Boolean(gesture?.undoPushed);
         if (!isSceneView && !stage3D && !alreadyPushed) this.pushUndo();
         const origCam = isSceneView
@@ -7418,7 +7558,7 @@ class MotionFlowApp {
         gesture = {
           mode: 'cam_pinch_pan',
           isSceneView,
-          undoPushed: Boolean(alreadyPushed || (!isSceneView && !stage3D)),
+          undoPushed: !isSceneView && !stage3D,
           staged3DOnly: stage3D,
           dragStarted: true,
           startDist,
@@ -7439,7 +7579,7 @@ class MotionFlowApp {
         return;
       }
 
-      if (pointers.size > 1) return;
+      if (pointers.size > 1 || gesture?.mode === 'wait_all_lift') return;
 
       if (this.chromaPickerState?.active) {
         this.chromaPickerState.dragging = true;
@@ -7506,8 +7646,6 @@ class MotionFlowApp {
           accumDeg: 0,
           th,
           origCam,
-          curPose: { ...origCam },
-          curRotMat: this._buildCamRotMat(origCam.rotX || 0, origCam.rotY || 0, origCam.rotZ || 0),
           lastRecFrame: -999
         };
         return;
@@ -7528,17 +7666,7 @@ class MotionFlowApp {
           createdAt: performance.now(),
           startX: px,
           startY: py,
-          prevX: px,
-          prevY: py,
           origCam,
-          curX: Number(origCam.x || 0),
-          curY: Number(origCam.y || 0),
-          curZ: Number(origCam.z || 0),
-          curPose: { ...origCam },
-          curRotMat: this._buildCamRotMat(origCam.rotX || 0, origCam.rotY || 0, origCam.rotZ || 0),
-          camDist: this._get3DCameraBaseDistance(),
-          sx: Math.max(0.05, rect.width / Math.max(1, this.project.width)),
-          sy: Math.max(0.05, rect.height / Math.max(1, this.project.height)),
           lastRecFrame: -999
         };
         return;
@@ -7549,14 +7677,11 @@ class MotionFlowApp {
         const origCam = isSceneView
           ? { ...(this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam())) }
           : this.getEffectiveCamera(this.currentFrame);
-        const navTool = this.viewport3D?.tool || 'move';
-        const navMode = navTool === 'pan' ? 'cam_pan' : navTool === 'elev' ? 'cam_elev' : 'cam_orbit';
-        const isLockedNavTool = navTool === 'camera' || navTool === 'pan' || navTool === 'elev';
-        const pendingLayerPick = !isLockedNavTool
+        const pendingLayerPick = this.viewport3D.tool !== 'camera'
           ? this.renderer.hitTestAnyLayer(px, py)
           : null;
         gesture = {
-          mode: navMode,
+          mode: 'cam_orbit',
           isSceneView,
           undoPushed: false,
           staged3DOnly: !isSceneView && !this.viewport3D?.autoRecord,
@@ -7564,17 +7689,7 @@ class MotionFlowApp {
           createdAt: performance.now(),
           startX: px,
           startY: py,
-          prevX: px,
-          prevY: py,
           origCam,
-          curX: Number(origCam.x || 0),
-          curY: Number(origCam.y || 0),
-          curZ: Number(origCam.z || 0),
-          curPose: { ...origCam },
-          curRotMat: this._buildCamRotMat(origCam.rotX || 0, origCam.rotY || 0, origCam.rotZ || 0),
-          camDist: this._get3DCameraBaseDistance(),
-          sx: Math.max(0.05, rect.width / Math.max(1, this.project.width)),
-          sy: Math.max(0.05, rect.height / Math.max(1, this.project.height)),
           pendingLayerPick,
           lastRecFrame: -999
         };
@@ -7654,19 +7769,14 @@ class MotionFlowApp {
       if (pointers.has(e.pointerId)) {
         pointers.set(e.pointerId, { x: px, y: py });
       }
-      if (!gesture) return;
+      if (!gesture || gesture.mode === 'wait_all_lift') return;
 
       if (gesture.mode === 'origin_badge_hit' || gesture.mode === 'render_cam_hit') {
         if (pointers.size !== 1) return;
         const dist = Math.hypot(px - gesture.startX, py - gesture.startY);
         if (dist <= 8) return;
-        const navTool = this.viewport3D?.tool || 'move';
-        gesture.mode = navTool === 'pan' ? 'cam_pan' : navTool === 'elev' ? 'cam_elev' : 'cam_orbit';
+        gesture.mode = 'cam_orbit';
         gesture.dragStarted = true;
-        gesture.prevX = px;
-        gesture.prevY = py;
-        gesture.orbitAnchorX = px;
-        gesture.orbitAnchorY = py;
         this.renderer?.hide3DOriginAndCamBadges?.();
         if (!gesture.isSceneView && !gesture.staged3DOnly && !gesture.undoPushed) {
           this.pushUndo();
@@ -7684,35 +7794,22 @@ class MotionFlowApp {
         const curDist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
         const curMidX = (pts[0].x + pts[1].x) / 2;
         const curMidY = (pts[0].y + pts[1].y) / 2;
-        const { origCam, camDist, sx, sy, staged3DOnly, isSceneView } = gesture;
+        const { origCam, sx, sy, staged3DOnly, isSceneView } = gesture;
         const rawZoom = gesture.curZoom * (curDist / Math.max(12, gesture.prevDist || gesture.startDist));
-        const nextZoom = this._roundUnboundedZoom(rawZoom);
+        const nextZoom = isSceneView
+          ? this._roundUnboundedZoom(Math.max(0.06, Math.min(24, rawZoom)))
+          : this._roundUnboundedZoom(rawZoom);
         const stepZoom = this._safePositiveZoom((gesture.curZoom + nextZoom) * 0.5);
         const stepDx = curMidX - (gesture.prevMidX ?? gesture.startMidX);
         const stepDy = curMidY - (gesture.prevMidY ?? gesture.startMidY);
-        const camDistFactor = isSceneView
-          ? 1
-          : Math.max(0.18, Math.abs((camDist || 869) - gesture.curZ) / Math.max(1, camDist || 869));
-        const panScaleX = camDistFactor / (stepZoom * sx);
-        const panScaleY = camDistFactor / (stepZoom * sy);
+        const panScaleX = 1 / (stepZoom * sx);
+        const panScaleY = 1 / (stepZoom * sy);
         const rotM = gesture.origRotMat || (gesture.origRotMat = this._buildCamRotMat(origCam.rotX || 0, origCam.rotY || 0, origCam.rotZ || 0));
         const vx = stepDx * panScaleX;
         const vy = -stepDy * panScaleY;
-        const axisLock = this.viewport3D?.axisLock || 'free';
-        const dWx = -(rotM[0] * vx + rotM[1] * vy);
-        const dWy = (rotM[4] * vx + rotM[5] * vy);
-        const dWz = -(rotM[8] * vx + rotM[9] * vy);
-        if (axisLock === 'x') {
-          gesture.curX = Number((gesture.curX + dWx).toFixed(1));
-        } else if (axisLock === 'y') {
-          gesture.curY = Number((gesture.curY + dWy).toFixed(1));
-        } else if (axisLock === 'z') {
-          gesture.curZ = Number((gesture.curZ + dWz + vy * 1.4).toFixed(1));
-        } else {
-          gesture.curX = Number((gesture.curX + dWx).toFixed(1));
-          gesture.curY = Number((gesture.curY + dWy).toFixed(1));
-          gesture.curZ = Number((gesture.curZ + dWz).toFixed(1));
-        }
+        gesture.curX = Number((gesture.curX - (rotM[0] * vx + rotM[1] * vy)).toFixed(1));
+        gesture.curY = Number((gesture.curY + (rotM[4] * vx + rotM[5] * vy)).toFixed(1));
+        gesture.curZ = Number((gesture.curZ - (rotM[8] * vx + rotM[9] * vy)).toFixed(1));
         gesture.curZoom = nextZoom;
         gesture.prevDist = curDist;
         gesture.prevMidX = curMidX;
@@ -7745,87 +7842,6 @@ class MotionFlowApp {
         return;
       }
 
-      if (gesture.mode === 'cam_pan' || gesture.mode === 'cam_elev') {
-        if (pointers.size !== 1) return;
-        const dist = Math.hypot(px - gesture.startX, py - gesture.startY);
-        if (!gesture.dragStarted && dist < 3) return;
-        if (!gesture.dragStarted) {
-          gesture.dragStarted = true;
-          gesture.prevX = px;
-          gesture.prevY = py;
-          this.renderer?.hide3DOriginAndCamBadges?.();
-          if (!gesture.isSceneView && !gesture.staged3DOnly && !gesture.undoPushed) {
-            this.pushUndo();
-            gesture.undoPushed = true;
-          }
-        }
-        const stepDx = px - (gesture.prevX ?? px);
-        const stepDy = py - (gesture.prevY ?? py);
-        gesture.prevX = px;
-        gesture.prevY = py;
-        const { origCam, camDist, sx, sy, staged3DOnly, isSceneView } = gesture;
-        const curZoom = this._safePositiveZoom(origCam.zoom || 1);
-        const camDistFactor = isSceneView
-          ? 1
-          : Math.max(0.18, Math.abs((camDist || 869) - gesture.curZ) / Math.max(1, camDist || 869));
-        const unitScaleX = camDistFactor / (curZoom * sx);
-        const unitScaleY = camDistFactor / (curZoom * sy);
-        const rotM = gesture.curRotMat || this._buildCamRotMat(origCam.rotX || 0, origCam.rotY || 0, origCam.rotZ || 0);
-        const axisLock = this.viewport3D?.axisLock || 'free';
-        if (gesture.mode === 'cam_pan') {
-          const vx = stepDx * unitScaleX;
-          const vy = -stepDy * unitScaleY;
-          const dWx = -(rotM[0] * vx + rotM[1] * vy);
-          const dWy = (rotM[4] * vx + rotM[5] * vy);
-          const dWz = -(rotM[8] * vx + rotM[9] * vy);
-          if (axisLock !== 'y' && axisLock !== 'z') gesture.curX = Number((gesture.curX + dWx).toFixed(1));
-          if (axisLock !== 'x' && axisLock !== 'z') gesture.curY = Number((gesture.curY + dWy).toFixed(1));
-          if (axisLock === 'free' || axisLock === 'z') gesture.curZ = Number((gesture.curZ + (axisLock === 'z' ? vy * 1.6 : dWz)).toFixed(1));
-        } else {
-          // cam_elev: Vertical drag moves strictly Up/Down in World Y; Horizontal drag dollies forward/backward along view ray
-          if (axisLock !== 'x' && axisLock !== 'z') {
-            gesture.curY = Number((gesture.curY + stepDy * unitScaleY * 1.15).toFixed(1));
-          }
-          if (axisLock === 'x') {
-            gesture.curX = Number((gesture.curX - stepDx * unitScaleX).toFixed(1));
-          } else if (axisLock !== 'y') {
-            const dolly = -stepDx * unitScaleX * 1.45;
-            if (isSceneView) {
-              gesture.curX = Number((gesture.curX + rotM[2] * dolly).toFixed(1));
-              gesture.curY = Number((gesture.curY - rotM[6] * dolly).toFixed(1));
-              gesture.curZ = Number((gesture.curZ + rotM[10] * dolly).toFixed(1));
-            } else {
-              gesture.curZ = Number((gesture.curZ + dolly).toFixed(1));
-            }
-          }
-        }
-        const nextX = gesture.curX;
-        const nextY = gesture.curY;
-        const nextZ = gesture.curZ;
-        if (isSceneView) {
-          this.viewport3D.sceneCam.x = nextX;
-          this.viewport3D.sceneCam.y = nextY;
-          this.viewport3D.sceneCam.z = nextZ;
-          this.syncViewport3DUI();
-          this.renderPreview();
-          return;
-        }
-        const canKeyNow = !staged3DOnly && (!this.isPlaying || Math.abs(this.currentFrame - (gesture.lastRecFrame ?? -999)) >= 2);
-        this.setCameraProps(
-          { x: nextX, y: nextY, z: nextZ },
-          false,
-          staged3DOnly ? false : (canKeyNow ? null : false)
-        );
-        if (canKeyNow) gesture.lastRecFrame = this.currentFrame;
-        gesture.lastX = nextX;
-        gesture.lastY = nextY;
-        gesture.lastZ = nextZ;
-        const recPrefix = staged3DOnly ? 'Pending 3D · ' : (this.viewport3D.autoRecord ? 'REC · ' : '');
-        const tag = gesture.mode === 'cam_elev' ? 'Naik/Turun' : 'Pan 3D';
-        this.set3DHudReadout(`${recPrefix}${tag} (${Math.round(nextX)}, ${Math.round(nextY)}, ${Math.round(nextZ)})`);
-        return;
-      }
-
       if (gesture.mode === 'cam_orbit') {
         if (pointers.size !== 1) return;
         const dist = Math.hypot(px - gesture.startX, py - gesture.startY);
@@ -7834,56 +7850,33 @@ class MotionFlowApp {
           gesture.dragStarted = true;
           gesture.orbitAnchorX = px;
           gesture.orbitAnchorY = py;
-          gesture.prevX = px;
-          gesture.prevY = py;
           this.renderer?.hide3DOriginAndCamBadges?.();
           if (!gesture.isSceneView && !gesture.staged3DOnly && !gesture.undoPushed) {
             this.pushUndo();
             gesture.undoPushed = true;
           }
         }
-        const stepDx = px - (gesture.prevX ?? px);
-        const stepDy = py - (gesture.prevY ?? py);
-        gesture.prevX = px;
-        gesture.prevY = py;
-        const degPerPx = 180 / Math.max(240, Math.min(rect.width, rect.height) * 0.82);
+        const dx = px - (gesture.orbitAnchorX ?? gesture.startX);
+        const dy = py - (gesture.orbitAnchorY ?? gesture.startY);
+        const degPerPx = 180 / Math.max(260, Math.min(rect.width, rect.height) * 0.85);
         const axisLock = this.viewport3D?.axisLock || 'free';
-        const mCur = gesture.curRotMat || this._buildCamRotMat(gesture.origCam.rotX || 0, gesture.origCam.rotY || 0, gesture.origCam.rotZ || 0);
-        const refPose = gesture.curPose || gesture.origCam;
-        const dYawRad = (axisLock === 'x' || axisLock === 'z') ? 0 : (stepDx * degPerPx * Math.PI) / 180;
-        const dPitchRad = (axisLock === 'y' || axisLock === 'z') ? 0 : (stepDy * degPerPx * Math.PI) / 180;
-        const dRollRad = axisLock === 'z' ? (stepDx * degPerPx * Math.PI) / 180 : 0;
-        let mNext = mCur;
-        if (Math.abs(dPitchRad) > 1e-7) {
-          mNext = Mat4.multiply(Mat4.rotateX(Mat4.identity(), dPitchRad), mNext);
-        }
-        if (Math.abs(dYawRad) > 1e-7) {
-          mNext = Mat4.multiply(mNext, Mat4.rotateY(Mat4.identity(), dYawRad));
-        }
-        if (Math.abs(dRollRad) > 1e-7) {
-          mNext = Mat4.multiply(Mat4.rotateZ(Mat4.identity(), -dRollRad), mNext);
-        }
-        const dec = this._decomposeCamRotMat(mNext, refPose);
-        gesture.curRotMat = mNext;
-        gesture.curPose = dec;
-        const nextRY = Number(dec.rotY.toFixed(1));
-        const nextRX = Number(dec.rotX.toFixed(1));
-        const nextRZ = Number(dec.rotZ.toFixed(1));
+        const nextRY = axisLock === 'x' ? (gesture.origCam.rotY || 0) : Number(((gesture.origCam.rotY || 0) + dx * degPerPx).toFixed(1));
+        const nextRX = axisLock === 'y' ? (gesture.origCam.rotX || 0) : Number(((gesture.origCam.rotX || 0) + dy * degPerPx).toFixed(1));
         if (gesture.isSceneView) {
           this.viewport3D.sceneCam.rotY = nextRY;
           this.viewport3D.sceneCam.rotX = nextRX;
-          this.viewport3D.sceneCam.rotZ = nextRZ;
           this.syncViewport3DUI();
           this.renderPreview();
           return;
         }
         const canKeyNow = !gesture.staged3DOnly && (!this.isPlaying || Math.abs(this.currentFrame - (gesture.lastRecFrame ?? -999)) >= 2);
-        const rotUpdates = { rotX: nextRX, rotY: nextRY, rotZ: nextRZ };
+        const rotUpdates = {};
+        if (axisLock !== 'x') rotUpdates.rotY = nextRY;
+        if (axisLock !== 'y') rotUpdates.rotX = nextRX;
         this.setCameraProps(rotUpdates, false, gesture.staged3DOnly ? false : (canKeyNow ? null : false));
         if (canKeyNow) gesture.lastRecFrame = this.currentFrame;
         gesture.lastRY = nextRY;
         gesture.lastRX = nextRX;
-        gesture.lastRZ = nextRZ;
         const recPrefix = gesture.staged3DOnly ? 'Pending 3D · ' : (this.viewport3D.autoRecord ? 'REC · ' : '');
         this.set3DHudReadout(`${recPrefix}Orbit Y:${Math.round(nextRY)}° X:${Math.round(nextRX)}°`);
         return;
@@ -7981,35 +7974,26 @@ class MotionFlowApp {
           return;
         }
 
-        // triad_orbit or dragged triad_axis_*: free gimbal-free dual-axis sphere orbit
+        // triad_orbit or dragged triad_axis_*: free dual-axis sphere orbit
+        const dx = px - gesture.startX;
+        const dy = py - gesture.startY;
         const axisLock = this.viewport3D?.axisLock || 'free';
-        const mCur = gesture.curRotMat || this._buildCamRotMat(gesture.origCam.rotX || 0, gesture.origCam.rotY || 0, gesture.origCam.rotZ || 0);
-        const refPose = gesture.curPose || gesture.origCam;
-        const dYawRad = (axisLock === 'x' || axisLock === 'z') ? 0 : (dxStep * 0.65 * Math.PI) / 180;
-        const dPitchRad = (axisLock === 'y' || axisLock === 'z') ? 0 : (dyStep * 0.65 * Math.PI) / 180;
-        const dRollRad = axisLock === 'z' ? (dxStep * 0.65 * Math.PI) / 180 : 0;
-        let mNext = mCur;
-        if (Math.abs(dPitchRad) > 1e-7) mNext = Mat4.multiply(Mat4.rotateX(Mat4.identity(), dPitchRad), mNext);
-        if (Math.abs(dYawRad) > 1e-7) mNext = Mat4.multiply(mNext, Mat4.rotateY(Mat4.identity(), dYawRad));
-        if (Math.abs(dRollRad) > 1e-7) mNext = Mat4.multiply(Mat4.rotateZ(Mat4.identity(), -dRollRad), mNext);
-        const dec = this._decomposeCamRotMat(mNext, refPose);
-        gesture.curRotMat = mNext;
-        gesture.curPose = dec;
-        const nextRY = Number(dec.rotY.toFixed(1));
-        const nextRX = Number(dec.rotX.toFixed(1));
-        const nextRZ = Number(dec.rotZ.toFixed(1));
+        const nextRY = axisLock === 'x' ? (gesture.origCam.rotY || 0) : Number(((gesture.origCam.rotY || 0) + dx * 0.65).toFixed(1));
+        const nextRX = axisLock === 'y' ? (gesture.origCam.rotX || 0) : Number(((gesture.origCam.rotX || 0) + dy * 0.65).toFixed(1));
         if (gesture.isSceneView) {
           this.viewport3D.sceneCam.rotY = nextRY;
           this.viewport3D.sceneCam.rotX = nextRX;
-          this.viewport3D.sceneCam.rotZ = nextRZ;
           this.syncViewport3DUI();
           this.renderPreview();
         } else {
           const canKeyNow = !gesture.staged3DOnly && (!this.isPlaying || Math.abs(this.currentFrame - (gesture.lastRecFrame ?? -999)) >= 2);
-          const rotUpdates = { rotX: nextRX, rotY: nextRY, rotZ: nextRZ };
+          const rotUpdates = {};
+          if (axisLock !== 'x') rotUpdates.rotY = nextRY;
+          if (axisLock !== 'y') rotUpdates.rotX = nextRX;
           this.setCameraProps(rotUpdates, false, gesture.staged3DOnly ? false : (canKeyNow ? null : false));
           if (canKeyNow) gesture.lastRecFrame = this.currentFrame;
-          gesture.lastRot = rotUpdates;
+          gesture.lastRY = nextRY;
+          gesture.lastRX = nextRX;
           const recPrefix = gesture.staged3DOnly ? 'Pending 3D · ' : (this.viewport3D.autoRecord ? 'REC · ' : '');
           this.set3DHudReadout(`${recPrefix}Sphere Orbit Y:${Math.round(nextRY)}° X:${Math.round(nextRX)}°`);
         }
@@ -8240,42 +8224,21 @@ class MotionFlowApp {
 
     const endGesture = (e) => {
       pointers.delete(e.pointerId);
-      if (pointers.size === 1 && gesture?.mode === 'cam_pinch_pan') {
+      if (pointers.size > 0 && gesture?.mode === 'cam_pinch_pan') {
         if (!gesture.isSceneView && !gesture.staged3DOnly && this.viewport3D.autoRecord && gesture.lastZoom !== undefined) {
           const commitProps = { zoom: gesture.lastZoom, x: gesture.lastX, y: gesture.lastY };
           if (gesture.lastZ !== undefined) commitProps.z = gesture.lastZ;
           this.setCameraProps(commitProps, false, true);
         }
-        const remPt = [...pointers.values()][0];
-        const rect = overlay.getBoundingClientRect();
-        const curCam = gesture.isSceneView
-          ? { ...(this.viewport3D.sceneCam || this._getDefaultSceneCam()) }
-          : this.getEffectiveCamera(this.currentFrame);
-        const navTool = this.viewport3D?.tool || 'move';
-        const nextNavMode = navTool === 'pan' ? 'cam_pan' : navTool === 'elev' ? 'cam_elev' : 'cam_orbit';
-        gesture = {
-          mode: nextNavMode,
-          isSceneView: gesture.isSceneView,
-          undoPushed: Boolean(gesture.undoPushed),
-          staged3DOnly: Boolean(gesture.staged3DOnly),
-          dragStarted: true,
-          startX: remPt.x,
-          startY: remPt.y,
-          prevX: remPt.x,
-          prevY: remPt.y,
-          orbitAnchorX: remPt.x,
-          orbitAnchorY: remPt.y,
-          origCam: curCam,
-          curX: Number(curCam.x || 0),
-          curY: Number(curCam.y || 0),
-          curZ: Number(curCam.z || 0),
-          curPose: { ...curCam },
-          curRotMat: this._buildCamRotMat(curCam.rotX || 0, curCam.rotY || 0, curCam.rotZ || 0),
-          camDist: this._get3DCameraBaseDistance(),
-          sx: Math.max(0.05, rect.width / Math.max(1, this.project.width)),
-          sy: Math.max(0.05, rect.height / Math.max(1, this.project.height)),
-          lastRecFrame: -999
-        };
+        const wasStaged = gesture.staged3DOnly || gesture.isSceneView;
+        gesture = { mode: 'wait_all_lift', undoPushed: false };
+        if (wasStaged) {
+          this.updateTransportLabels();
+          this.syncViewport3DUI();
+          this.renderPreview();
+        } else {
+          this.onTimelineMutated();
+        }
         return;
       }
       if (pointers.size === 0) {
@@ -8358,7 +8321,7 @@ class MotionFlowApp {
             if (hadSnapGuides) this.renderPreview();
             return;
           }
-          if ((g.mode === 'cam_orbit' || g.mode === 'cam_pan' || g.mode === 'cam_elev') && !g.dragStarted) {
+          if (g.mode === 'cam_orbit' && !g.dragStarted) {
             if (g.pendingLayerPick) {
               this.selectLayer(g.pendingLayerPick);
             }
@@ -8366,14 +8329,7 @@ class MotionFlowApp {
             return;
           }
           if (g.mode === 'cam_orbit' && !g.isSceneView && !g.staged3DOnly && this.viewport3D.autoRecord && g.lastRY !== undefined) {
-            const rotCommit = { rotY: g.lastRY, rotX: g.lastRX };
-            if (g.lastRZ !== undefined) rotCommit.rotZ = g.lastRZ;
-            this.setCameraProps(rotCommit, false, true);
-          }
-          if ((g.mode === 'cam_pan' || g.mode === 'cam_elev') && g.dragStarted && !g.isSceneView && !g.staged3DOnly && this.viewport3D.autoRecord && g.lastX !== undefined) {
-            const posCommit = { x: g.lastX, y: g.lastY };
-            if (g.lastZ !== undefined) posCommit.z = g.lastZ;
-            this.setCameraProps(posCommit, false, true);
+            this.setCameraProps({ rotY: g.lastRY, rotX: g.lastRX }, false, true);
           }
           if (g.mode === 'cam_pinch_pan' && !g.isSceneView && !g.staged3DOnly && this.viewport3D.autoRecord && g.lastZoom !== undefined) {
             const commitProps = { zoom: g.lastZoom, x: g.lastX, y: g.lastY };
@@ -8575,6 +8531,207 @@ class MotionFlowApp {
         pushMfRuntimeLog('import', 'error', clean, 'AndroidBridge');
         this.showToast(clean);
       },
+      _pendingImportBatches: [],
+      _coverImportIds: new Set(),
+      _finalizeImportBatchIfReady: async (mediaId) => {
+        const batches = window.__mfNative._pendingImportBatches || [];
+        for (let bIdx = batches.length - 1; bIdx >= 0; bIdx--) {
+          const batch = batches[bIdx];
+          if (!batch.itemIds.includes(mediaId)) continue;
+          const allReady = batch.itemIds.every((id) => {
+            const it = (this.mediaItems || []).find((m) => m && m.id === id);
+            return it && this.isMediaItemReady(it);
+          });
+          if (!allReady) continue;
+          batches.splice(bIdx, 1);
+          const readyItems = batch.itemIds
+            .map((id) => (this.mediaItems || []).find((m) => m && m.id === id))
+            .filter(Boolean);
+          if (readyItems.length > 0 && batch.intent !== 'library') {
+            await this._applyCompletedImportIntent(readyItems, batch.intent);
+          }
+        }
+      },
+      onMediaImportQueued: (queuedItems) => {
+        if (!Array.isArray(queuedItems) || queuedItems.length === 0) return;
+        const intent = this.importIntent || 'library';
+        this.importIntent = 'library';
+        if (intent === 'project_cover' || intent === 'project_cover_video') {
+          for (const q of queuedItems) {
+            if (q?.id) window.__mfNative._coverImportIds.add(q.id);
+          }
+          return;
+        }
+        const batchIds = [];
+        for (let i = queuedItems.length - 1; i >= 0; i--) {
+          const q = queuedItems[i];
+          if (!q || !q.id) continue;
+          const isVideo = q.type === 'video';
+          const placeholder = {
+            id: q.id,
+            name: q.name || 'Media',
+            type: q.type || 'video',
+            sizeBytes: Number(q.sizeBytes) || 0,
+            width: 0,
+            height: 0,
+            durationMs: 0,
+            fps: 30,
+            url: '',
+            thumbUrl: '',
+            fileName: '',
+            importing: true,
+            progressPct: 0,
+            importStage: 'copying',
+            proxyStatus: isVideo ? 'queued' : 'none',
+            addedAt: Date.now()
+          };
+          const existingIdx = (this.mediaItems || []).findIndex((m) => m && m.id === q.id);
+          if (existingIdx >= 0) {
+            this.mediaItems[existingIdx] = { ...this.mediaItems[existingIdx], ...placeholder };
+          } else {
+            this.mediaItems.unshift(placeholder);
+          }
+          batchIds.unshift(q.id);
+        }
+        window.__mfNative._pendingImportBatches.push({ intent, itemIds: batchIds });
+        this.rebuildMediaMap();
+        this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
+        this.openSheet('sheetMedia');
+      },
+      onMediaImportItemProgress: (mediaId, pct, stage) => {
+        if (!mediaId) return;
+        if (window.__mfNative._coverImportIds.has(mediaId)) return;
+        const item = (this.mediaItems || []).find((m) => m && m.id === mediaId);
+        if (!item) return;
+        const cleanPct = Math.max(0, Math.min(99, Math.round(Number(pct) || 0)));
+        const stageName = String(stage || 'copying');
+        if (item.progressPct === cleanPct && item.importStage === stageName) return;
+        item.progressPct = cleanPct;
+        item.importStage = stageName;
+        const prevRenderPct = item._lastRenderedPct ?? -1;
+        if (Math.abs(cleanPct - prevRenderPct) >= 3 || stageName !== item._lastRenderedStage) {
+          item._lastRenderedPct = cleanPct;
+          item._lastRenderedStage = stageName;
+          this.panels?.renderMediaLibrary?.(this.mediaItems);
+        }
+      },
+      onMediaItemCopyDone: async (itemData) => {
+        if (!itemData || !itemData.id) return;
+        if (window.__mfNative._coverImportIds.has(itemData.id)) {
+          window.__mfNative._coverImportIds.delete(itemData.id);
+          if (itemData.type === 'video' && (itemData.proxyUrl || itemData.url)) {
+            this.setCoverModalTab('frame');
+            this._loadVideoIntoCoverScrubber(itemData.proxyUrl || itemData.url);
+          }
+          return;
+        }
+        const idx = (this.mediaItems || []).findIndex((m) => m && m.id === itemData.id);
+        const existing = idx >= 0 ? this.mediaItems[idx] : null;
+        const merged = {
+          ...(existing || {}),
+          ...itemData,
+          importing: true,
+          progressPct: 50,
+          importStage: 'proxy',
+          proxyStatus: 'processing',
+          addedAt: existing?.addedAt || Date.now()
+        };
+        delete merged._lastRenderedPct;
+        delete merged._lastRenderedStage;
+        if (idx >= 0) this.mediaItems[idx] = merged;
+        else this.mediaItems.unshift(merged);
+        this.rebuildMediaMap();
+        this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
+      },
+      onMediaItemReady: async (itemData) => {
+        if (!itemData || !itemData.id) return;
+        if (window.__mfNative._coverImportIds.has(itemData.id)) {
+          window.__mfNative._coverImportIds.delete(itemData.id);
+          if (itemData.type === 'image') {
+            await this._applyProjectCoverFromImageUrl(itemData.url || itemData.thumbUrl || '', itemData.thumbUrl || '');
+          } else if (itemData.type === 'video' && (itemData.proxyUrl || itemData.url)) {
+            this.setCoverModalTab('frame');
+            this._loadVideoIntoCoverScrubber(itemData.proxyUrl || itemData.url);
+          }
+          return;
+        }
+        const idx = (this.mediaItems || []).findIndex((m) => m && m.id === itemData.id);
+        const existing = idx >= 0 ? this.mediaItems[idx] : null;
+        const readyItem = {
+          ...(existing || {}),
+          ...itemData,
+          importing: false,
+          progressPct: 100,
+          importStage: 'ready',
+          addedAt: existing?.addedAt || Date.now()
+        };
+        delete readyItem._lastRenderedPct;
+        delete readyItem._lastRenderedStage;
+        if (idx >= 0) this.mediaItems[idx] = readyItem;
+        else this.mediaItems.unshift(readyItem);
+        try {
+          await ProjectStorage.saveMediaItem(readyItem);
+        } catch {}
+        this.rebuildMediaMap();
+        this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
+        this._updateProxySettingsStatusLabel();
+        if (readyItem.type === 'audio' || readyItem.type === 'video') {
+          setTimeout(() => {
+            Promise.resolve(this.audioEngine.loadBuffer(readyItem)).then((buf) => {
+              if (buf) this.refreshTimelineOnly();
+            }).catch(() => {});
+          }, 120);
+        }
+        await window.__mfNative._finalizeImportBatchIfReady(readyItem.id);
+      },
+      onMediaProxyProgress: (mediaId, pct) => {
+        if (!mediaId) return;
+        const item = (this.mediaItems || []).find((m) => m && m.id === mediaId);
+        if (!item) return;
+        const combinedPct = Math.max(50, Math.min(99, 50 + Math.round((Number(pct) || 0) * 0.5)));
+        if (item.progressPct === combinedPct && item.importStage === 'proxy') return;
+        item.importing = true;
+        item.proxyStatus = 'processing';
+        item.importStage = 'proxy';
+        item.progressPct = combinedPct;
+        const prevRenderPct = item._lastRenderedPct ?? -1;
+        if (Math.abs(combinedPct - prevRenderPct) >= 3) {
+          item._lastRenderedPct = combinedPct;
+          item._lastRenderedStage = 'proxy';
+          this.panels?.renderMediaLibrary?.(this.mediaItems);
+        }
+      },
+      onMediaProxyError: async (mediaId, errMsg) => {
+        if (!mediaId) return;
+        const item = (this.mediaItems || []).find((m) => m && m.id === mediaId);
+        if (!item) return;
+        item.proxyStatus = 'error';
+        item.importing = false;
+        item.progressPct = 100;
+        item.importStage = 'ready';
+        delete item._lastRenderedPct;
+        delete item._lastRenderedStage;
+        try {
+          await ProjectStorage.saveMediaItem(item);
+        } catch {}
+        this.rebuildMediaMap();
+        this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
+        this._updateProxySettingsStatusLabel();
+        if (errMsg) {
+          pushMfRuntimeLog('import', 'warn', `Proxy fallback untuk ${item.name}: ${errMsg}`, 'VideoProxyWorker');
+        }
+        await window.__mfNative._finalizeImportBatchIfReady(item.id);
+      },
+      onMediaImportItemError: (mediaId, errMsg) => {
+        window.__mfNative._coverImportIds.delete(mediaId);
+        this.mediaItems = (this.mediaItems || []).filter((m) => m && m.id !== mediaId);
+        for (const b of (window.__mfNative._pendingImportBatches || [])) {
+          b.itemIds = b.itemIds.filter((id) => id !== mediaId);
+        }
+        this.rebuildMediaMap();
+        this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
+        this.showToast(errMsg || 'Gagal mengimpor media');
+      },
       onProxyWorkerStatus: (status) => {
         if (status && typeof status === 'object') {
           this._proxyWorkerStatus = status;
@@ -8592,12 +8749,17 @@ class MotionFlowApp {
         item.proxySizeBytes = Number(proxyInfo.proxySizeBytes) || item.proxySizeBytes || 0;
         item.proxyHwAccelerated = Boolean(proxyInfo.proxyHwAccelerated);
         item.proxyStatus = 'ready';
+        item.importing = false;
+        item.progressPct = 100;
+        item.importStage = 'ready';
+        delete item._lastRenderedPct;
+        delete item._lastRenderedStage;
         try {
           await ProjectStorage.saveMediaItem(item);
         } catch {}
         this.rebuildMediaMap();
         this._lastNativeSceneJsonSent = '';
-        this.panels?.renderMediaLibrary?.(this.mediaItems);
+        this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
         this._updateProxySettingsStatusLabel();
         this._telemetryLogStore?.record(
           'gpu',
@@ -8605,6 +8767,14 @@ class MotionFlowApp {
           'info',
           `proxy_ready_${item.id}`
         );
+        if (item.type === 'video') {
+          setTimeout(() => {
+            Promise.resolve(this.audioEngine.loadBuffer(item)).then((buf) => {
+              if (buf) this.refreshTimelineOnly();
+            }).catch(() => {});
+          }, 120);
+        }
+        await window.__mfNative._finalizeImportBatchIfReady(item.id);
         const dec = this.renderer?.evaluateProjectProxy?.(this.project, this.currentFrame, false);
         if (dec?.useProxy) {
           if (!this.isPlaying) {
@@ -10329,8 +10499,6 @@ class MotionFlowApp {
     document.getElementById('btn3DToolRotate').onclick = () => this.setViewport3DTool('rotate');
     document.getElementById('btn3DToolScale').onclick = () => this.setViewport3DTool('scale');
     document.getElementById('btn3DToolCam').onclick = () => this.setViewport3DTool('camera');
-    document.getElementById('btn3DToolPan')?.addEventListener('click', () => this.setViewport3DTool('pan'));
-    document.getElementById('btn3DToolElev')?.addEventListener('click', () => this.setViewport3DTool('elev'));
     document.getElementById('btn3DAxisLock')?.addEventListener('click', () => this.cycleViewport3DAxisLock());
     document.getElementById('btn3DViewToggle')?.addEventListener('click', () => this.toggleViewport3DViewMode());
     document.getElementById('btn3DSnapCam')?.addEventListener('click', () => this.snapActiveCameraToSceneView());
@@ -10344,8 +10512,7 @@ class MotionFlowApp {
       this.openSheet('sheetCamera');
     };
     document.getElementById('btn3DAddEnv')?.addEventListener('click', () => {
-      const curF = Math.round(this.currentFrame);
-      const envLayer = this.project.layers.find((l) => l.type === 'environment' && curF >= l.startFrame && curF <= l.endFrame);
+      const envLayer = this.project.layers.find((l) => l.type === 'environment');
       if (envLayer) {
         this.selectLayer(envLayer.id);
         this.openSheet('sheetEnvironment');

@@ -257,8 +257,7 @@ html[data-lk-accent="emerald_black"] {
 
 /* Light Mode Base + Coordinated 8 Palettes */
 html.lk-theme-light,
-html.mf-theme-light,
-body.mf-theme-light {
+html.mf-theme-light {
   --lk-bg: #f4f6fa;
   --lk-surface: #ffffff;
   --lk-surface-2: #eef2f8;

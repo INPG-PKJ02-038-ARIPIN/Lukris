@@ -577,8 +577,9 @@ class NativeGpuPreviewView(
                     }
 
                     val decodeStepStartNs = System.nanoTime()
+                    val firstFramePending = !oesSlot.hasFrame
                     if (!inputEos) {
-                        val inIdx = c.dequeueInputBuffer(4_000)
+                        val inIdx = c.dequeueInputBuffer(if (firstFramePending) 8_000 else 4_000)
                         if (inIdx >= 0) {
                             val buf = c.getInputBuffer(inIdx)
                             if (buf != null) {
@@ -595,7 +596,7 @@ class NativeGpuPreviewView(
                         }
                     }
 
-                    val outIdx = c.dequeueOutputBuffer(info, 6_000)
+                    val outIdx = c.dequeueOutputBuffer(info, if (firstFramePending) 12_000 else 6_000)
                     if (outIdx >= 0) {
                         val pts = info.presentationTimeUs
                         val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
@@ -1117,10 +1118,10 @@ class NativeGpuPreviewView(
         }
 
         val lp = (layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(0, 0)
-        val left = (lastNormX * pw).toInt().coerceIn(0, pw)
-        val top = (lastNormY * ph).toInt().coerceIn(0, ph)
-        val w = (lastNormW * pw).toInt().coerceIn(2, max(2, pw - left))
-        val h = (lastNormH * ph).toInt().coerceIn(2, max(2, ph - top))
+        val left = (lastNormX * pw).roundToInt().coerceIn(0, pw)
+        val top = (lastNormY * ph).roundToInt().coerceIn(0, ph)
+        val w = (lastNormW * pw).roundToInt().coerceIn(2, max(2, pw - left))
+        val h = (lastNormH * ph).roundToInt().coerceIn(2, max(2, ph - top))
         if (lp.leftMargin != left || lp.topMargin != top || lp.width != w || lp.height != h) {
             lp.leftMargin = left
             lp.topMargin = top
@@ -2567,22 +2568,16 @@ class NativeGpuPreviewView(
             try { GLES20.glDeleteTextures(1, intArrayOf(entry.texId), 0) } catch (_: Exception) {}
         }
         imageTextures.clear()
-        for ((key, entry) in uploadedTextures.entries.toList()) {
+        for (entry in uploadedTextures.values) {
             if (entry.texId != 0) {
                 try { GLES20.glDeleteTextures(1, intArrayOf(entry.texId), 0) } catch (_: Exception) {}
                 entry.texId = 0
-            }
-            if (entry.pendingBmp == null && !entry.dirty) {
-                uploadedTextures.remove(key)
             }
         }
-        for ((key, entry) in lutTextures.entries.toList()) {
+        for (entry in lutTextures.values) {
             if (entry.texId != 0) {
                 try { GLES20.glDeleteTextures(1, intArrayOf(entry.texId), 0) } catch (_: Exception) {}
                 entry.texId = 0
-            }
-            if (entry.pendingBmp == null && !entry.dirty) {
-                lutTextures.remove(key)
             }
         }
         for (entry in aiMaskTextures.values) {
@@ -3817,7 +3812,7 @@ class NativeGpuPreviewView(
             uvRectY = first.uvRectY,
             uvRectW = first.uvRectW,
             uvRectH = first.uvRectH,
-            depthDiscard = 0f
+            depthDiscard = if (useDepth) 1f else 0f
         )
         for (i in (firstIdx + 1) until particles.size) {
             val p = particles[i]
@@ -3840,7 +3835,6 @@ class NativeGpuPreviewView(
             GLES20.glUniform4f(u.uUvRect, 0f, 0f, 1f, 1f)
         }
         GLES20.glUniform4f(u.uColorTint, 1f, 1f, 1f, 0f)
-        GLES20.glDepthMask(true)
     }
 
     private fun getOrUploadImageTexture(mediaId: String): Int? {

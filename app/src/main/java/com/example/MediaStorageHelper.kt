@@ -49,10 +49,49 @@ class MediaStorageHelper(private val context: Context) {
         }
     }
 
+    data class PickProbeResult(
+        val id: String,
+        val name: String,
+        val type: String,
+        val sizeBytes: Long
+    )
+
+    fun probeUriQuick(uri: Uri, forcedCategory: String? = null): PickProbeResult {
+        val resolver = context.contentResolver
+        val rawMime = try { resolver.getType(uri) } catch (_: Exception) { null } ?: "application/octet-stream"
+        var displayName = "media_${System.currentTimeMillis()}"
+        var fileSize = 0L
+        try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0) {
+                            cursor.getString(nameIdx)?.let { if (it.isNotBlank()) displayName = it }
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            fileSize = cursor.getLong(sizeIdx)
+                        }
+                    }
+                }
+        } catch (_: Exception) {}
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        val mediaCategory = when {
+            forcedCategory != null -> forcedCategory
+            rawMime.startsWith("video/") || ext in setOf("mp4", "mov", "webm", "mkv", "3gp") -> "video"
+            rawMime.startsWith("audio/") || ext in setOf("mp3", "wav", "aac", "m4a", "ogg", "flac", "opus") -> "audio"
+            else -> "image"
+        }
+        val id = UUID.randomUUID().toString().replace("-", "").take(12)
+        return PickProbeResult(id = id, name = displayName, type = mediaCategory, sizeBytes = fileSize)
+    }
+
     @JvmOverloads
     fun importUri(
         uri: Uri,
         forcedCategory: String? = null,
+        preAssignedId: String? = null,
         onChunkProgress: ((copiedBytes: Long, totalBytes: Long) -> Unit)? = null
     ): JSONObject? {
         val t0 = System.currentTimeMillis()
@@ -77,7 +116,7 @@ class MediaStorageHelper(private val context: Context) {
                 }
         } catch (_: Exception) {}
 
-        val id = UUID.randomUUID().toString().replace("-", "").take(12)
+        val id = preAssignedId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().replace("-", "").take(12)
         val extFromName = displayName.substringAfterLast('.', "").lowercase()
         val extFromMime = MimeTypeMap.getSingleton().getExtensionFromMimeType(rawMime)?.lowercase()
         val ext = when {
@@ -169,6 +208,8 @@ class MediaStorageHelper(private val context: Context) {
 
                 val frameBitmap = try {
                     retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.getFrameAtTime(-1L)
                 } catch (_: Exception) {
                     null
                 }

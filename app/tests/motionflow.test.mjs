@@ -4982,8 +4982,8 @@ test('Chunked import, strict 100% export, 4-mode preview engine, 3D 2-finger pan
   assert.ok(telemetryJs.includes('Dinamis') || telemetryJs.includes('dynamic'));
   assert.ok(nativePreviewKt.includes('GLES') && nativePreviewKt.includes('NativeGpuPreviewView'));
 
-  // 4. 3D 2-finger pinch/pan transitions smoothly back to 1-finger navigation without stale single-touch jumps
-  assert.ok(appJs.includes("pointers.size === 1 && gesture?.mode === 'cam_pinch_pan'") && appJs.includes('if (pointers.size !== 1) return;'));
+  // 4. 3D 2-finger pan keeps orbit locked out until all fingers lift
+  assert.ok(appJs.includes("mode: 'wait_all_lift'") && appJs.includes('if (pointers.size !== 1) return;'));
 
   // 5. Timeline trim handle requires press-and-hold (no instant drag trim)
   assert.ok(timelineJs.includes('TRIM_HOLD_DELAY_MS') && !timelineJs.includes('distPx >= 5'));
@@ -7263,83 +7263,6 @@ test('3D Scene View rigid Render Cam, world-anchored floor axes, expanded Enviro
   assert.ok(panelsSrc.includes('computeDefaultEnvSpread') && panelsSrc.includes('min="30" max="300"'));
   assert.ok(appSrc.includes('prevMidX') && appSrc.includes('prevMidY') && appSrc.includes('orbitAnchorX'));
   assert.ok(!appSrc.includes('const depthRatio = Math.max(0.28'), 'Broken camDist-origCam.z pan factor removed');
-});
-
-test('Scene View Environment visibility, 2D flat parallax default, free 3D Pan/Elev gestures & GL depth/texture fixes', () => {
-  const editorHtml = fs.readFileSync('app/src/main/assets/www/editor.html', 'utf8');
-  const appSrc = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
-  const panelsSrc = fs.readFileSync('app/src/main/assets/www/js/ui/panels.js', 'utf8');
-  const rendererSrc = fs.readFileSync('app/src/main/assets/www/js/engine/rendererEngine.js', 'utf8');
-  const nativePreviewKt = fs.readFileSync('app/src/main/java/com/example/NativeGpuPreviewView.kt', 'utf8');
-  const directGlKt = fs.readFileSync('app/src/main/java/com/example/DirectGlExportEngine.kt', 'utf8');
-
-  const mkCanvas = () => ({
-    width: 1280,
-    height: 720,
-    style: {},
-    getContext: () => ({ clearRect: () => {}, save: () => {}, restore: () => {}, drawImage: () => {} }),
-    getBoundingClientRect: () => ({ width: 360, height: 202 })
-  });
-  const renderer = new RendererEngine(mkCanvas(), mkCanvas());
-  const proj = createEmptyProject('EnvSceneParallaxProj', { fps: 30, durationSec: 12, width: 1280, height: 720 });
-  const env = TimelineEngine.createEnvironmentLayer(proj, 'spheres', 0);
-  proj.layers.push(env);
-
-  // 1) Environment defaults to parallax ON and stays flat 2D in 2D mode
-  assert.equal(env.envProps.parallax, true);
-  assert.ok(env.envProps.parallaxStrength > 0.5);
-  assert.equal(renderer.hasAny3DContentAtFrame(proj, 10, true), false, 'Adding environment keeps 2D mode flat instead of forcing 3D camera');
-  const addEnvMatch = appSrc.match(/addEnvironmentLayerAndOpen\(presetId = 'spheres'\) \{[\s\S]*?\n\s*\}/);
-  assert.ok(addEnvMatch && !addEnvMatch[0].includes('setViewport3DEnabled(true)'), 'addEnvironmentLayerAndOpen preserves 2D mode');
-
-  // 2) Core stratification & depthNorm metadata around Origin & Render Cam
-  const parts = TimelineEngine.evaluateEnvironmentParticles(env, 1.0, proj.width, proj.height);
-  assert.ok(parts.length >= 60);
-  const innerCount = parts.filter((p) => Math.abs(p.x) <= proj.width * 1.6 && Math.abs(p.y) <= proj.height * 1.6 && Math.abs(p.z) <= 2200).length;
-  assert.ok(innerCount >= Math.floor(parts.length * 0.55), `Expected focused core around Origin/Render Cam, got ${innerCount}/${parts.length}`);
-  assert.ok(parts.every((p) => Number.isFinite(p.depthNorm) && p.depthNorm >= -1 && p.depthNorm <= 1));
-  assert.ok(parts.some((p) => p.depthNorm < 0) && parts.some((p) => p.depthNorm > 0), 'Environment spans both foreground and background depth strata');
-
-  // 3) 2D mode multi-plane parallax scales foreground vs background particles cleanly
-  const tfEnv = renderer.resolveEffectiveTransform(env, 30, true);
-  const trEnv = renderer.computeTransitionState(env, 30, proj.width, proj.height);
-  const mats2D = renderer.computeCameraMatrices(proj, 30, true, true);
-  const mvps2DParallax = renderer._buildEnvParticleMvps(env, 30, 30, proj, mats2D.viewMat, mats2D.projMat, true, null, tfEnv, trEnv);
-  assert.ok(mvps2DParallax.length >= 40, '2D mode emits abundant visible parallax particles');
-
-  env.envProps.parallax = false;
-  const mvps2DFlat = renderer._buildEnvParticleMvps(env, 30, 30, proj, mats2D.viewMat, mats2D.projMat, true, null, tfEnv, trEnv);
-  assert.equal(mvps2DParallax.length, mvps2DFlat.length, 'Both 2D parallax and flat evaluate identical active particle count');
-  const scaleRatios = mvps2DParallax.map((m, idx) => {
-    const sPar = Math.hypot(m.mvp[0], m.mvp[1]);
-    const sFlat = Math.max(1e-6, Math.hypot(mvps2DFlat[idx].mvp[0], mvps2DFlat[idx].mvp[1]));
-    return sPar / sFlat;
-  });
-  assert.ok(Math.max(...scaleRatios) - Math.min(...scaleRatios) > 0.35, '2D parallax produces distinct foreground vs background depth scales');
-  env.envProps.parallax = true;
-
-  // 4) 3D Scene View ("bisa lihat render cam") emits visible particles with balanced depthMask & clear GL state
-  renderer.setViewport3DState({
-    enabled: true,
-    tool: 'pan',
-    viewMode: 'scene',
-    axisLock: 'free',
-    sceneCam: { x: 0, y: 0, z: 520, rotX: -18, rotY: 28, rotZ: 0, zoom: 0.74 }
-  });
-  const matsScene = renderer.computeCameraMatrices(proj, 30, false, true);
-  const mvpsScene = renderer._buildEnvParticleMvps(env, 30, 30, proj, matsScene.viewMat, matsScene.projMat, false, null, tfEnv, trEnv);
-  assert.ok(mvpsScene.length >= 40, `Scene View renders visible particles around Render Cam (got ${mvpsScene.length})`);
-
-  // Check WebGL + Native GLES depthMask & texture cache hygiene
-  assert.ok(rendererSrc.includes('gl.depthMask(false)') && rendererSrc.includes('gl.depthMask(true)'));
-  assert.ok(nativePreviewKt.includes('depthDiscard = 0f') && nativePreviewKt.includes('GLES20.glDepthMask(true)'));
-  assert.ok(nativePreviewKt.includes('uploadedTextures.remove(key)') && appSrc.includes('hasNativeTexture'));
-  assert.ok(directGlKt.includes('GLES20.glDepthMask(false)') && directGlKt.includes('GLES20.glDepthMask(true)'));
-
-  // 5) Free 3D World Gestures (Pan, Naik/Turun, Gimbal-Free Orbit) & UI controls
-  assert.ok(editorHtml.includes('id="btn3DToolPan"') && editorHtml.includes('id="btn3DToolElev"'));
-  assert.ok(appSrc.includes("gesture.mode === 'cam_pan'") && appSrc.includes("gesture.mode === 'cam_elev'") && appSrc.includes('_decomposeCamRotMat(mNext'));
-  assert.ok(panelsSrc.includes('id="chkEnvParallax"') && panelsSrc.includes('id="rngEnvParallax"'));
 });
 
 

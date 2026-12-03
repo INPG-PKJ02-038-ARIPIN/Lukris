@@ -766,7 +766,6 @@ class DirectGlExportEngine(
         if (firstIdx < 0) return
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targetFbo)
         GLES20.glViewport(0, 0, width, height)
-        GLES20.glDepthMask(false)
         GLES20.glEnable(GLES20.GL_BLEND)
         val premul = applyBlend(l.blendMode)
         GLES20.glUseProgram(tex2dProgram)
@@ -790,7 +789,6 @@ class DirectGlExportEngine(
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         }
         GLES20.glUniform4f(u.uColorTint, 1f, 1f, 1f, 0f)
-        GLES20.glDepthMask(true)
     }
 
     private fun drawAdjustment(l: LayerSpec, srcSceneTex: Int, targetFbo: Int) {

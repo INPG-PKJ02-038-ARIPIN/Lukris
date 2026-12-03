@@ -43,7 +43,9 @@ import kotlin.math.roundToInt
 class VideoProxyWorker(
     private val mediaDir: File,
     private val onProxyReady: (mediaId: String, proxyInfo: JSONObject) -> Unit,
-    private val onStatusChanged: (status: JSONObject) -> Unit = {}
+    private val onStatusChanged: (status: JSONObject) -> Unit = {},
+    private val onProxyProgress: (mediaId: String, progressPct: Int) -> Unit = { _, _ -> },
+    private val onProxyError: (mediaId: String, message: String) -> Unit = { _, _ -> }
 ) {
     data class ProxyJob(
         val mediaId: String,
@@ -151,12 +153,6 @@ class VideoProxyWorker(
             return
         }
 
-        if (!isHighDefinitionVideo(job.width, job.height)) {
-            states[job.mediaId] = "skipped"
-            emitStatus()
-            return
-        }
-
         if (!queuedOrActiveIds.add(job.mediaId)) return
         states[job.mediaId] = "queued"
         queue.offer(job)
@@ -195,11 +191,24 @@ class VideoProxyWorker(
         }
     }
 
+    private fun currentElapsedMs(): Long {
+        return try {
+            android.os.SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            System.nanoTime() / 1_000_000L
+        }
+    }
+
     fun deferForImport(delayMs: Long = 1_800L) {
-        val target = android.os.SystemClock.elapsedRealtime() + delayMs.coerceIn(200L, 10_000L)
+        val target = currentElapsedMs() + delayMs.coerceIn(200L, 10_000L)
         if (target > deferUntilElapsedMs) {
             deferUntilElapsedMs = target
         }
+    }
+
+    fun clearImportDefer() {
+        deferUntilElapsedMs = 0L
+        synchronized(pauseLock) { pauseLock.notifyAll() }
     }
 
     fun isPlaybackPaused(): Boolean = isPlaybackActive
@@ -210,7 +219,7 @@ class VideoProxyWorker(
         isExporting ||
             isPlaybackActive ||
             activeAnalysisCount.get() > 0 ||
-            android.os.SystemClock.elapsedRealtime() < deferUntilElapsedMs
+            (deferUntilElapsedMs > 0L && currentElapsedMs() < deferUntilElapsedMs)
 
     fun getStatusJson(): JSONObject {
         var queued = 0
@@ -285,9 +294,11 @@ class VideoProxyWorker(
                 val sourceFile = File(mediaDir, File(job.fileName).name)
                 if (!sourceFile.exists() || sourceFile.length() <= 0L) {
                     states[job.mediaId] = "error"
+                    failedCount.incrementAndGet()
                     queuedOrActiveIds.remove(job.mediaId)
                     activeMediaId = null
                     emitStatus()
+                    try { onProxyError(job.mediaId, "File video tidak ditemukan") } catch (_: Exception) {}
                     continue
                 }
 
@@ -298,13 +309,14 @@ class VideoProxyWorker(
                     try { tmpFile.delete() } catch (_: Exception) {}
                 }
 
-                val result = transcodeSurfaceToSurface(sourceFile, tmpFile)
+                val result = transcodeSurfaceToSurface(sourceFile, tmpFile, job.mediaId, job.durationMs)
                 if (result != null && running.get() && tmpFile.exists() && tmpFile.length() > 1024L) {
                     if (finalFile.exists()) finalFile.delete()
                     if (tmpFile.renameTo(finalFile)) {
                         states[job.mediaId] = "ready"
                         completedCount.incrementAndGet()
                         if (result.usedHardwareDecoder) hwTranscodeCount.incrementAndGet()
+                        try { onProxyProgress(job.mediaId, 100) } catch (_: Exception) {}
                         onProxyReady(
                             job.mediaId,
                             buildReadyJson(
@@ -320,16 +332,23 @@ class VideoProxyWorker(
                         tmpFile.delete()
                         states[job.mediaId] = "error"
                         failedCount.incrementAndGet()
+                        try { onProxyError(job.mediaId, "Gagal menyimpan file proxy") } catch (_: Exception) {}
                     }
                 } else {
                     try { tmpFile.delete() } catch (_: Exception) {}
                     states[job.mediaId] = "error"
                     failedCount.incrementAndGet()
+                    try { onProxyError(job.mediaId, "Transkode proxy tidak menghasilkan frame") } catch (_: Exception) {}
                 }
             } catch (_: InterruptedException) {
                 break
-            } catch (_: Exception) {
+            } catch (t: Exception) {
                 failedCount.incrementAndGet()
+                val errId = activeMediaId
+                if (!errId.isNullOrBlank()) {
+                    states[errId] = "error"
+                    try { onProxyError(errId, t.message ?: "Error proxy worker") } catch (_: Exception) {}
+                }
             } finally {
                 activeMediaId?.let { queuedOrActiveIds.remove(it) }
                 activeMediaId = null
@@ -382,7 +401,12 @@ class VideoProxyWorker(
         val usedHardwareDecoder: Boolean
     )
 
-    private fun transcodeSurfaceToSurface(sourceFile: File, outFile: File): TranscodeResult? {
+    private fun transcodeSurfaceToSurface(
+        sourceFile: File,
+        outFile: File,
+        mediaId: String = "",
+        durationMsHint: Long = 0L
+    ): TranscodeResult? {
         var extractor: MediaExtractor? = null
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
@@ -414,48 +438,73 @@ class VideoProxyWorker(
             val srcMime = srcFormat.getString(MediaFormat.KEY_MIME) ?: return null
             val rawW = if (srcFormat.containsKey(MediaFormat.KEY_WIDTH)) srcFormat.getInteger(MediaFormat.KEY_WIDTH) else 1280
             val rawH = if (srcFormat.containsKey(MediaFormat.KEY_HEIGHT)) srcFormat.getInteger(MediaFormat.KEY_HEIGHT) else 720
+            var durationUs = if (srcFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                try { srcFormat.getLong(MediaFormat.KEY_DURATION) } catch (_: Exception) { 0L }
+            } else 0L
+            if (durationUs <= 0L && durationMsHint > 0L) {
+                durationUs = durationMsHint * 1000L
+            }
             var rotation = if (srcFormat.containsKey(MediaFormat.KEY_ROTATION)) {
                 try { srcFormat.getInteger(MediaFormat.KEY_ROTATION) } catch (_: Exception) { 0 }
             } else 0
-            if (rotation == 0) {
+            if (rotation == 0 || durationUs <= 0L) {
                 val mmr = MediaMetadataRetriever()
                 try {
                     mmr.setDataSource(sourceFile.absolutePath)
-                    rotation = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    if (rotation == 0) {
+                        rotation = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    }
+                    if (durationUs <= 0L) {
+                        val ms = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                        if (ms > 0L) durationUs = ms * 1000L
+                    }
                 } catch (_: Exception) {
                 } finally {
                     try { mmr.release() } catch (_: Exception) {}
                 }
             }
 
-            if (!isHighDefinitionVideo(rawW, rawH)) {
-                return null
-            }
             val (encW, encH) = computeProxyDimensions(rawW, rawH)
 
-            // 1. Configure hardware-preferred H.264 encoder with Surface input
-            val encCodecName = findBestCodecName(MediaFormat.MIMETYPE_VIDEO_AVC, isEncoder = true, wantHardware = true)
-            val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, PROXY_BITRATE_BPS)
-                setInteger(MediaFormat.KEY_FRAME_RATE, PROXY_TARGET_FPS)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    setInteger(MediaFormat.KEY_PRIORITY, 1) // background priority
+            // 1. Configure H.264 encoder with Surface input (hardware -> default -> software fallback)
+            val hwEncName = findBestCodecName(MediaFormat.MIMETYPE_VIDEO_AVC, isEncoder = true, wantHardware = true)
+            val swEncName = findBestCodecName(MediaFormat.MIMETYPE_VIDEO_AVC, isEncoder = true, wantHardware = false)
+            val encCandidates = listOfNotNull(
+                hwEncName to PROXY_BITRATE_BPS,
+                null to PROXY_BITRATE_BPS,
+                swEncName to min(PROXY_BITRATE_BPS, 1_000_000)
+            )
+            var encoderInputSurface: Surface? = null
+            for ((candName, bitrate) in encCandidates) {
+                var cand: MediaCodec? = null
+                try {
+                    val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
+                        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                        setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, PROXY_TARGET_FPS)
+                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            setInteger(MediaFormat.KEY_PRIORITY, 1)
+                        }
+                    }
+                    cand = if (candName != null) MediaCodec.createByCodecName(candName)
+                    else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    cand.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    encoderInputSurface = cand.createInputSurface()
+                    cand.start()
+                    encoder = cand
+                    break
+                } catch (_: Exception) {
+                    try { encoderInputSurface?.release() } catch (_: Exception) {}
+                    encoderInputSurface = null
+                    try { cand?.release() } catch (_: Exception) {}
                 }
             }
-            encoder = try {
-                if (encCodecName != null) MediaCodec.createByCodecName(encCodecName)
-                else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            } catch (_: Exception) {
-                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            }
-            encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val encoderInputSurface = encoder.createInputSurface()
-            encoder.start()
+            val activeEncoder = encoder ?: return null
+            val activeEncoderSurface = encoderInputSurface ?: return null
 
             // 2. Setup EGL + OES SurfaceTexture on worker thread
-            eglHelper = SurfaceTranscodeEgl(encoderInputSurface, encW, encH)
+            eglHelper = SurfaceTranscodeEgl(activeEncoderSurface, encW, encH)
             eglHelper.makeCurrent()
 
             callbackThread = HandlerThread("MF-ProxyStCallback").apply { start() }
@@ -541,6 +590,8 @@ class VideoProxyWorker(
             var renderedFrames = 0
             val texMatrix = FloatArray(16)
             var lastProgressMs = android.os.SystemClock.elapsedRealtime()
+            var lastPctReported = -1
+            var lastPctEmitMs = 0L
 
             while (running.get() && !encodeDone) {
                 if (isExporting) return null
@@ -548,7 +599,7 @@ class VideoProxyWorker(
                     if (!waitWhilePaused()) return null
                     lastProgressMs = android.os.SystemClock.elapsedRealtime()
                 }
-                if (android.os.SystemClock.elapsedRealtime() - lastProgressMs > 8_000L) {
+                if (android.os.SystemClock.elapsedRealtime() - lastProgressMs > 30_000L) {
                     return null
                 }
 
@@ -579,9 +630,10 @@ class VideoProxyWorker(
                         lastProgressMs = android.os.SystemClock.elapsedRealtime()
                         val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         val hasFrame = decInfo.size > 0
+                        val ptsUs = max(0L, decInfo.presentationTimeUs)
                         val shouldEncodeFrame = hasFrame && (
                             lastEncodedPtsUs < 0L ||
-                                (decInfo.presentationTimeUs - lastEncodedPtsUs) >= PROXY_MIN_FRAME_INTERVAL_US
+                                (ptsUs - lastEncodedPtsUs) >= PROXY_MIN_FRAME_INTERVAL_US
                             )
 
                         if (shouldEncodeFrame) {
@@ -603,10 +655,19 @@ class VideoProxyWorker(
                                 st.updateTexImage()
                                 st.getTransformMatrix(texMatrix)
                                 eglHelper.drawOesQuad(texMatrix)
-                                eglHelper.setPresentationTime(decInfo.presentationTimeUs * 1000L)
+                                eglHelper.setPresentationTime(ptsUs * 1000L)
                                 eglHelper.swapBuffers()
-                                lastEncodedPtsUs = decInfo.presentationTimeUs
+                                lastEncodedPtsUs = ptsUs
                                 renderedFrames++
+                                if (mediaId.isNotEmpty() && durationUs > 0L) {
+                                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                                    val pct = ((ptsUs.toDouble() / durationUs.toDouble()) * 99.0).toInt().coerceIn(0, 99)
+                                    if (pct != lastPctReported && (pct - lastPctReported >= 2 || nowMs - lastPctEmitMs >= 160L)) {
+                                        lastPctReported = pct
+                                        lastPctEmitMs = nowMs
+                                        try { onProxyProgress(mediaId, pct) } catch (_: Exception) {}
+                                    }
+                                }
                             }
                         } else {
                             activeDecoder.releaseOutputBuffer(outIdx, false)
@@ -615,7 +676,7 @@ class VideoProxyWorker(
                         if (isEos) {
                             decodeDone = true
                             if (!signalEosSent) {
-                                encoder.signalEndOfInputStream()
+                                activeEncoder.signalEndOfInputStream()
                                 signalEosSent = true
                             }
                         }
@@ -624,24 +685,26 @@ class VideoProxyWorker(
 
                 // Drain encoder output -> MediaMuxer
                 while (true) {
-                    val encIdx = encoder.dequeueOutputBuffer(encInfo, if (decodeDone) 5_000 else 0)
+                    val encIdx = activeEncoder.dequeueOutputBuffer(encInfo, if (decodeDone) 5_000 else 0)
                     if (encIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         break
                     } else if (encIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        lastProgressMs = android.os.SystemClock.elapsedRealtime()
                         if (trackIndex < 0) {
-                            trackIndex = m.addTrack(encoder.outputFormat)
+                            trackIndex = m.addTrack(activeEncoder.outputFormat)
                             m.start()
                             muxerStarted = true
                         }
                     } else if (encIdx >= 0) {
-                        val encoded = encoder.getOutputBuffer(encIdx)
+                        lastProgressMs = android.os.SystemClock.elapsedRealtime()
+                        val encoded = activeEncoder.getOutputBuffer(encIdx)
                         if (encoded != null && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encInfo.size > 0 && muxerStarted && trackIndex >= 0) {
                             encoded.position(encInfo.offset)
                             encoded.limit(encInfo.offset + encInfo.size)
                             m.writeSampleData(trackIndex, encoded, encInfo)
                         }
                         val encEos = (encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                        encoder.releaseOutputBuffer(encIdx, false)
+                        activeEncoder.releaseOutputBuffer(encIdx, false)
                         if (encEos) {
                             encodeDone = true
                             break

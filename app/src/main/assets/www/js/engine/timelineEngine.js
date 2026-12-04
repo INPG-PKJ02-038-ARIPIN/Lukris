@@ -142,6 +142,7 @@ export function createBaseLayer(type, name, project, overrides = {}) {
         : 0.7
     },
     textAnimUnit: overrides.textAnimUnit ?? (type === 'text' ? 'sentence' : null),
+    beatSync: overrides.beatSync ? deepClone(overrides.beatSync) : null,
     textTemplateId: overrides.textTemplateId || null,
     companionOfLayerId: overrides.companionOfLayerId || null,
     templateShapeId: overrides.templateShapeId || null,

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { KEYFRAME_LANE_GROUPS, CAMERA_LANE_GROUPS, CUBIC_BEZIER_PRESETS, KeyframeEngine, EASING_TYPES } from '../src/main/assets/www/js/engine/keyframeEngine.js';
+import { GsapMotionEngine } from '../src/main/assets/www/js/engine/gsapEngine.js';
+import { SharedThreeWorld, ThreeWorldEngine } from '../src/main/assets/www/js/engine/threeWorldEngine.js';
 import {
   DEFAULT_CHUNK_BYTES,
   readBlobInChunks,
@@ -7578,34 +7580,209 @@ test('Environment 3D continuous density/spread, zero-pop smoothstep boundaries, 
   assert.ok(appJs.includes('updateNativeParticleFrame') && appJs.includes('const readyMs = performance.now();'));
 });
 
+test('GSAP Motion Engine & Three.js 3D World offline bundles, deterministic layer/sticker/shape/text animations, and 3D camera matrices', () => {
+  // 1) Offline vendor assets & editor wiring
+  for (const relPath of [
+    'app/src/main/assets/www/vendor/gsap/gsap-core.js',
+    'app/src/main/assets/www/vendor/gsap/CustomEase.js',
+    'app/src/main/assets/www/vendor/gsap/utils/paths.js',
+    'app/src/main/assets/www/vendor/gsap/gsap.min.js',
+    'app/src/main/assets/www/vendor/three/three.core.js',
+    'app/src/main/assets/www/vendor/three/three.module.js'
+  ]) {
+    assert.ok(fs.existsSync(relPath), `Missing bundled offline library file: ${relPath}`);
+  }
+  const editorHtml = fs.readFileSync('app/src/main/assets/www/editor.html', 'utf8');
+  assert.ok(editorHtml.includes('./js/engine/gsapEngine.js') && editorHtml.includes('./js/engine/threeWorldEngine.js'));
+  assert.ok(editorHtml.includes('./vendor/gsap/gsap.min.js'));
 
+  // 2) GSAP curves & CustomEase deterministic scrubbing across Text, Image, Video, Shape, and Sticker layers
+  assert.equal(typeof GsapMotionEngine.gsap?.timeline, 'function');
+  assert.equal(GsapMotionEngine.evalEase('linear', 0.5), 0.5);
+  const bezMid = GsapMotionEngine.evalEase('cubicBezier', 0.5, [0.34, 1.48, 0.62, 1.0]);
+  assert.ok(Number.isFinite(bezMid) && bezMid > 0.5, 'CustomEase cubicBezier overshoot curve evaluates cleanly');
 
+  const proj = createEmptyProject('GsapThreeIntegration', { width: 1080, height: 1920, fps: 30, durationSec: 4 });
+  const textLayer = TimelineEngine.createTextLayer(proj, 0);
+  textLayer.endFrame = 120;
+  textLayer.textAnimUnit = 'char';
+  KeyframeEngine.applyPreset(textLayer, 'textPopBounce', proj.width, proj.height, 24);
+  KeyframeEngine.applyPreset(textLayer, 'textFadeDown', proj.width, proj.height, 24);
 
+  const shapeLayer = TimelineEngine.createShapeLayer(proj, 'rect', 0);
+  shapeLayer.endFrame = 90;
+  KeyframeEngine.applyPreset(shapeLayer, 'bounceIn', proj.width, proj.height, 24);
 
+  const stickerItem = { id: 'stk_1', name: 'Stiker Api', type: 'image', width: 512, height: 512 };
+  const stickerLayer = TimelineEngine.createMediaLayer(proj, stickerItem, 0);
+  stickerLayer.isSticker = true;
+  stickerLayer.endFrame = 90;
+  KeyframeEngine.applyPreset(stickerLayer, 'popUp', proj.width, proj.height, 24);
 
+  const vidItem = { id: 'vid_1', name: 'clip.mp4', type: 'video', width: 1080, height: 1920, durationMs: 3000 };
+  const vidLayer = TimelineEngine.createMediaLayer(proj, vidItem, 0);
+  vidLayer.endFrame = 90;
+  KeyframeEngine.applyPreset(vidLayer, 'slideInLeft', proj.width, proj.height, 20);
 
+  // Seek backward and forward deterministically via GSAP paused timelines
+  const sMid = KeyframeEngine.getTransformAtFrame(shapeLayer, 12);
+  const sEnd = KeyframeEngine.getTransformAtFrame(shapeLayer, 24);
+  const sMidAgain = KeyframeEngine.getTransformAtFrame(shapeLayer, 12);
+  assert.ok(Math.abs(sMid.scaleX - sMidAgain.scaleX) < 1e-6, 'GSAP shape timeline seek is deterministic');
+  assert.ok(Math.abs(sEnd.scaleX - 1) < 1e-4, 'GSAP shape bounceIn settles at scale 1');
 
+  const stMid = KeyframeEngine.getTransformAtFrame(stickerLayer, 12);
+  assert.ok(stMid.scaleX > 0.2, 'GSAP sticker animation progresses smoothly');
+  const vStart = KeyframeEngine.getTransformAtFrame(vidLayer, 0);
+  const vEnd = KeyframeEngine.getTransformAtFrame(vidLayer, 20);
+  assert.ok(vStart.x < vEnd.x && Math.abs(vEnd.x) < 1e-4, 'GSAP video slideInLeft arrives smoothly');
 
+  const chIn = KeyframeEngine.getTextCharAnimationState(textLayer, 8, 8);
+  assert.ok(chIn && chIn.isAnimating);
+  const ch0 = chIn.getCharDelta(0);
+  const ch7 = chIn.getCharDelta(7);
+  assert.ok(ch0.opMul >= ch7.opMul - 1e-3, 'GSAP per-char stagger leads with first character');
 
+  // 3) Three.js 3D World projection & Render Cam matrix math
+  const world = new ThreeWorldEngine();
+  assert.ok(world.THREE && Number(world.THREE.REVISION) >= 180, 'Three.js r180+ loaded cleanly');
+  const sceneMats = world.computeCameraMatrices(
+    proj,
+    { enabled: true, x: 120, y: -40, z: 480, rotX: -15, rotY: 28, rotZ: 0, zoom: 0.74 },
+    false,
+    true
+  );
+  assert.equal(sceneMats.projMat.length, 16);
+  assert.equal(sceneMats.viewMat.length, 16);
+  assert.equal(sceneMats.pvMat.length, 16);
+  assert.ok(sceneMats.pvMat.every((v) => Number.isFinite(v)), 'Three.js pvMat has finite entries');
 
+  const rcMat = world.buildRenderCamWorldMatrix({ x: 0, y: 0, z: 0, rotX: 0, rotY: 0, rotZ: 0, zoom: 1 });
+  assert.equal(rcMat.length, 16);
+  assert.equal(rcMat[15], 1);
+  const pOrigin = SharedThreeWorld.projectWorldPoint(sceneMats.pvMat, 0, 0, 0, 540, 960);
+  assert.ok(pOrigin && Number.isFinite(pOrigin.x) && Number.isFinite(pOrigin.y), 'Three.js world projection projects origin cleanly');
+});
 
+test('GSAP Beat Sync, Multi-Unit Text (word/line/wave), Multi-Stage Sequences, and Editor UI Motion', () => {
+  const proj = createEmptyProject('GsapAdvancedTest', { width: 1080, height: 1920, fps: 30, durationSec: 5 });
+  proj.beatMarkers = [0, 15, 30, 45, 60];
 
+  // 1) Beat Sync evaluation across modes + RendererEngine.computeTransitionState integration (without layer.transitions)
+  const beatLayer = TimelineEngine.createShapeLayer(proj, 'circle', 0);
+  beatLayer.endFrame = 120;
+  beatLayer.transitions = null;
+  beatLayer.beatSync = { enabled: true, mode: 'pulse', intensity: 1.0, decayFrames: 10, triggerEvery: 1 };
 
+  const pulseAtBeat = GsapMotionEngine.evaluateBeatSyncAtFrame(beatLayer, 15, proj.beatMarkers, proj.fps);
+  const pulseDecayed = GsapMotionEngine.evaluateBeatSyncAtFrame(beatLayer, 28, proj.beatMarkers, proj.fps);
+  assert.equal(pulseAtBeat.active, true);
+  assert.ok(pulseAtBeat.scaleMul > 1.1, 'Beat Sync pulse kicks scale on exact beat frame');
+  assert.equal(pulseDecayed.active, false, 'Beat Sync pulse decays completely after decayFrames');
 
+  beatLayer.beatSync = { enabled: true, mode: 'swing', intensity: 0.9, decayFrames: 10, triggerEvery: 2 };
+  const swingBeat0 = GsapMotionEngine.evaluateBeatSyncAtFrame(beatLayer, 0, proj.beatMarkers, proj.fps);
+  const swingSkipped = GsapMotionEngine.evaluateBeatSyncAtFrame(beatLayer, 15, proj.beatMarkers, proj.fps);
+  const swingBeat2 = GsapMotionEngine.evaluateBeatSyncAtFrame(beatLayer, 30, proj.beatMarkers, proj.fps);
+  assert.equal(swingBeat0.active, true);
+  assert.equal(swingSkipped.active, false, 'triggerEvery=2 skips odd beat indices');
+  assert.equal(swingBeat2.active, true);
+  assert.ok(swingBeat0.rotDelta * swingBeat2.rotDelta < 0, 'Beat Sync swing alternates direction across triggered beats');
 
+  beatLayer.beatSync = { enabled: true, mode: 'combo', intensity: 0.85, decayFrames: 12, triggerEvery: 1 };
+  const trState = RendererEngine.prototype.computeTransitionState.call(
+    { _activeProjectRef: proj },
+    beatLayer,
+    30,
+    proj.width,
+    proj.height,
+    proj
+  );
+  assert.ok(trState.scaleMul > 1.05 && trState.dy < 0 && trState.brightDelta > 0, 'computeTransitionState applies Beat Sync even when layer.transitions is null');
 
+  // 2) Text Multi-Unit Layout & Staggered / Wave Evaluation ('word', 'line', 'wave')
+  const unitLayout = RendererEngine.prototype._extractTextUnitLayout(['Halo Dunia', 'GSAP Keren']);
+  assert.equal(unitLayout.charCount, 18);
+  assert.equal(unitLayout.wordCount, 4);
+  assert.equal(unitLayout.lineCount, 2);
+  assert.deepEqual(unitLayout.glyphToWord.slice(0, 6), [0, 0, 0, 0, 1, 1]);
+  assert.equal(unitLayout.glyphToLine[0], 0);
+  assert.equal(unitLayout.glyphToLine[unitLayout.glyphToLine.length - 1], 1);
 
+  const wordText = TimelineEngine.createTextLayer(proj, 0);
+  wordText.endFrame = 120;
+  wordText.textProps.text = 'Halo Dunia\nGSAP Keren';
+  wordText.textAnimUnit = 'word';
+  KeyframeEngine.applyPreset(wordText, 'textSlideUpFade', proj.width, proj.height, 24);
+  const wordState = KeyframeEngine.getTextCharAnimationState(wordText, 6, unitLayout, proj.fps);
+  assert.ok(wordState && wordState.isAnimating);
+  const w0c0 = wordState.getCharDelta(0);
+  const w0c1 = wordState.getCharDelta(1);
+  const w3c0 = wordState.getCharDelta(14);
+  assert.ok(Math.abs(w0c0.dy - w0c1.dy) < 1e-6 && Math.abs(w0c0.opMul - w0c1.opMul) < 1e-6, 'Characters in same word share identical GSAP stagger delta');
+  assert.ok(Math.abs(w0c0.dy - w3c0.dy) > 0.5 || w0c0.opMul > w3c0.opMul, 'Different words stagger cleanly across timeline');
 
+  wordText.textAnimUnit = 'line';
+  const lineState = KeyframeEngine.getTextCharAnimationState(wordText, 8, unitLayout, proj.fps);
+  assert.ok(lineState && lineState.isAnimating);
+  const line0A = lineState.getCharDelta(0);
+  const line0B = lineState.getCharDelta(7);
+  const line1A = lineState.getCharDelta(10);
+  assert.ok(Math.abs(line0A.dy - line0B.dy) < 1e-6, 'Characters on same line move together under line mode');
+  assert.ok(line0A.dy !== line1A.dy || line0A.opMul !== line1A.opMul, 'Line 1 lags behind Line 0 under line mode');
 
+  const waveText = TimelineEngine.createTextLayer(proj, 0);
+  waveText.endFrame = 120;
+  waveText.textAnimUnit = 'wave';
+  // Deliberately leave keyframes empty to ensure wave mode animates standalone
+  const waveAt10 = KeyframeEngine.getTextCharAnimationState(waveText, 10, unitLayout, proj.fps);
+  const waveAt16 = KeyframeEngine.getTextCharAnimationState(waveText, 16, unitLayout, proj.fps);
+  assert.ok(waveAt10 && waveAt10.isAnimating, 'Wave mode is active even without preset keyframes');
+  const g0 = waveAt10.getCharDelta(0);
+  const g3 = waveAt10.getCharDelta(3);
+  const g0Later = waveAt16.getCharDelta(0);
+  assert.ok(Math.abs(g0.dy - g3.dy) > 0.5, 'Wave mode produces distinct glyph phases');
+  assert.ok(Math.abs(g0.dy - g0Later.dy) > 0.5, 'Wave mode progresses smoothly over frames');
 
+  // 3) Multi-Stage Sequence Presets (Text & Visual layers)
+  const seqVisual = TimelineEngine.createShapeLayer(proj, 'rect', 0);
+  seqVisual.endFrame = 120;
+  KeyframeEngine.applyPreset(seqVisual, 'seqDramaticStage', proj.width, proj.height, 30);
+  KeyframeEngine.applyPreset(seqVisual, 'seqWhipBounceOut', proj.width, proj.height, 24);
+  assert.ok((seqVisual.keyframes.scaleX || []).length >= 5, 'Multi-stage seqDramaticStage + seqWhipBounceOut populates multi-step keyframes');
+  const vStart = KeyframeEngine.getTransformAtFrame(seqVisual, 0);
+  const vPeak = KeyframeEngine.getTransformAtFrame(seqVisual, 15);
+  const vSettle = KeyframeEngine.getTransformAtFrame(seqVisual, 30);
+  assert.ok(vStart.opacity < 0.1 && vPeak.scaleX > 1.0 && Math.abs(vSettle.scaleX - 1) < 0.01, 'seqDramaticStage runs entrance overshoot then settles cleanly');
 
+  const seqHero = TimelineEngine.createShapeLayer(proj, 'star', 0);
+  seqHero.endFrame = 90;
+  KeyframeEngine.applyPreset(seqHero, 'seqHeroShowcase', proj.width, proj.height, 45);
+  assert.ok((seqHero.keyframes.rotY || []).length >= 4 && (seqHero.keyframes.scaleX || []).length >= 4, 'seqHeroShowcase drives multi-step 3D tilt and scale');
 
+  const seqText = TimelineEngine.createTextLayer(proj, 0);
+  seqText.endFrame = 120;
+  KeyframeEngine.applyPreset(seqText, 'textSeqHeadlineDrop', proj.width, proj.height, 24);
+  assert.ok((seqText.keyframes.y || []).length >= 4 && (seqText.keyframes.scaleY || []).length >= 4, 'textSeqHeadlineDrop produces drop + squash + settle multi-stage keyframes');
 
+  // 4) Safe UI animation helpers (no-op safely in Node.js without document) & UI wiring verification
+  assert.doesNotThrow(() => {
+    GsapMotionEngine.animateUiSheetOpen(null);
+    GsapMotionEngine.animateUiToolbarSwap(null);
+    GsapMotionEngine.animateUiModalShow(null);
+    GsapMotionEngine.animateUiToast(null);
+    GsapMotionEngine.pulseUiControl(null);
+  });
 
-
-
-
-
-
-
+  const panelsJs = fs.readFileSync('app/src/main/assets/www/js/ui/panels.js', 'utf8');
+  const appJs = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
+  assert.ok(
+    panelsJs.includes('data-set-text-unit') &&
+    panelsJs.includes("id: 'word'") &&
+    panelsJs.includes("id: 'line'") &&
+    panelsJs.includes("id: 'wave'")
+  );
+  assert.ok(panelsJs.includes('chkBeatSyncEnabled') && panelsJs.includes('data-beatsync-every') && panelsJs.includes('GSAP Multi'));
+  assert.ok(appJs.includes('animateUiSheetOpen') && appJs.includes('animateUiToolbarSwap') && appJs.includes('animateUiModalShow') && appJs.includes('animateUiToast'));
+});
 

@@ -12,7 +12,9 @@ import {
   synthesizeSfxWavDataUrl
 } from './engine/capcutCatalog.js';
 import { KEYFRAME_LANE_GROUPS, KeyframeEngine } from './engine/keyframeEngine.js';
+import { GsapMotionEngine } from './engine/gsapEngine.js';
 import { RendererEngine } from './engine/rendererEngine.js';
+import { SharedThreeWorld } from './engine/threeWorldEngine.js';
 import { StabilizerEngine } from './engine/stabilizerEngine.js';
 import { TimelineEngine } from './engine/timelineEngine.js';
 import { TrackerEngine } from './engine/trackerEngine.js';
@@ -58,6 +60,13 @@ import {
 const MF_RUNTIME_LOGS_MAX = 250;
 const MIN_UNBOUNDED_ZOOM = 1e-6;
 const _mfJsRuntimeLogs = [];
+if (typeof window !== 'undefined') {
+  window.LUKRIS_ENGINES = {
+    gsap: GsapMotionEngine.gsap,
+    CustomEase: GsapMotionEngine.CustomEase,
+    THREE: SharedThreeWorld.THREE
+  };
+}
 
 function pushMfRuntimeLog(category = 'lifecycle', level = 'info', message = '', source = 'JS') {
   const cleanMsg = String(message || '').trim();
@@ -389,6 +398,12 @@ class MotionFlowApp {
     });
 
     this.toastInstance = new bootstrap.Toast(document.getElementById('studioToast'), { delay: 2200 });
+    if (typeof document !== 'undefined' && !window._lukrisModalAnimBound) {
+      window._lukrisModalAnimBound = true;
+      document.addEventListener('show.bs.modal', (ev) => {
+        if (ev?.target) GsapMotionEngine.animateUiModalShow(ev.target);
+      });
+    }
   }
 
   async init() {
@@ -950,7 +965,9 @@ class MotionFlowApp {
   showToast(msg) {
     const msgEl = document.getElementById('studioToastMsg');
     if (msgEl) msgEl.textContent = msg;
+    const toastEl = document.getElementById('studioToast');
     this.toastInstance?.show?.();
+    if (toastEl) GsapMotionEngine.animateUiToast(toastEl);
   }
 
   pushUndo() {
@@ -3865,12 +3882,76 @@ class MotionFlowApp {
     }
   }
 
+  _cancelSmoothCamTween() {
+    if (this._camGsapTween) {
+      try { this._camGsapTween.kill(); } catch {}
+      this._camGsapTween = null;
+    }
+    if (this._camSmoothRaf) {
+      cancelAnimationFrame(this._camSmoothRaf);
+      this._camSmoothRaf = 0;
+    }
+    this._camSmoothGoal = null;
+  }
+
+  _tweenSceneCamTo(targetProps, toastMsg = null, duration = 0.34) {
+    if (!this.viewport3D?.enabled) return;
+    this._cancelSmoothCamTween();
+    const sc = this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam());
+    const proxy = {
+      x: Number(sc.x) || 0,
+      y: Number(sc.y) || 0,
+      z: Number(sc.z) || 0,
+      rotX: Number(sc.rotX) || 0,
+      rotY: Number(sc.rotY) || 0,
+      rotZ: Number(sc.rotZ) || 0,
+      logZoom: Math.log(this._safePositiveZoom(sc.zoom || 1))
+    };
+    const goal = {};
+    if (targetProps.x !== undefined) goal.x = targetProps.x;
+    if (targetProps.y !== undefined) goal.y = targetProps.y;
+    if (targetProps.z !== undefined) goal.z = targetProps.z;
+    if (targetProps.rotX !== undefined) goal.rotX = targetProps.rotX;
+    if (targetProps.rotY !== undefined) goal.rotY = targetProps.rotY;
+    if (targetProps.rotZ !== undefined) goal.rotZ = targetProps.rotZ;
+    if (targetProps.zoom !== undefined) goal.logZoom = Math.log(this._safePositiveZoom(targetProps.zoom));
+
+    const applyProxy = () => {
+      if (!this.viewport3D?.enabled || this.viewport3D.viewMode !== 'scene') {
+        this._cancelSmoothCamTween();
+        return;
+      }
+      sc.x = Number(proxy.x.toFixed(1));
+      sc.y = Number(proxy.y.toFixed(1));
+      sc.z = Number(proxy.z.toFixed(1));
+      sc.rotX = Number(proxy.rotX.toFixed(2));
+      sc.rotY = Number(proxy.rotY.toFixed(2));
+      sc.rotZ = Number(proxy.rotZ.toFixed(2));
+      sc.zoom = this._roundUnboundedZoom(Math.exp(proxy.logZoom));
+      this._lastNativeSceneJsonSent = '';
+      this.syncViewport3DUI();
+      this.renderPreview();
+    };
+
+    this._camGsapTween = GsapMotionEngine.tweenProps(proxy, goal, {
+      duration,
+      ease: 'power3.out',
+      onUpdate: applyProxy,
+      onComplete: () => {
+        this._camGsapTween = null;
+        this.renderer?.invalidateNativeBakedChunk?.();
+        this.panels?.renderCameraPanel();
+      }
+    });
+    if (toastMsg) this.showToast(toastMsg);
+  }
+
   snapViewportOrientationToAxis(axis) {
     if (axis === 'behind') {
       if (!this.viewport3D.enabled) this.setViewport3DEnabled(true);
       this.viewport3D.viewMode = 'scene';
       const rc = this.getEffectiveCamera(this.currentFrame);
-      this.viewport3D.sceneCam = {
+      const targetBehind = {
         x: Number((rc.x || 0).toFixed(1)),
         y: Number((rc.y || 0).toFixed(1)),
         z: Number(((rc.z || 0) + 680).toFixed(1)),
@@ -3880,13 +3961,8 @@ class MotionFlowApp {
         zoom: 0.76
       };
       this.renderer.setViewport3DState(this.viewport3D);
-      this._lastNativeSceneJsonSent = '';
-      this.renderer?.invalidateNativeBakedChunk?.();
       this.renderer?.hide3DOriginAndCamBadges?.();
-      this.syncViewport3DUI();
-      this.panels?.renderCameraPanel();
-      this.renderPreview();
-      this.showToast('Scene View -> Belakang Render Cam 3D');
+      this._tweenSceneCamTo(targetBehind, 'Scene View -> Belakang Render Cam 3D', 0.36);
       return;
     }
     const presets = {
@@ -3898,12 +3974,7 @@ class MotionFlowApp {
     const p = presets[axis] || presets.z;
     this.renderer?.hide3DOriginAndCamBadges?.();
     if (this.viewport3D.viewMode === 'scene') {
-      Object.assign(this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam()), p);
-      this._lastNativeSceneJsonSent = '';
-      this.renderer?.invalidateNativeBakedChunk?.();
-      this.syncViewport3DUI();
-      this.renderPreview();
-      this.showToast(`Scene View -> Sumbu ${axis.toUpperCase()}`);
+      this._tweenSceneCamTo(p, `Scene View -> Sumbu ${axis.toUpperCase()}`, 0.32);
       return;
     }
     this.setCameraProps({ rotX: p.rotX, rotY: p.rotY, rotZ: p.rotZ }, false);
@@ -3916,16 +3987,11 @@ class MotionFlowApp {
     this.renderer?.hide3DOriginAndCamBadges?.();
     if (this.viewport3D.viewMode === 'scene') {
       const def = this._getDefaultSceneCam();
-      const sc = this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam());
-      sc.rotX = def.rotX;
-      sc.rotY = def.rotY;
-      sc.rotZ = def.rotZ;
-      this._lastNativeSceneJsonSent = '';
-      this.renderer?.invalidateNativeBakedChunk?.();
-      this.syncViewport3DUI();
-      this.panels?.renderCameraPanel();
-      this.renderPreview();
-      this.showToast('Bola 3D kembali ke posisi default awal');
+      this._tweenSceneCamTo(
+        { rotX: def.rotX, rotY: def.rotY, rotZ: def.rotZ },
+        'Bola 3D kembali ke posisi default awal',
+        0.32
+      );
       return true;
     }
     const autoRec = Boolean(this.viewport3D?.autoRecord);
@@ -4306,82 +4372,60 @@ class MotionFlowApp {
       this._camSmoothGoal.z = targetZ;
       this._camSmoothGoal.touchZ = true;
     }
-    if (this._camSmoothRaf) return;
-    const tick = () => {
-      this._camSmoothRaf = 0;
-      const g = this._camSmoothGoal;
-      if (!g || !this.viewport3D?.enabled) {
-        this._camSmoothGoal = null;
-        return;
-      }
-      const inScene = this.viewport3D.viewMode === 'scene';
-      if (inScene !== g.isSceneView) {
-        this._camSmoothGoal = null;
-        return;
-      }
-      const live = inScene
-        ? (this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam()))
-        : this.getEffectiveCamera(this.currentFrame);
 
-      let doneZoom = !g.touchZoom;
-      let doneX = !g.touchX;
-      let doneY = !g.touchY;
-      let doneZ = !g.touchZ;
+    const g = this._camSmoothGoal;
+    const proxy = {
+      logZoom: Math.log(this._safePositiveZoom(cur.zoom || 1)),
+      x: Number(cur.x) || 0,
+      y: Number(cur.y) || 0,
+      z: Number(cur.z) || 0
+    };
+    const toProps = {};
+    if (g.touchZoom) toProps.logZoom = Math.log(this._safePositiveZoom(g.zoom));
+    if (g.touchX) toProps.x = g.x;
+    if (g.touchY) toProps.y = g.y;
+    if (g.touchZ) toProps.z = g.z;
+
+    if (this._camGsapTween) {
+      try { this._camGsapTween.kill(); } catch {}
+      this._camGsapTween = null;
+    }
+
+    const applyStep = (isDone = false) => {
+      const goal = this._camSmoothGoal;
+      if (!goal || !this.viewport3D?.enabled || (this.viewport3D.viewMode === 'scene') !== goal.isSceneView) {
+        this._cancelSmoothCamTween();
+        return;
+      }
       const updates = {};
+      if (goal.touchZoom) updates.zoom = this._roundUnboundedZoom(Math.exp(proxy.logZoom));
+      if (goal.touchX) updates.x = Number(proxy.x.toFixed(1));
+      if (goal.touchY) updates.y = Number(proxy.y.toFixed(1));
+      if (goal.touchZ) updates.z = Number(proxy.z.toFixed(1));
 
-      if (g.touchZoom) {
-        const curZoom = this._safePositiveZoom(live.zoom || 1);
-        const logCur = Math.log(curZoom);
-        const logGoal = Math.log(this._safePositiveZoom(g.zoom));
-        const logDiff = logGoal - logCur;
-        doneZoom = Math.abs(logDiff) < 0.0025;
-        const nextZoom = doneZoom ? g.zoom : Math.exp(logCur + logDiff * 0.34);
-        updates.zoom = this._roundUnboundedZoom(nextZoom);
-      }
-
-      if (g.touchX) {
-        const curX = Number(live.x) || 0;
-        const xDiff = g.x - curX;
-        doneX = Math.abs(xDiff) < 0.35;
-        updates.x = Number((doneX ? g.x : (curX + xDiff * 0.34)).toFixed(1));
-      }
-
-      if (g.touchY) {
-        const curY = Number(live.y) || 0;
-        const yDiff = g.y - curY;
-        doneY = Math.abs(yDiff) < 0.35;
-        updates.y = Number((doneY ? g.y : (curY + yDiff * 0.34)).toFixed(1));
-      }
-
-      if (g.touchZ) {
-        const curZ = Number(live.z) || 0;
-        const zDiff = g.z - curZ;
-        doneZ = Math.abs(zDiff) < 0.35;
-        const nextZ = doneZ ? g.z : (curZ + zDiff * 0.34);
-        updates.z = Number(nextZ.toFixed(1));
-      }
-
-      if (inScene) {
-        if (updates.zoom !== undefined) live.zoom = updates.zoom;
-        if (updates.x !== undefined) live.x = updates.x;
-        if (updates.y !== undefined) live.y = updates.y;
-        if (updates.z !== undefined) live.z = updates.z;
+      if (goal.isSceneView) {
+        const live = this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam());
+        Object.assign(live, updates);
         this.syncViewport3DUI();
         this.renderPreview();
       } else {
         const autoRec = Boolean(this.viewport3D?.autoRecord);
-        const allDone = doneZoom && doneX && doneY && doneZ;
-        const recFlag = autoRec && allDone ? true : (autoRec ? null : false);
+        const recFlag = autoRec && isDone ? true : (autoRec ? null : false);
         this.setCameraProps(updates, false, recFlag);
-        if (autoRec && allDone) this.scheduleAutosave();
-      }
-      if (!doneZoom || !doneX || !doneY || !doneZ) {
-        this._camSmoothRaf = requestAnimationFrame(tick);
-      } else {
-        this._camSmoothGoal = null;
+        if (autoRec && isDone) this.scheduleAutosave();
       }
     };
-    this._camSmoothRaf = requestAnimationFrame(tick);
+
+    this._camGsapTween = GsapMotionEngine.tweenProps(proxy, toProps, {
+      duration: 0.22,
+      ease: 'power2.out',
+      onUpdate: () => applyStep(false),
+      onComplete: () => {
+        applyStep(true);
+        this._camGsapTween = null;
+        this._camSmoothGoal = null;
+      }
+    });
   }
 
   zoomViewport3DSmooth(factor = 1.25) {
@@ -5196,6 +5240,7 @@ class MotionFlowApp {
       targetEl.setAttribute('aria-modal', 'true');
       targetEl.setAttribute('role', 'dialog');
     }
+    GsapMotionEngine.animateUiSheetOpen(targetEl);
   }
 
   canUseTransitions() {
@@ -5941,6 +5986,20 @@ class MotionFlowApp {
     }, layer.name || 'Audio');
   }
 
+  async autoDetectBeatsFirstAvailable(sensitivity = 0.55) {
+    const sel = this.getSelectedLayer();
+    const target = (sel && (sel.type === 'audio' || sel.type === 'video') && sel.mediaId)
+      ? sel
+      : (this.project?.layers || []).find((l) => l.type === 'audio' && l.mediaId)
+        || (this.project?.layers || []).find((l) => l.type === 'video' && l.mediaId);
+    if (!target) {
+      this.showToast('Tambahkan Audio atau Video bersuara ke timeline untuk deteksi beat otomatis');
+      return false;
+    }
+    await this.autoDetectBeatsForLayer(target, sensitivity);
+    return true;
+  }
+
   async populateAutoBeatCaptionsSrt() {
     await this.taskQueue.enqueue('Sinkronisasi Auto Caption', async (report) => {
       const fps = Math.max(1, this.project.fps || 30);
@@ -6309,9 +6368,11 @@ class MotionFlowApp {
         }
       }, { passive: true });
     }
+    const prevModeKey = this._bottomNavModeKey;
     const nextModeKey = layer ? `layer:${layer.type}` : 'root';
-    if (this._bottomNavModeKey) {
-      this._bottomNavScrollByMode.set(this._bottomNavModeKey, container.scrollLeft || 0);
+    const modeChanged = Boolean(prevModeKey && prevModeKey !== nextModeKey);
+    if (prevModeKey) {
+      this._bottomNavScrollByMode.set(prevModeKey, container.scrollLeft || 0);
     }
     const restoreScrollLeft = this._bottomNavScrollByMode.get(nextModeKey) || 0;
     this._bottomNavModeKey = nextModeKey;
@@ -6556,6 +6617,7 @@ class MotionFlowApp {
       container.appendChild(btn);
     });
     container.scrollLeft = restoreScrollLeft;
+    if (modeChanged) GsapMotionEngine.animateUiToolbarSwap(container);
   }
 
   openStabilizerUI(layerId = null) {
@@ -8501,11 +8563,7 @@ class MotionFlowApp {
       // 2-finger Blender Camera Pinch-Zoom & Pan inside preview box (unbounded & depth-scaled)
       if (pointers.size === 2 && this.viewport3D?.enabled) {
         this.renderer?.hide3DOriginAndCamBadges?.();
-        if (this._camSmoothRaf) {
-          cancelAnimationFrame(this._camSmoothRaf);
-          this._camSmoothRaf = 0;
-          this._camSmoothGoal = null;
-        }
+        this._cancelSmoothCamTween();
         const pts = [...pointers.values()];
         const startDist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
         const startMidX = (pts[0].x + pts[1].x) / 2;

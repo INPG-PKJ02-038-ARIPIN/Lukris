@@ -12,6 +12,8 @@ import {
 import { decodeAnimatedGif } from '../utils/gifDecoder.js';
 import { Mat4 } from '../utils/mat4.js';
 import { resolveSurfaceOrientation } from './trackerEngine.js';
+import { SharedThreeWorld } from './threeWorldEngine.js';
+import { GsapMotionEngine } from './gsapEngine.js';
 
 const NOOP_TRANSITION_STATE = {
   dx: 0,
@@ -1376,7 +1378,7 @@ export class RendererEngine {
       } else if (layer.type === 'text' || layer.type === 'shape') {
         let handledCharAtlas = false;
         const hasCropBox = (Number(crop.left) || 0) > 0.001 || (Number(crop.right) || 0) > 0.001 || (Number(crop.top) || 0) > 0.001 || (Number(crop.bottom) || 0) > 0.001;
-        if (layer.type === 'text' && layer.textProps && layer.textAnimUnit === 'char' && maskShaderType === 0 && !hasCropBox && !layer.motionBlur?.enabled) {
+        if (layer.type === 'text' && layer.textProps && GsapMotionEngine.isUnitTextAnimation(layer) && maskShaderType === 0 && !hasCropBox && !layer.motionBlur?.enabled) {
           const pose = computePoseMvpAlpha(subFrame, 1.0);
           const atlasRes = this._buildCharTextNativeAtlas(layer, subFrame, project, viewMat, projMat, isFlat2DPreview, pose, isDirectExport);
           if (atlasRes && atlasRes.particles.length > 0) {
@@ -1397,7 +1399,7 @@ export class RendererEngine {
           texKey = layer.id;
           texW = Math.max(16, drawable.w || layer.width || 256);
           texH = Math.max(16, drawable.h || layer.height || 128);
-          const isCharTextFallback = layer.type === 'text' && layer.textAnimUnit === 'char';
+          const isCharTextFallback = GsapMotionEngine.isUnitTextAnimation(layer);
           this._encodeDrawableForNative(
             texKey,
             drawable.el,
@@ -1834,11 +1836,12 @@ export class RendererEngine {
           staticEligible = false;
           break;
         }
-        if (orig.type === 'text' && orig.textAnim?.type && orig.textAnim.type !== 'none') {
+        if (orig.type === 'text' && ((orig.textAnim?.type && orig.textAnim.type !== 'none') || orig.textAnimUnit === 'wave')) {
           staticEligible = false;
           break;
         }
         const hasKf = Boolean(orig.keyframes && Object.values(orig.keyframes).some((arr) => Array.isArray(arr) && arr.length > 0));
+        const hasBeatSync = Boolean(orig.beatSync?.enabled && (project.beatMarkers?.length || 0) > 0);
         const hasTr = Boolean(
           (orig.transitions?.inType && orig.transitions.inType !== 'none') ||
           (orig.transitions?.outType && orig.transitions.outType !== 'none') ||
@@ -1851,7 +1854,7 @@ export class RendererEngine {
           ensureLayersById().get(orig.parentId)?.keyframes &&
           Object.values(ensureLayersById().get(orig.parentId).keyframes).some((arr) => Array.isArray(arr) && arr.length > 0)
         );
-        if (hasKf || hasTr || hasStab || hasParentKf || activeJunctionMap?.has(orig.id)) {
+        if (hasKf || hasBeatSync || hasTr || hasStab || hasParentKf || activeJunctionMap?.has(orig.id)) {
           staticEligible = false;
           break;
         }
@@ -2313,9 +2316,8 @@ export class RendererEngine {
         return false;
       }
       if (
-        layer.type === 'text' &&
-        layer.textAnimUnit === 'char' &&
-        (KeyframeEngine.hasAnyPresetKeyframes(layer) || (layer.textAnim?.type && layer.textAnim.type !== 'none'))
+        GsapMotionEngine.isUnitTextAnimation(layer) &&
+        (layer.textAnimUnit === 'wave' || KeyframeEngine.hasAnyPresetKeyframes(layer) || (layer.textAnim?.type && layer.textAnim.type !== 'none'))
       ) {
         return false;
       }
@@ -2746,9 +2748,7 @@ export class RendererEngine {
 
   resolveEffectiveTransform(layer, frame, allowPending = false) {
     const isCharPresetActive = Boolean(
-      layer &&
-      layer.type === 'text' &&
-      layer.textAnimUnit === 'char' &&
+      GsapMotionEngine.isUnitTextAnimation(layer) &&
       KeyframeEngine.hasAnyPresetKeyframes(layer)
     );
     const tf = KeyframeEngine.getTransformAtFrame(
@@ -5076,6 +5076,39 @@ export class RendererEngine {
     return this._glyphMeasureCtx;
   }
 
+  _extractTextUnitLayout(lines = []) {
+    const glyphToWord = [];
+    const glyphToLine = [];
+    let wordCounter = -1;
+    let charCount = 0;
+    const lineCount = Math.max(1, lines.length || 1);
+    for (let li = 0; li < lines.length; li++) {
+      const ln = lines[li] || '';
+      let inWord = false;
+      for (let ci = 0; ci < ln.length; ci++) {
+        const ch = ln[ci];
+        if (/\s/.test(ch)) {
+          inWord = false;
+        } else {
+          if (!inWord) {
+            wordCounter++;
+            inWord = true;
+          }
+          charCount++;
+          glyphToWord.push(wordCounter);
+          glyphToLine.push(li);
+        }
+      }
+    }
+    return {
+      charCount,
+      wordCount: Math.max(1, wordCounter + 1),
+      lineCount,
+      glyphToWord,
+      glyphToLine
+    };
+  }
+
   _computeCharTextLayoutAndSprites(
     layer,
     resolvedTp,
@@ -5115,12 +5148,15 @@ export class RendererEngine {
     const sig = `${lines.join('\n')}|${w}|${h}|${fontSpec}|${resolvedTextColor}|${fillOpacity}|${gradOn ? `${gradCol2}@${gradAngle}` : ''}|${align}|${align === 'justify' ? justifyW : 0}|${strokeActive ? 1 : 0}|${strokeW}|${strokeCol}|${strokeOpacity}|${sGradOn ? `${sGradCol2}@${sGradAngle}` : ''}|${shActive ? 1 : 0}|${shBlur}|${shOffX}|${shOffY}|${shCol}|${letterSpacing}|${wordSpacing}|${startY}|${xOffset}|${curveDeg}|${tp.underline ? 1 : 0}`;
 
     let entry = this._charGlyphCache.get(layer.id);
-    if (!entry || entry.sig !== sig) {
+    if (!entry || entry.sig !== sig || !entry.glyphToWord) {
       const mCtx = this._getGlyphMeasureCtx();
       mCtx.save();
       mCtx.font = fontSpec;
       const glyphs = [];
+      const glyphToWord = [];
+      const glyphToLine = [];
       let glyphIdx = 0;
+      let wordCounter = -1;
       if (Math.abs(curveDeg) > 1) {
         const absArc = (Math.min(170, Math.abs(curveDeg)) * Math.PI) / 180;
         const sign = curveDeg >= 0 ? 1 : -1;
@@ -5130,15 +5166,24 @@ export class RendererEngine {
           const lineW = Math.max(20, this._measureLineWithSpacing(mCtx, line, letterSpacing, wordSpacing));
           const radius = Math.max(60, lineW / Math.max(0.08, absArc));
           let adv = -lineW / 2;
+          let inWord = false;
           for (let i = 0; i < line.length; i++) {
             const chStr = line[i];
             const chW = mCtx.measureText(chStr).width;
-            if (!/\s/.test(chStr)) {
+            if (/\s/.test(chStr)) {
+              inWord = false;
+            } else {
+              if (!inWord) {
+                wordCounter++;
+                inWord = true;
+              }
               const midS = adv + chW * 0.5;
               const theta = (midS / radius) * sign;
               const gx = Math.sin(theta) * radius;
               const gy = ly + (radius - Math.cos(theta) * radius) * sign;
-              glyphs.push({ chStr, gx, gy, baseTheta: theta, chW, glyphIdx: glyphIdx++ });
+              glyphs.push({ chStr, gx, gy, baseTheta: theta, chW, glyphIdx: glyphIdx++, wordIdx: wordCounter, lineIdx: li });
+              glyphToWord.push(wordCounter);
+              glyphToLine.push(li);
             }
             adv += chW + (chStr === ' ' ? wordSpacing : 0) + letterSpacing;
           }
@@ -5152,18 +5197,35 @@ export class RendererEngine {
           const line = jInfo.line;
           const lineW = this._measureLineWithSpacing(mCtx, line, letterSpacing, wordSpacing);
           let cursorX = align === 'center' ? xOffset - lineW / 2 : align === 'right' ? xOffset - lineW : xOffset;
+          let inWord = false;
           for (let i = 0; i < line.length; i++) {
             const chStr = line[i];
             const chW = mCtx.measureText(chStr).width;
-            if (!/\s/.test(chStr)) {
-              glyphs.push({ chStr, gx: cursorX + chW * 0.5, gy: ly, baseTheta: 0, chW, glyphIdx: glyphIdx++ });
+            if (/\s/.test(chStr)) {
+              inWord = false;
+            } else {
+              if (!inWord) {
+                wordCounter++;
+                inWord = true;
+              }
+              glyphs.push({ chStr, gx: cursorX + chW * 0.5, gy: ly, baseTheta: 0, chW, glyphIdx: glyphIdx++, wordIdx: wordCounter, lineIdx: li });
+              glyphToWord.push(wordCounter);
+              glyphToLine.push(li);
             }
             cursorX += chW + (chStr === ' ' ? (wordSpacing + jInfo.extraWordGap) : 0) + letterSpacing;
           }
         }
       }
       mCtx.restore();
-      entry = { sig, glyphs, spriteMap: null };
+      entry = {
+        sig,
+        glyphs,
+        wordCount: Math.max(1, wordCounter + 1),
+        lineCount: Math.max(1, lines.length),
+        glyphToWord,
+        glyphToLine,
+        spriteMap: null
+      };
       this._charGlyphCache.set(layer.id, entry);
     }
 
@@ -5250,7 +5312,7 @@ export class RendererEngine {
   }
 
   _buildCharTextNativeAtlas(layer, frame, project, viewMat, projMat, isFlat2DPreview, pose, isDirectExport = false) {
-    if (!layer || layer.type !== 'text' || !layer.textProps || layer.textAnimUnit !== 'char') return null;
+    if (!layer || layer.type !== 'text' || !layer.textProps || !GsapMotionEngine.isUnitTextAnimation(layer)) return null;
     const baseTp = layer.textProps;
     const ts = KeyframeEngine.resolveTextStyleAtFrame(layer, frame);
     const animColor = ts ? ts.color : null;
@@ -5305,15 +5367,9 @@ export class RendererEngine {
     if (needsSplitPasses) return null;
 
     const lines = this._formatRichTextLines(baseTp);
-    let totalVisibleGlyphs = 0;
-    for (let li = 0; li < lines.length; li++) {
-      const ln = lines[li];
-      for (let ci = 0; ci < ln.length; ci++) {
-        if (!/\s/.test(ln[ci])) totalVisibleGlyphs++;
-      }
-    }
-    if (totalVisibleGlyphs === 0) return null;
-    const charAnim = KeyframeEngine.getTextCharAnimationState(layer, frame, totalVisibleGlyphs);
+    const unitLayout = this._extractTextUnitLayout(lines);
+    if (unitLayout.charCount === 0) return null;
+    const charAnim = KeyframeEngine.getTextCharAnimationState(layer, frame, unitLayout, project?.fps || 30);
     if (!charAnim?.active || !charAnim?.isAnimating) return null;
 
     const fontSize = resolvedTp.fontSize || 64;
@@ -5504,14 +5560,10 @@ export class RendererEngine {
     let charAnim = null;
     if (layer.type === 'text' && layer.textProps) {
       lines = this._formatRichTextLines(layer.textProps);
-      for (let li = 0; li < lines.length; li++) {
-        const ln = lines[li];
-        for (let ci = 0; ci < ln.length; ci++) {
-          if (!/\s/.test(ln[ci])) totalVisibleGlyphs++;
-        }
-      }
-      if (layer.textAnimUnit === 'char' && totalVisibleGlyphs > 0) {
-        charAnim = KeyframeEngine.getTextCharAnimationState(layer, frame, totalVisibleGlyphs);
+      const unitLayout = this._extractTextUnitLayout(lines);
+      totalVisibleGlyphs = unitLayout.charCount;
+      if (GsapMotionEngine.isUnitTextAnimation(layer) && totalVisibleGlyphs > 0) {
+        charAnim = KeyframeEngine.getTextCharAnimationState(layer, frame, unitLayout, this._activeProjectRef?.fps || 30);
       }
     }
     const charAnimActive = Boolean(charAnim?.active && charAnim?.isAnimating);
@@ -5550,7 +5602,7 @@ export class RendererEngine {
       key += `|sp:${sp.shapeType || ''}|${sp.fillColor || ''}|${sp.strokeColor || ''}|${sp.strokeWidth || 0}|${sp.cornerRadius || 0}`;
     }
     key += charAnimActive
-      ? `|ca:${charSubFrame}|${layer.presetInId || ''}|${layer.presetOutId || ''}|${layer.presetComboId || ''}|${layer.presetInDurFrames || 0}|${layer.presetOutDurFrames || 0}|${layer.presetComboDurFrames || 0}|${charEaseSig}`
+      ? `|ca:${charSubFrame}|${layer.textAnimUnit || 'sentence'}|${layer.presetInId || ''}|${layer.presetOutId || ''}|${layer.presetComboId || ''}|${layer.presetInDurFrames || 0}|${layer.presetOutDurFrames || 0}|${layer.presetComboDurFrames || 0}|${charEaseSig}`
       : '|static';
     const cached = this.rasterCache.get(layer.id);
     if (cached && cached.key === key) return cached.canvas;
@@ -6138,9 +6190,9 @@ export class RendererEngine {
       ctx.fillRect(0, 0, c.width, c.height);
       ctx.strokeStyle = '#f59e0b';
       ctx.lineWidth = 4;
-      ctx.setLineDash([10, 6]);
+      ctx.setLineDash?.([10, 6]);
       ctx.strokeRect(8, 8, c.width - 16, c.height - 16);
-      ctx.setLineDash([]);
+      ctx.setLineDash?.([]);
       ctx.fillStyle = '#fbbf24';
       ctx.font = 'bold 20px sans-serif';
       ctx.textAlign = 'center';
@@ -6832,102 +6884,121 @@ export class RendererEngine {
     }
 
     const tr = layer.transitions;
-    if (!tr) return out;
-    const len = Math.max(1, layer.endFrame - layer.startFrame);
-    const apply = (type, eased, raw, isOut) => {
-      switch (type) {
-        case 'crossfade':
-          out.alphaMul *= eased;
-          break;
-        case 'fadeBlack':
-          out.alphaMul *= Math.min(1, eased * 1.15);
-          out.brightDelta -= (1 - eased) * 1.1;
-          break;
-        case 'mixBlur':
-          out.alphaMul *= eased;
-          out.blurDelta += (1 - eased) * 5.0;
-          break;
-        case 'flashWhite':
-          out.alphaMul *= Math.min(1, 0.25 + eased * 0.75);
-          out.brightDelta += (1 - eased) * 1.85;
-          break;
-        case 'glitchCut':
-          out.dx += Math.sin(raw * 34) * (1 - eased) * projectWidth * 0.08;
-          out.dy += Math.cos(raw * 27) * (1 - eased) * projectHeight * 0.04;
-          out.alphaMul *= Math.min(1, 0.35 + eased * 0.65);
-          break;
-        case 'wipeRight':
-          out.wipeType = 1;
-          out.wipeProgress = Math.min(out.wipeProgress, eased);
-          break;
-        case 'wipeLeft':
-          out.wipeType = 2;
-          out.wipeProgress = Math.min(out.wipeProgress, eased);
-          break;
-        case 'wipeUp':
-          out.wipeType = 3;
-          out.wipeProgress = Math.min(out.wipeProgress, eased);
-          break;
-        case 'wipeDown':
-          out.wipeType = 4;
-          out.wipeProgress = Math.min(out.wipeProgress, eased);
-          break;
-        case 'circleIris':
-          out.wipeType = 5;
-          out.wipeProgress = Math.min(out.wipeProgress, eased);
-          break;
-        case 'slideLeft':
-          out.dx += isOut ? -(1 - eased) * projectWidth * 0.92 : (1 - eased) * projectWidth * 0.92;
-          out.alphaMul *= Math.min(1, raw * 3.0);
-          break;
-        case 'slideRight':
-          out.dx += isOut ? (1 - eased) * projectWidth * 0.92 : -(1 - eased) * projectWidth * 0.92;
-          out.alphaMul *= Math.min(1, raw * 3.0);
-          break;
-        case 'slideUp':
-          out.dy += isOut ? -(1 - eased) * projectHeight * 0.92 : (1 - eased) * projectHeight * 0.92;
-          out.alphaMul *= Math.min(1, raw * 3.0);
-          break;
-        case 'slideDown':
-          out.dy += isOut ? (1 - eased) * projectHeight * 0.92 : -(1 - eased) * projectHeight * 0.92;
-          out.alphaMul *= Math.min(1, raw * 3.0);
-          break;
-        case 'zoomIn':
-          out.scaleMul *= isOut ? (1 + (1 - eased) * 1.15) : (0.28 + 0.72 * eased);
-          out.alphaMul *= eased;
-          break;
-        case 'zoomOut':
-          out.scaleMul *= isOut ? (0.28 + 0.72 * eased) : (1 + (1 - eased) * 1.15);
-          out.alphaMul *= eased;
-          break;
-        case 'spinIn':
-          out.rotDelta += isOut ? -(1 - eased) * 180 : (1 - eased) * 180;
-          out.scaleMul *= 0.42 + 0.58 * eased;
-          out.alphaMul *= eased;
-          break;
-        default:
-          break;
-      }
-    };
+    if (tr) {
+      const len = Math.max(1, layer.endFrame - layer.startFrame);
+      const apply = (type, eased, raw, isOut) => {
+        switch (type) {
+          case 'crossfade':
+            out.alphaMul *= eased;
+            break;
+          case 'fadeBlack':
+            out.alphaMul *= Math.min(1, eased * 1.15);
+            out.brightDelta -= (1 - eased) * 1.1;
+            break;
+          case 'mixBlur':
+            out.alphaMul *= eased;
+            out.blurDelta += (1 - eased) * 5.0;
+            break;
+          case 'flashWhite':
+            out.alphaMul *= Math.min(1, 0.25 + eased * 0.75);
+            out.brightDelta += (1 - eased) * 1.85;
+            break;
+          case 'glitchCut':
+            out.dx += Math.sin(raw * 34) * (1 - eased) * projectWidth * 0.08;
+            out.dy += Math.cos(raw * 27) * (1 - eased) * projectHeight * 0.04;
+            out.alphaMul *= Math.min(1, 0.35 + eased * 0.65);
+            break;
+          case 'wipeRight':
+            out.wipeType = 1;
+            out.wipeProgress = Math.min(out.wipeProgress, eased);
+            break;
+          case 'wipeLeft':
+            out.wipeType = 2;
+            out.wipeProgress = Math.min(out.wipeProgress, eased);
+            break;
+          case 'wipeUp':
+            out.wipeType = 3;
+            out.wipeProgress = Math.min(out.wipeProgress, eased);
+            break;
+          case 'wipeDown':
+            out.wipeType = 4;
+            out.wipeProgress = Math.min(out.wipeProgress, eased);
+            break;
+          case 'circleIris':
+            out.wipeType = 5;
+            out.wipeProgress = Math.min(out.wipeProgress, eased);
+            break;
+          case 'slideLeft':
+            out.dx += isOut ? -(1 - eased) * projectWidth * 0.92 : (1 - eased) * projectWidth * 0.92;
+            out.alphaMul *= Math.min(1, raw * 3.0);
+            break;
+          case 'slideRight':
+            out.dx += isOut ? (1 - eased) * projectWidth * 0.92 : -(1 - eased) * projectWidth * 0.92;
+            out.alphaMul *= Math.min(1, raw * 3.0);
+            break;
+          case 'slideUp':
+            out.dy += isOut ? -(1 - eased) * projectHeight * 0.92 : (1 - eased) * projectHeight * 0.92;
+            out.alphaMul *= Math.min(1, raw * 3.0);
+            break;
+          case 'slideDown':
+            out.dy += isOut ? (1 - eased) * projectHeight * 0.92 : -(1 - eased) * projectHeight * 0.92;
+            out.alphaMul *= Math.min(1, raw * 3.0);
+            break;
+          case 'zoomIn':
+            out.scaleMul *= isOut ? (1 + (1 - eased) * 1.15) : (0.28 + 0.72 * eased);
+            out.alphaMul *= eased;
+            break;
+          case 'zoomOut':
+            out.scaleMul *= isOut ? (0.28 + 0.72 * eased) : (1 + (1 - eased) * 1.15);
+            out.alphaMul *= eased;
+            break;
+          case 'spinIn':
+            out.rotDelta += isOut ? -(1 - eased) * 180 : (1 - eased) * 180;
+            out.scaleMul *= 0.42 + 0.58 * eased;
+            out.alphaMul *= eased;
+            break;
+          default:
+            break;
+        }
+      };
 
-    const skipInForJunction = juncInfo && juncInfo.role === 'right';
-    const skipOutForJunction = juncInfo && juncInfo.role === 'left';
-    if (!skipInForJunction && tr.inType && tr.inType !== 'none') {
-      const inDur = Math.max(1, Math.min(len * 0.5, Number(tr.inFrames) || 15));
-      if (frame < layer.startFrame + inDur) {
-        const raw = Math.max(0, Math.min(1, (frame - layer.startFrame) / inDur));
-        const eased = 1 - Math.pow(1 - raw, 3);
-        apply(tr.inType, eased, raw, false);
+      const skipInForJunction = juncInfo && juncInfo.role === 'right';
+      const skipOutForJunction = juncInfo && juncInfo.role === 'left';
+      if (!skipInForJunction && tr.inType && tr.inType !== 'none') {
+        const inDur = Math.max(1, Math.min(len * 0.5, Number(tr.inFrames) || 15));
+        if (frame < layer.startFrame + inDur) {
+          const raw = Math.max(0, Math.min(1, (frame - layer.startFrame) / inDur));
+          const eased = 1 - Math.pow(1 - raw, 3);
+          apply(tr.inType, eased, raw, false);
+        }
+      }
+      if (!skipOutForJunction && tr.outType && tr.outType !== 'none') {
+        const outDur = Math.max(1, Math.min(len * 0.5, Number(tr.outFrames) || 15));
+        if (frame > layer.endFrame - outDur) {
+          const raw = Math.max(0, Math.min(1, (layer.endFrame - frame) / outDur));
+          const eased = 1 - Math.pow(1 - raw, 3);
+          apply(tr.outType, eased, raw, true);
+        }
       }
     }
-    if (!skipOutForJunction && tr.outType && tr.outType !== 'none') {
-      const outDur = Math.max(1, Math.min(len * 0.5, Number(tr.outFrames) || 15));
-      if (frame > layer.endFrame - outDur) {
-        const raw = Math.max(0, Math.min(1, (layer.endFrame - frame) / outDur));
-        const eased = 1 - Math.pow(1 - raw, 3);
-        apply(tr.outType, eased, raw, true);
+
+    // GSAP Beat Sync Impulse (scales, bounces, swings, or flashes layer on project beatMarkers)
+    if (layer?.beatSync?.enabled && Array.isArray(activeProject?.beatMarkers) && activeProject.beatMarkers.length > 0) {
+      const beatImpulse = GsapMotionEngine.evaluateBeatSyncAtFrame(
+        layer,
+        frame,
+        activeProject.beatMarkers,
+        activeProject.fps || 30
+      );
+      if (beatImpulse?.active) {
+        out.scaleMul *= beatImpulse.scaleMul;
+        out.dx += beatImpulse.dx;
+        out.dy += beatImpulse.dy;
+        out.rotDelta += beatImpulse.rotDelta;
+        out.brightDelta += beatImpulse.brightDelta;
       }
     }
+
     return out;
   }
 
@@ -8264,44 +8335,9 @@ export class RendererEngine {
   }
 
   computeCameraMatrices(project, frame, flat2D = false, allowPending = true) {
-    const fovRad = (45 * Math.PI) / 180;
-    const aspect = project.width / Math.max(1, project.height);
-    const camDist = (project.height / 2) / Math.tan(fovRad / 2);
     const cam = this.resolveEffectiveCamera(project, frame, flat2D, allowPending);
-    const effZoom = Math.max(MIN_UNBOUNDED_ZOOM, cam.zoom || 1);
     const isSceneView = !flat2D && cam.enabled && allowPending && Boolean(this.viewport3D?.enabled) && this.viewport3D?.viewMode === 'scene';
-    const eyeDist = isSceneView ? (camDist / effZoom) : camDist;
-    const farPlane = Math.max(
-      eyeDist * 30,
-      (camDist * 80) / Math.min(1, effZoom),
-      (camDist + Math.abs(cam.z || 0)) * 20 + 60000,
-      180000
-    );
-    const nearPlane = isSceneView
-      ? Math.max(8, Math.min(camDist, eyeDist) * 0.025)
-      : Math.max(12, camDist * 0.035);
-    const projMat = flat2D
-      ? Mat4.ortho(-project.width / 2, project.width / 2, -project.height / 2, project.height / 2, -5000, 5000)
-      : Mat4.perspective(fovRad, aspect, nearPlane, farPlane);
-    if (!flat2D && cam.enabled && !isSceneView && Math.abs(effZoom - 1) > 1e-6) {
-      projMat[0] *= effZoom;
-      projMat[5] *= effZoom;
-    }
-
-    let viewMat = Mat4.identity();
-    if (!flat2D) {
-      viewMat = Mat4.translate(viewMat, 0, 0, -eyeDist);
-    }
-    if (cam.enabled) {
-      if (flat2D && Math.abs(effZoom - 1) > 1e-6) {
-        viewMat = Mat4.scale(viewMat, effZoom, effZoom, 1);
-      }
-      viewMat = Mat4.rotateZ(viewMat, (-cam.rotZ * Math.PI) / 180);
-      viewMat = Mat4.rotateX(viewMat, (cam.rotX * Math.PI) / 180);
-      viewMat = Mat4.rotateY(viewMat, (cam.rotY * Math.PI) / 180);
-      viewMat = Mat4.translate(viewMat, -cam.x, cam.y, -cam.z);
-    }
-    return { fovRad, camDist, eyeDist, nearPlane, isSceneView, projMat, viewMat, pvMat: Mat4.multiply(projMat, viewMat), cam };
+    return SharedThreeWorld.computeCameraMatrices(project, cam, flat2D, isSceneView);
   }
 
   projectMatPoint(mvp, x, y, z, ow, oh) {
@@ -8430,6 +8466,16 @@ export class RendererEngine {
     const isSceneView = this.viewport3D?.viewMode === 'scene';
     const axisLock = this.viewport3D?.axisLock || 'free';
     const segEpsW = Math.max(12, (mats.nearPlane || 16) * 0.85);
+    const rcPose = isSceneView ? this.resolveRenderCameraPose(project, frame, true) : null;
+    const threeRendered = SharedThreeWorld.renderSceneWorldToOverlay(
+      octx,
+      project,
+      mats,
+      rcPose,
+      ow,
+      oh,
+      isSceneView
+    );
 
     octx.save();
     octx.lineCap = 'round';
@@ -8446,29 +8492,38 @@ export class RendererEngine {
       octx.stroke();
     };
 
-    // Minor fine grid octave (fades smoothly)
-    if (fineFade > 0.04) {
-      const fineCells = halfCells * 2;
-      for (let i = -fineCells; i <= fineCells; i++) {
-        if (i % 2 === 0) continue; // Coarse pass handles even lines
-        const gx = centerX + i * stepFine;
-        const gz = centerZ + i * stepFine;
-        if (Math.abs(gx) < 0.5 || Math.abs(gz) < 0.5) continue;
-        const edgeFade = Math.max(0.14, 1 - (Math.abs(i) / (fineCells + 1)) * 0.74);
-        const alpha = (0.14 * fineFade * edgeFade).toFixed(3);
-        drawGridLine(gx, minZ, gx, maxZ, `rgba(148, 163, 184, ${alpha})`, 1);
-        drawGridLine(minX, gz, maxX, gz, `rgba(148, 163, 184, ${alpha})`, 1);
+    if (!threeRendered) {
+      // Minor fine grid octave (fades smoothly)
+      if (fineFade > 0.04) {
+        const fineCells = halfCells * 2;
+        for (let i = -fineCells; i <= fineCells; i++) {
+          if (i % 2 === 0) continue; // Coarse pass handles even lines
+          const gx = centerX + i * stepFine;
+          const gz = centerZ + i * stepFine;
+          const edgeFade = Math.max(0.14, 1 - (Math.abs(i) / (fineCells + 1)) * 0.74);
+          const alpha = (0.14 * fineFade * edgeFade).toFixed(3);
+          if (Math.abs(gx) >= 0.5) drawGridLine(gx, minZ, gx, maxZ, `rgba(148, 163, 184, ${alpha})`, 1);
+          if (Math.abs(gz) >= 0.5) drawGridLine(minX, gz, maxX, gz, `rgba(148, 163, 184, ${alpha})`, 1);
+        }
       }
-    }
 
-    // Major coarse grid octave across entire floor (neutral lines without red/blue axes)
-    for (let i = -halfCells; i <= halfCells; i++) {
-      const gx = centerX + i * stepCoarse;
-      const gz = centerZ + i * stepCoarse;
-      const edgeFade = Math.max(0.20, 1 - (Math.abs(i) / (halfCells + 1)) * 0.65);
-      const alpha = (0.22 * edgeFade).toFixed(3);
-      drawGridLine(gx, minZ, gx, maxZ, `rgba(148, 163, 184, ${alpha})`, 1);
-      drawGridLine(minX, gz, maxX, gz, `rgba(148, 163, 184, ${alpha})`, 1);
+      // Major coarse grid octave across floor
+      for (let i = -halfCells; i <= halfCells; i++) {
+        const gx = centerX + i * stepCoarse;
+        const gz = centerZ + i * stepCoarse;
+        const edgeFade = Math.max(0.20, 1 - (Math.abs(i) / (halfCells + 1)) * 0.65);
+        const alpha = (0.22 * edgeFade).toFixed(3);
+        if (Math.abs(gx) >= 0.5) drawGridLine(gx, minZ, gx, maxZ, `rgba(148, 163, 184, ${alpha})`, 1);
+        if (Math.abs(gz) >= 0.5) drawGridLine(minX, gz, maxX, gz, `rgba(148, 163, 184, ${alpha})`, 1);
+      }
+
+      // Fixed world-anchored Red X (z=0) & Blue Z (x=0) floor axes
+      const axMinX = Math.min(minX, -halfSpan);
+      const axMaxX = Math.max(maxX, halfSpan);
+      const axMinZ = Math.min(minZ, -halfSpan);
+      const axMaxZ = Math.max(maxZ, halfSpan);
+      drawGridLine(axMinX, 0, axMaxX, 0, 'rgba(255, 82, 82, 0.88)', 1.75);
+      drawGridLine(0, axMinZ, 0, axMaxZ, 'rgba(79, 139, 255, 0.88)', 1.75);
     }
 
     const pFloorAnchor = this.projectMatPoint(pvMat, 0, floorY, 0, ow, oh);
@@ -8530,15 +8585,12 @@ export class RendererEngine {
       }
     }
 
-    // In Blender Scene Orbit mode, draw a rigid solid/shaded 3D Render Camera (Body Box + Solid 3D EVF + Lens Hood + Coated Front Glass + Frustum)
+    // In Blender Scene Orbit mode, Three.js draws hardware Z-buffered Render Cam when WebGL is active,
+    // or fallback 2D backface-culled Render Cam geometry when headless/fallback. Still track hit bounds!
     if (isSceneView) {
-      const rc = this.resolveRenderCameraPose(project, frame, true);
+      const rc = rcPose || this.resolveRenderCameraPose(project, frame, true);
       const invZoom = 1 / Math.max(MIN_UNBOUNDED_ZOOM, rc.zoom || 1);
-      let rcWorld = Mat4.identity();
-      rcWorld = Mat4.translate(rcWorld, rc.x || 0, -(rc.y || 0), rc.z || 0);
-      rcWorld = Mat4.rotateY(rcWorld, (-(rc.rotY || 0) * Math.PI) / 180);
-      rcWorld = Mat4.rotateX(rcWorld, (-(rc.rotX || 0) * Math.PI) / 180);
-      rcWorld = Mat4.rotateZ(rcWorld, ((rc.rotZ || 0) * Math.PI) / 180);
+      const rcWorld = SharedThreeWorld.buildRenderCamWorldMatrix(rc);
 
       const mvpFrustum = Mat4.multiply(pvMat, rcWorld);
       const rcEyeMat = Mat4.multiply(viewMat, rcWorld);
@@ -8585,158 +8637,157 @@ export class RendererEngine {
       const et2 = [ u * 0.12, bh + u * 0.22, zFront + u * 0.52];
       const et3 = [-u * 0.12, bh + u * 0.22, zFront + u * 0.52];
 
-      // Vertex order strictly guarantees (v1 - v0) x (v2 - v0) points OUTWARD in local right-handed coords (+X right, +Y up, +Z back)
-      const rawFaces = [
-        // Camera Body Box (solid opaque)
-        { verts: [b4, b7, b6, b5], fill: 'rgba(30, 41, 59, 0.99)', stroke: 'rgba(255, 193, 7, 0.94)', tag: 'back' },
-        { verts: [b0, b1, b2, b3], fill: 'rgba(38, 50, 70, 0.99)', stroke: 'rgba(255, 193, 7, 0.94)' },
-        { verts: [b4, b0, b3, b7], fill: 'rgba(51, 65, 85, 0.99)', stroke: 'rgba(255, 193, 7, 0.88)' },
-        { verts: [b1, b5, b6, b2], fill: 'rgba(71, 85, 105, 0.99)', stroke: 'rgba(255, 193, 7, 0.88)' },
-        { verts: [b0, b4, b5, b1], fill: 'rgba(100, 116, 139, 0.99)', stroke: 'rgba(255, 193, 7, 0.94)' },
-        { verts: [b3, b2, b6, b7], fill: 'rgba(15, 23, 42, 0.99)', stroke: 'rgba(255, 193, 7, 0.84)' },
-        // Solid 3D EVF Viewfinder Prism
-        { verts: [et0, et3, et2, et1], fill: 'rgba(251, 191, 36, 0.96)', stroke: 'rgba(255, 237, 160, 0.98)' },
-        { verts: [et0, et1, eb1, eb0], fill: 'rgba(245, 158, 11, 0.96)', stroke: 'rgba(255, 224, 130, 0.95)' },
-        { verts: [et3, eb3, eb2, et2], fill: 'rgba(180, 83, 9, 0.96)', stroke: 'rgba(255, 193, 7, 0.92)' },
-        { verts: [et3, et0, eb0, eb3], fill: 'rgba(217, 119, 6, 0.96)', stroke: 'rgba(255, 213, 79, 0.92)' },
-        { verts: [et1, et2, eb2, eb1], fill: 'rgba(245, 158, 11, 0.96)', stroke: 'rgba(255, 224, 130, 0.95)' },
-        // 4-sided Lens Hood & Solid Coated Front Glass
-        { verts: [m0, m1, p1, p0], fill: 'rgba(55, 65, 81, 0.97)', stroke: 'rgba(255, 193, 7, 0.96)' },
-        { verts: [m1, m2, p2, p1], fill: 'rgba(42, 52, 68, 0.97)', stroke: 'rgba(255, 193, 7, 0.92)' },
-        { verts: [m2, m3, p3, p2], fill: 'rgba(17, 24, 39, 0.97)', stroke: 'rgba(255, 193, 7, 0.88)' },
-        { verts: [m3, m0, p0, p3], fill: 'rgba(30, 41, 59, 0.97)', stroke: 'rgba(255, 193, 7, 0.92)' },
-        { verts: [p0, p1, p2, p3], fill: 'rgba(15, 23, 42, 0.90)', stroke: 'rgba(255, 193, 7, 0.96)', tag: 'frontLens' }
-      ];
-
-      // Eye-space backface culling + unclipped eye-space distance sort so Render Cam stays rock-solid from all 360° angles
       const clipEpsW = Math.max(12, (mats.nearPlane || 16) * 0.9);
-      const sortedFaces = [];
-      for (const f of rawFaces) {
-        const eVerts = f.verts.map(xformEye);
-        const e0 = eVerts[0];
-        const e1 = eVerts[1];
-        const e2 = eVerts[2];
-        const u1 = [e1[0] - e0[0], e1[1] - e0[1], e1[2] - e0[2]];
-        const u2 = [e2[0] - e0[0], e2[1] - e0[1], e2[2] - e0[2]];
-        const nx = u1[1] * u2[2] - u1[2] * u2[1];
-        const ny = u1[2] * u2[0] - u1[0] * u2[2];
-        const nz = u1[0] * u2[1] - u1[1] * u2[0];
-        let cx = 0, cy = 0, cz = 0;
-        for (let vi = 0; vi < eVerts.length; vi++) {
-          cx += eVerts[vi][0];
-          cy += eVerts[vi][1];
-          cz += eVerts[vi][2];
-        }
-        cx /= eVerts.length;
-        cy /= eVerts.length;
-        cz /= eVerts.length;
-        // Backface cull: outward normal must point toward eye origin (dot(normal, centroid) < 0)
-        if (nx * cx + ny * cy + nz * cz >= 0) continue;
+      if (!threeRendered) {
+        // Vertex order strictly guarantees (v1 - v0) x (v2 - v0) points OUTWARD in local right-handed coords (+X right, +Y up, +Z back)
+        const rawFaces = [
+          // Camera Body Box (solid opaque)
+          { verts: [b4, b7, b6, b5], fill: 'rgba(30, 41, 59, 0.99)', stroke: 'rgba(255, 193, 7, 0.94)', tag: 'back' },
+          { verts: [b0, b1, b2, b3], fill: 'rgba(38, 50, 70, 0.99)', stroke: 'rgba(255, 193, 7, 0.94)' },
+          { verts: [b4, b0, b3, b7], fill: 'rgba(51, 65, 85, 0.99)', stroke: 'rgba(255, 193, 7, 0.88)' },
+          { verts: [b1, b5, b6, b2], fill: 'rgba(71, 85, 105, 0.99)', stroke: 'rgba(255, 193, 7, 0.88)' },
+          { verts: [b0, b4, b5, b1], fill: 'rgba(100, 116, 139, 0.99)', stroke: 'rgba(255, 193, 7, 0.94)' },
+          { verts: [b3, b2, b6, b7], fill: 'rgba(15, 23, 42, 0.99)', stroke: 'rgba(255, 193, 7, 0.84)' },
+          // Solid 3D EVF Viewfinder Prism
+          { verts: [et0, et3, et2, et1], fill: 'rgba(251, 191, 36, 0.96)', stroke: 'rgba(255, 237, 160, 0.98)' },
+          { verts: [et0, et1, eb1, eb0], fill: 'rgba(245, 158, 11, 0.96)', stroke: 'rgba(255, 224, 130, 0.95)' },
+          { verts: [et3, eb3, eb2, et2], fill: 'rgba(180, 83, 9, 0.96)', stroke: 'rgba(255, 193, 7, 0.92)' },
+          { verts: [et3, et0, eb0, eb3], fill: 'rgba(217, 119, 6, 0.96)', stroke: 'rgba(255, 213, 79, 0.92)' },
+          { verts: [et1, et2, eb2, eb1], fill: 'rgba(245, 158, 11, 0.96)', stroke: 'rgba(255, 224, 130, 0.95)' },
+          // 4-sided Lens Hood & Solid Coated Front Glass
+          { verts: [m0, m1, p1, p0], fill: 'rgba(55, 65, 81, 0.97)', stroke: 'rgba(255, 193, 7, 0.96)' },
+          { verts: [m1, m2, p2, p1], fill: 'rgba(42, 52, 68, 0.97)', stroke: 'rgba(255, 193, 7, 0.92)' },
+          { verts: [m2, m3, p3, p2], fill: 'rgba(17, 24, 39, 0.97)', stroke: 'rgba(255, 193, 7, 0.88)' },
+          { verts: [m3, m0, p0, p3], fill: 'rgba(30, 41, 59, 0.97)', stroke: 'rgba(255, 193, 7, 0.92)' },
+          { verts: [p0, p1, p2, p3], fill: 'rgba(15, 23, 42, 0.90)', stroke: 'rgba(255, 193, 7, 0.96)', tag: 'frontLens' }
+        ];
 
-        const pts = this._projectClippedPolygon(mvpFrustum, f.verts, ow, oh, clipEpsW);
-        if (!pts) continue;
-        const distSq = cx * cx + cy * cy + cz * cz;
-        sortedFaces.push({ ...f, pts, distSq });
-      }
-      sortedFaces.sort((a, b) => b.distSq - a.distSq);
+        const sortedFaces = [];
+        for (const f of rawFaces) {
+          const eVerts = f.verts.map(xformEye);
+          const e0 = eVerts[0];
+          const e1 = eVerts[1];
+          const e2 = eVerts[2];
+          const u1 = [e1[0] - e0[0], e1[1] - e0[1], e1[2] - e0[2]];
+          const u2 = [e2[0] - e0[0], e2[1] - e0[1], e2[2] - e0[2]];
+          const nx = u1[1] * u2[2] - u1[2] * u2[1];
+          const ny = u1[2] * u2[0] - u1[0] * u2[2];
+          const nz = u1[0] * u2[1] - u1[1] * u2[0];
+          let cx = 0, cy = 0, cz = 0;
+          for (let vi = 0; vi < eVerts.length; vi++) {
+            cx += eVerts[vi][0];
+            cy += eVerts[vi][1];
+            cz += eVerts[vi][2];
+          }
+          cx /= eVerts.length;
+          cy /= eVerts.length;
+          cz /= eVerts.length;
+          if (nx * cx + ny * cy + nz * cz >= 0) continue;
 
-      // Draw extended forward sight frustum frame & dashed pyramid rays first
-      const frCorners = [
-        [-hwFr, hhFr, camDist - depth],
-        [hwFr, hhFr, camDist - depth],
-        [hwFr, -hhFr, camDist - depth],
-        [-hwFr, -hhFr, camDist - depth]
-      ];
-      octx.strokeStyle = 'rgba(255, 193, 7, 0.72)';
-      octx.lineWidth = 1.5;
-      for (let i = 0; i < 4; i++) {
-        const a = frCorners[i];
-        const b = frCorners[(i + 1) % 4];
-        const seg = this.projectClippedSegment(mvpFrustum, a[0], a[1], a[2], b[0], b[1], b[2], ow, oh, clipEpsW);
-        if (seg) {
-          octx.beginPath();
-          octx.moveTo(seg.x0, seg.y0);
-          octx.lineTo(seg.x1, seg.y1);
-          octx.stroke();
+          const pts = this._projectClippedPolygon(mvpFrustum, f.verts, ow, oh, clipEpsW);
+          if (!pts) continue;
+          const distSq = cx * cx + cy * cy + cz * cz;
+          sortedFaces.push({ ...f, pts, distSq });
         }
-      }
-      octx.save();
-      octx.setLineDash([4, 3]);
-      octx.strokeStyle = 'rgba(255, 193, 7, 0.52)';
-      octx.lineWidth = 1.25;
-      const lensPts = [p0, p1, p2, p3];
-      for (let i = 0; i < 4; i++) {
-        const seg = this.projectClippedSegment(
-          mvpFrustum,
-          lensPts[i][0], lensPts[i][1], lensPts[i][2],
-          frCorners[i][0], frCorners[i][1], frCorners[i][2],
-          ow, oh,
-          clipEpsW
-        );
-        if (seg) {
-          octx.beginPath();
-          octx.moveTo(seg.x0, seg.y0);
-          octx.lineTo(seg.x1, seg.y1);
-          octx.stroke();
-        }
-      }
-      octx.restore();
+        sortedFaces.sort((a, b) => b.distSq - a.distSq);
 
-      // Render rigid solid shaded 3D Render Cam body + EVF + lens hood back-to-front
-      for (const face of sortedFaces) {
-        octx.fillStyle = face.fill;
-        octx.strokeStyle = face.stroke;
-        octx.lineWidth = 1.4;
-        octx.beginPath();
-        octx.moveTo(face.pts[0].x, face.pts[0].y);
-        for (let i = 1; i < face.pts.length; i++) {
-          octx.lineTo(face.pts[i].x, face.pts[i].y);
-        }
-        octx.closePath();
-        octx.fill();
-        octx.stroke();
-
-        // Rear LCD monitor & red REC tally light on rear plate so viewing behind camera looks crisp
-        if (face.tag === 'back') {
-          const lcdVerts = [
-            [-bw * 0.62, bh * 0.42, zBack + 1],
-            [bw * 0.42, bh * 0.42, zBack + 1],
-            [bw * 0.42, -bh * 0.52, zBack + 1],
-            [-bw * 0.62, -bh * 0.52, zBack + 1]
-          ];
-          const lcdPts = this._projectClippedPolygon(mvpFrustum, lcdVerts, ow, oh, clipEpsW);
-          if (lcdPts) {
-            octx.fillStyle = 'rgba(14, 116, 144, 0.65)';
-            octx.strokeStyle = 'rgba(125, 211, 252, 0.80)';
-            octx.lineWidth = 1;
+        // Draw extended forward sight frustum frame & dashed pyramid rays first
+        const frCorners = [
+          [-hwFr, hhFr, camDist - depth],
+          [hwFr, hhFr, camDist - depth],
+          [hwFr, -hhFr, camDist - depth],
+          [-hwFr, -hhFr, camDist - depth]
+        ];
+        octx.strokeStyle = 'rgba(255, 193, 7, 0.72)';
+        octx.lineWidth = 1.5;
+        for (let i = 0; i < 4; i++) {
+          const a = frCorners[i];
+          const b = frCorners[(i + 1) % 4];
+          const seg = this.projectClippedSegment(mvpFrustum, a[0], a[1], a[2], b[0], b[1], b[2], ow, oh, clipEpsW);
+          if (seg) {
             octx.beginPath();
-            octx.moveTo(lcdPts[0].x, lcdPts[0].y);
-            for (let j = 1; j < lcdPts.length; j++) octx.lineTo(lcdPts[j].x, lcdPts[j].y);
-            octx.closePath();
-            octx.fill();
+            octx.moveTo(seg.x0, seg.y0);
+            octx.lineTo(seg.x1, seg.y1);
             octx.stroke();
           }
-          const recDot = this.projectMatPoint(mvpFrustum, bw * 0.68, bh * 0.58, zBack + 1, ow, oh);
-          if (recDot && recDot.w >= clipEpsW) {
-            octx.fillStyle = '#EF4444';
+        }
+        octx.save();
+        octx.setLineDash([4, 3]);
+        octx.strokeStyle = 'rgba(255, 193, 7, 0.52)';
+        octx.lineWidth = 1.25;
+        const lensPts = [p0, p1, p2, p3];
+        for (let i = 0; i < 4; i++) {
+          const seg = this.projectClippedSegment(
+            mvpFrustum,
+            lensPts[i][0], lensPts[i][1], lensPts[i][2],
+            frCorners[i][0], frCorners[i][1], frCorners[i][2],
+            ow, oh,
+            clipEpsW
+          );
+          if (seg) {
             octx.beginPath();
-            octx.arc(recDot.x, recDot.y, 3.2, 0, Math.PI * 2);
-            octx.fill();
-          }
-        } else if (face.tag === 'frontLens') {
-          const pGlassC = this.projectMatPoint(mvpFrustum, 0, 0, zPrism - 1, ow, oh);
-          const pGlassR = this.projectMatPoint(mvpFrustum, pw * 0.42, 0, zPrism - 1, ow, oh);
-          if (pGlassC && pGlassR && pGlassC.w >= clipEpsW && pGlassR.w >= clipEpsW) {
-            const gr = Math.max(2, Math.min(48, Math.hypot(pGlassR.x - pGlassC.x, pGlassR.y - pGlassC.y)));
-            octx.save();
-            octx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
-            octx.fillStyle = 'rgba(14, 116, 144, 0.45)';
-            octx.lineWidth = 1.25;
-            octx.beginPath();
-            octx.arc(pGlassC.x, pGlassC.y, gr, 0, Math.PI * 2);
-            octx.fill();
+            octx.moveTo(seg.x0, seg.y0);
+            octx.lineTo(seg.x1, seg.y1);
             octx.stroke();
-            octx.restore();
+          }
+        }
+        octx.restore();
+
+        // Render rigid solid shaded 3D Render Cam body + EVF + lens hood back-to-front
+        for (const face of sortedFaces) {
+          octx.fillStyle = face.fill;
+          octx.strokeStyle = face.stroke;
+          octx.lineWidth = 1.4;
+          octx.beginPath();
+          octx.moveTo(face.pts[0].x, face.pts[0].y);
+          for (let i = 1; i < face.pts.length; i++) {
+            octx.lineTo(face.pts[i].x, face.pts[i].y);
+          }
+          octx.closePath();
+          octx.fill();
+          octx.stroke();
+
+          if (face.tag === 'back') {
+            const lcdVerts = [
+              [-bw * 0.62, bh * 0.42, zBack + 1],
+              [bw * 0.42, bh * 0.42, zBack + 1],
+              [bw * 0.42, -bh * 0.52, zBack + 1],
+              [-bw * 0.62, -bh * 0.52, zBack + 1]
+            ];
+            const lcdPts = this._projectClippedPolygon(mvpFrustum, lcdVerts, ow, oh, clipEpsW);
+            if (lcdPts) {
+              octx.fillStyle = 'rgba(14, 116, 144, 0.65)';
+              octx.strokeStyle = 'rgba(125, 211, 252, 0.80)';
+              octx.lineWidth = 1;
+              octx.beginPath();
+              octx.moveTo(lcdPts[0].x, lcdPts[0].y);
+              for (let j = 1; j < lcdPts.length; j++) octx.lineTo(lcdPts[j].x, lcdPts[j].y);
+              octx.closePath();
+              octx.fill();
+              octx.stroke();
+            }
+            const recDot = this.projectMatPoint(mvpFrustum, bw * 0.68, bh * 0.58, zBack + 1, ow, oh);
+            if (recDot && recDot.w >= clipEpsW) {
+              octx.fillStyle = '#EF4444';
+              octx.beginPath();
+              octx.arc(recDot.x, recDot.y, 3.2, 0, Math.PI * 2);
+              octx.fill();
+            }
+          } else if (face.tag === 'frontLens') {
+            const pGlassC = this.projectMatPoint(mvpFrustum, 0, 0, zPrism - 1, ow, oh);
+            const pGlassR = this.projectMatPoint(mvpFrustum, pw * 0.42, 0, zPrism - 1, ow, oh);
+            if (pGlassC && pGlassR && pGlassC.w >= clipEpsW && pGlassR.w >= clipEpsW) {
+              const gr = Math.max(2, Math.min(48, Math.hypot(pGlassR.x - pGlassC.x, pGlassR.y - pGlassC.y)));
+              octx.save();
+              octx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
+              octx.fillStyle = 'rgba(14, 116, 144, 0.45)';
+              octx.lineWidth = 1.25;
+              octx.beginPath();
+              octx.arc(pGlassC.x, pGlassC.y, gr, 0, Math.PI * 2);
+              octx.fill();
+              octx.stroke();
+              octx.restore();
+            }
           }
         }
       }

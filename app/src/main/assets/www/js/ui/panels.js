@@ -1,4 +1,5 @@
 import { ANIMATABLE_PROPS, ANIMATION_PRESETS, CUBIC_BEZIER_PRESETS, EASING_TYPES, KeyframeEngine } from '../engine/keyframeEngine.js';
+import { GsapMotionEngine } from '../engine/gsapEngine.js';
 import {
   ANIMATION_CATALOG,
   AUTO_EDIT_TEMPLATES,
@@ -1565,17 +1566,48 @@ export class PanelsUI {
       layer.presetComboId ? { cat: 'combo', label: `Combo: ${ANIMATION_CATALOG.find((x) => x.id === layer.presetComboId)?.label || layer.presetComboId}` } : null
     ].filter(Boolean) : [];
     const copiedGroup = this.app.timelineView?.copiedKfGroup;
+    const TEXT_UNIT_OPTIONS = [
+      { id: 'sentence', label: '1 Kalimat', short: '1 Kalimat', icon: 'bi-text-paragraph' },
+      { id: 'char', label: 'Per Huruf', short: '1 Huruf', icon: 'bi-type' },
+      { id: 'word', label: 'Per Kata', short: '1 Kata', icon: 'bi-fonts' },
+      { id: 'line', label: 'Per Baris', short: '1 Baris', icon: 'bi-text-left' },
+      { id: 'wave', label: 'Gelombang', short: 'Gelombang', icon: 'bi-water' }
+    ];
+    const normalizeTextUnit = (u) => (TEXT_UNIT_OPTIONS.some((o) => o.id === u) ? u : 'sentence');
+    const getUnitMeta = (u) => TEXT_UNIT_OPTIONS.find((o) => o.id === u) || TEXT_UNIT_OPTIONS[0];
+    const currentLayerTextUnit = normalizeTextUnit(layer?.textAnimUnit);
     if (!this.textAnimUnitByPreset) this.textAnimUnitByPreset = {};
     const getTileTextUnit = (presetId) => {
       if (!isTextLayer) return 'sentence';
-      if (this.textAnimUnitByPreset[presetId]) return this.textAnimUnitByPreset[presetId];
-      return layer?.textAnimUnit === 'char' ? 'char' : 'sentence';
+      if (this.textAnimUnitByPreset[presetId]) return normalizeTextUnit(this.textAnimUnitByPreset[presetId]);
+      return currentLayerTextUnit;
     };
-    const renderTextChipInnerHtml = (animItem, unit) => (
-      unit === 'char'
-        ? `<div class="mf-anim-text-chip is-char-mode" style="color:#ffffff;">${['T', 'e', 'k', 's'].map((ch, idx) => `<span class="mf-anim-char ${animItem.animClass}" style="animation-delay:${(idx * 0.09).toFixed(2)}s;">${ch}</span>`).join('')}</div>`
-        : `<div class="mf-anim-text-chip ${animItem.animClass}" style="color:#ffffff;">Teks</div>`
-    );
+    const renderTextChipInnerHtml = (animItem, unit) => {
+      if (unit === 'char') {
+        return `<div class="mf-anim-text-chip is-char-mode" style="color:#ffffff;">${['T', 'e', 'k', 's'].map((ch, idx) => `<span class="mf-anim-char ${animItem.animClass}" style="animation-delay:${(idx * 0.09).toFixed(2)}s;">${ch}</span>`).join('')}</div>`;
+      }
+      if (unit === 'wave') {
+        return `<div class="mf-anim-text-chip is-char-mode" style="color:#38bdf8;">${['G', 'e', 'l', 'o', 'm'].map((ch, idx) => `<span class="mf-anim-char mf-anim-float-bob" style="animation-delay:${(idx * 0.11).toFixed(2)}s;">${ch}</span>`).join('')}</div>`;
+      }
+      if (unit === 'word') {
+        return `<div class="mf-anim-text-chip is-char-mode" style="color:#ffffff;gap:4px;font-size:0.78rem;">${['Kata', 'Satu'].map((w, idx) => `<span class="mf-anim-char ${animItem.animClass}" style="animation-delay:${(idx * 0.16).toFixed(2)}s;">${w}</span>`).join('')}</div>`;
+      }
+      if (unit === 'line') {
+        return `<div class="mf-anim-text-chip is-char-mode flex-column" style="color:#ffffff;gap:1px;font-size:0.68rem;">${['Baris 1', 'Baris 2'].map((ln, idx) => `<span class="mf-anim-char ${animItem.animClass}" style="animation-delay:${(idx * 0.18).toFixed(2)}s;">${ln}</span>`).join('')}</div>`;
+      }
+      return `<div class="mf-anim-text-chip ${animItem.animClass}" style="color:#ffffff;">Teks</div>`;
+    };
+
+    const beatCount = Array.isArray(this.app.project?.beatMarkers) ? this.app.project.beatMarkers.length : 0;
+    const bs = layer?.beatSync || { enabled: false, mode: 'pulse', intensity: 0.75, decayFrames: 10, triggerEvery: 1 };
+    const beatSyncModes = [
+      { id: 'pulse', label: 'Pulse' },
+      { id: 'bounceY', label: 'Pantul Y' },
+      { id: 'swing', label: 'Ayun' },
+      { id: 'flash', label: 'Kilau' },
+      { id: 'zoomKick', label: 'Zoom' },
+      { id: 'combo', label: 'Combo' }
+    ];
 
     this.setBodyHtmlPreservingScroll(body, `
       <div class="mf-anim-browser-wrap mb-2">
@@ -1613,10 +1645,21 @@ export class PanelsUI {
           </div>
         ` : ''}
 
+        ${isTextLayer ? `
+          <div class="d-flex flex-wrap align-items-center gap-1 mb-2 px-2 py-1 rounded-2 bg-dark border border-secondary-subtle" data-text-unit-bar="1">
+            <span class="small text-secondary me-1" style="font-size:0.66rem;">Unit Teks:</span>
+            ${TEXT_UNIT_OPTIONS.map((uo) => `
+              <button type="button" class="btn btn-xs ${currentLayerTextUnit === uo.id ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'} py-0 px-2" data-set-text-unit="${uo.id}" title="${uo.label}">
+                <i class="bi ${uo.icon} me-1"></i>${uo.label}
+              </button>
+            `).join('')}
+          </div>
+        ` : ''}
+
         <div class="small text-secondary mb-2" style="font-size:0.7rem;">
           <i class="bi ${isTextLayer ? 'bi-type text-primary' : 'bi-play-circle text-info'} me-1"></i>${
             isTextLayer
-              ? `<strong>Animation</strong> — khusus teks &amp; tipografi. Tap untuk <strong>preview</strong>, pilih <strong>1 Kalimat / 1 Huruf</strong>, tekan <strong class="text-info">+</strong> untuk menerapkan ke <strong>${this.esc(layer.name)}</strong>.`
+              ? `<strong>Animation</strong> — pilih mode <strong>1 Kalimat / Per Huruf / Per Kata / Per Baris / Gelombang</strong>, tap kartu untuk preview, lalu <strong class="text-info">+</strong> ke <strong>${this.esc(layer.name)}</strong>.`
               : isMediaLayer
                 ? `<strong>Animation</strong> — menganimasikan item <strong>${this.esc(layer.name)}</strong> sendiri. Tap untuk <strong>preview</strong>, tekan <strong class="text-info">+</strong> untuk menerapkan.`
                 : canApplyToLayer
@@ -1636,7 +1679,9 @@ export class PanelsUI {
           ` : ''}
           ${animItems.map((a) => {
             const tileUnit = getTileTextUnit(a.id);
-            const animCatLabel = a.target === 'text' ? 'Teks' : (a.cat === 'in' ? 'In' : a.cat === 'out' ? 'Out' : 'Combo');
+            const unitMeta = getUnitMeta(tileUnit);
+            const animCatLabel = a.multiStage ? 'Multi-Tahap' : (a.target === 'text' ? 'Teks' : (a.cat === 'in' ? 'In' : a.cat === 'out' ? 'Out' : 'Combo'));
+            const multiBadge = a.multiStage ? '<span class="badge bg-info text-dark position-absolute top-0 start-0 m-1" style="font-size:0.46rem;z-index:6;">GSAP Multi</span>' : '';
             return `
             <div role="button" tabindex="0" class="mf-preview-tile has-add-btn ${isPresetActive(a.id) ? 'active' : ''} ${previewAnimSpec?.presetId === a.id ? 'is-previewing' : ''}" data-anim-preview="${a.id}" aria-label="Preview ${a.label}">
               <div class="mf-tile-stage ${isTextLayer ? 'mf-anim-text-stage' : ''}">
@@ -1644,10 +1689,10 @@ export class PanelsUI {
                   ? renderTextChipInnerHtml(a, tileUnit)
                   : `<div class="mf-anim-clip-chip ${a.animClass}" style="background:linear-gradient(135deg, ${a.color}, #2563eb);"><i class="bi bi-image-fill"></i></div>`
                 }
-                ${this._renderTileOverlaysHtml('animation', a.id, { isPro: a.isPro })}
+                ${this._renderTileOverlaysHtml('animation', a.id, { isPro: a.isPro, bottomBadgeHtml: multiBadge })}
                 ${isTextLayer ? `
-                  <button type="button" class="mf-anim-unit-toggle ${tileUnit === 'char' ? 'is-char' : ''}" data-anim-unit-toggle="${a.id}" title="Mode teks: ${tileUnit === 'char' ? 'Per 1 Huruf' : 'Per 1 Kalimat'}" aria-label="Toggle 1 Kalimat atau 1 Huruf untuk ${a.label}">
-                    ${tileUnit === 'char' ? '1 Huruf' : '1 Kalimat'}
+                  <button type="button" class="mf-anim-unit-toggle ${tileUnit !== 'sentence' ? 'is-char' : ''}" data-anim-unit-toggle="${a.id}" title="Mode teks: ${unitMeta.label}" aria-label="Ganti mode unit teks untuk ${a.label}">
+                    ${unitMeta.short}
                   </button>
                 ` : ''}
                 <button type="button" class="mf-tile-add-btn" data-preset="${a.id}" title="Apply ${a.label}" aria-label="Apply ${a.label}">
@@ -1689,6 +1734,61 @@ export class PanelsUI {
             <span class="small text-secondary" style="font-size:0.62rem;">Maks ${(maxTabDur / fps).toFixed(1)}s</span>
           </div>
         </div>
+
+        ${canApplyToLayer ? `
+          <div id="beatSyncCard" class="p-2 rounded-2 bg-dark border ${bs.enabled ? 'border-warning-subtle' : 'border-secondary-subtle'} mt-2">
+            <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-1">
+              <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" id="chkBeatSyncEnabled" ${bs.enabled ? 'checked' : ''} />
+                <label class="form-check-label small fw-semibold text-warning" for="chkBeatSyncEnabled">
+                  <i class="bi bi-music-note-beamed me-1"></i>Beat Sync (GSAP)
+                </label>
+              </div>
+              <div class="d-flex align-items-center gap-1">
+                <span class="badge text-bg-dark border border-warning-subtle" style="font-size:0.62rem;">${beatCount} beat</span>
+                <button type="button" id="btnBeatSyncAutoDetect" class="btn btn-xs btn-outline-warning py-0 px-2" title="Deteksi ketukan dari audio timeline secara otomatis">
+                  <i class="bi bi-activity me-1"></i>${beatCount > 0 ? 'Deteksi Ulang' : 'Deteksi Beat Audio'}
+                </button>
+              </div>
+            </div>
+            <div class="small text-secondary mb-2" style="font-size:0.66rem;">
+              ${beatCount > 0
+                ? 'Skala, posisi, ayunan, atau kilau klip otomatis memantul mengikuti ketukan musik.'
+                : 'Belum ada marker beat — tekan <strong>Deteksi Beat Audio</strong> atau tombol <strong>Beat</strong> di toolbar.'}
+            </div>
+            ${bs.enabled ? `
+              <div class="d-flex flex-wrap gap-1 mb-2">
+                ${beatSyncModes.map((m) => `
+                  <button type="button" class="btn btn-xs ${(bs.mode || 'pulse') === m.id ? 'btn-warning text-dark fw-semibold' : 'btn-outline-secondary'} py-0 px-2" data-beatsync-mode="${m.id}">${m.label}</button>
+                `).join('')}
+              </div>
+              <div class="row g-2 align-items-center">
+                <div class="col-6">
+                  <div class="d-flex justify-content-between small text-secondary" style="font-size:0.65rem;">
+                    <span>Intensitas</span>
+                    <span id="lblBeatSyncInt">${Math.round((bs.intensity ?? 0.75) * 100)}%</span>
+                  </div>
+                  <input id="rngBeatSyncInt" type="range" class="form-range" min="0.15" max="2.0" step="0.05" value="${bs.intensity ?? 0.75}" />
+                </div>
+                <div class="col-6">
+                  <div class="d-flex justify-content-between small text-secondary" style="font-size:0.65rem;">
+                    <span>Redaman</span>
+                    <span id="lblBeatSyncDecay">${bs.decayFrames ?? 10}f</span>
+                  </div>
+                  <input id="rngBeatSyncDecay" type="range" class="form-range" min="3" max="28" step="1" value="${bs.decayFrames ?? 10}" />
+                </div>
+              </div>
+              <div class="d-flex align-items-center justify-content-between gap-1 mt-1">
+                <span class="small text-secondary" style="font-size:0.65rem;">Pemicu Ketukan:</span>
+                <div class="btn-group btn-group-xs">
+                  ${[1, 2, 4].map((stepN) => `
+                    <button type="button" class="btn btn-xs ${(bs.triggerEvery || 1) === stepN ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'}" data-beatsync-every="${stepN}">Tiap ${stepN} Beat</button>
+                  `).join('')}
+                </div>
+              </div>
+            ` : ''}
+          </div>
+        ` : ''}
       </div>
 
       ${layer ? `
@@ -2280,13 +2380,126 @@ export class PanelsUI {
       this._activeCurveCommitFn = null;
     }
 
+    body.querySelectorAll('[data-set-text-unit]').forEach((unitBtn) => {
+      unitBtn.onclick = () => {
+        if (!isTextLayer) return;
+        GsapMotionEngine.pulseUiControl(unitBtn);
+        const nextUnit = normalizeTextUnit(unitBtn.dataset.setTextUnit);
+        const unitMeta = getUnitMeta(nextUnit);
+        for (const a of animItems) {
+          this.textAnimUnitByPreset[a.id] = nextUnit;
+        }
+        this.app.mutateProject(() => {
+          layer.textAnimUnit = nextUnit;
+        }, { preserveTemplatePreview: true });
+        const curCat = KeyframeEngine.hasAnyPresetKeyframes(layer)
+          ? (layer.presetInId ? 'in' : (layer.presetOutId ? 'out' : 'combo'))
+          : 'combo';
+        if (KeyframeEngine.hasAnyPresetKeyframes(layer) || nextUnit === 'wave') {
+          this.app.startTemplateLivePreview({
+            kind: 'layerAnimation',
+            category: curCat,
+            layerId: layer.id,
+            durationFrames: nextUnit === 'wave' ? 60 : (Number(body.querySelector('#presetDurFrames')?.value) || effectiveDur || 24)
+          });
+        }
+        this.renderKeyframesPanel();
+        this.app.showToast(`Mode teks: ${unitMeta.label}`);
+      };
+    });
+
+    if (canApplyToLayer) {
+      const ensureBeatSyncObj = () => {
+        if (!layer.beatSync || typeof layer.beatSync !== 'object') {
+          layer.beatSync = { enabled: false, mode: 'pulse', intensity: 0.75, decayFrames: 10, triggerEvery: 1 };
+        }
+        return layer.beatSync;
+      };
+      body.querySelector('#chkBeatSyncEnabled')?.addEventListener('change', (e) => {
+        const nextEnabled = Boolean(e.target.checked);
+        this.app.mutateProject(() => {
+          const curBs = ensureBeatSyncObj();
+          curBs.enabled = nextEnabled;
+        });
+        this.renderKeyframesPanel();
+        if (nextEnabled && (!this.app.project?.beatMarkers || this.app.project.beatMarkers.length === 0)) {
+          this.app.showToast('Beat Sync aktif — ketuk Deteksi Beat Audio untuk hasil musik');
+        } else {
+          this.app.showToast(nextEnabled ? 'Beat Sync GSAP diaktifkan' : 'Beat Sync dimatikan');
+        }
+      });
+      body.querySelector('#btnBeatSyncAutoDetect')?.addEventListener('click', async () => {
+        if (typeof this.app.autoDetectBeatsFirstAvailable === 'function') {
+          await this.app.autoDetectBeatsFirstAvailable(this.beatSensitivity || 0.55);
+          if (!layer.beatSync?.enabled) {
+            this.app.mutateProject(() => {
+              const curBs = ensureBeatSyncObj();
+              curBs.enabled = true;
+            });
+          }
+          this.renderKeyframesPanel();
+        }
+      });
+      body.querySelectorAll('[data-beatsync-mode]').forEach((modeBtn) => {
+        modeBtn.onclick = () => {
+          GsapMotionEngine.pulseUiControl(modeBtn);
+          const nextMode = modeBtn.dataset.beatsyncMode;
+          this.app.mutateProject(() => {
+            const curBs = ensureBeatSyncObj();
+            curBs.enabled = true;
+            curBs.mode = nextMode;
+          });
+          this.renderKeyframesPanel();
+        };
+      });
+      body.querySelectorAll('[data-beatsync-every]').forEach((evBtn) => {
+        evBtn.onclick = () => {
+          GsapMotionEngine.pulseUiControl(evBtn);
+          const stepN = Math.max(1, Number(evBtn.dataset.beatsyncEvery) || 1);
+          this.app.mutateProject(() => {
+            const curBs = ensureBeatSyncObj();
+            curBs.triggerEvery = stepN;
+          });
+          this.renderKeyframesPanel();
+        };
+      });
+      let beatSliderUndo = false;
+      const bindBeatSlider = (sel, lblSel, propName, fmtFn) => {
+        const inp = body.querySelector(sel);
+        if (!inp) return;
+        inp.addEventListener('input', (e) => {
+          if (!beatSliderUndo) {
+            beatSliderUndo = true;
+            this.app.pushUndo();
+          }
+          const curBs = ensureBeatSyncObj();
+          curBs[propName] = Number(e.target.value);
+          const lbl = body.querySelector(lblSel);
+          if (lbl) lbl.textContent = fmtFn(curBs[propName]);
+          this.app.renderer?.invalidateNativeStaticScene?.();
+          this.app.renderer?.invalidateNativeBakedChunk?.();
+          if (this.app) this.app._lastNativeSceneJsonSent = '';
+          this.app.renderPreview();
+        });
+        inp.addEventListener('change', () => {
+          beatSliderUndo = false;
+          this.app.onTimelineMutated();
+        });
+      };
+      bindBeatSlider('#rngBeatSyncInt', '#lblBeatSyncInt', 'intensity', (v) => `${Math.round(v * 100)}%`);
+      bindBeatSlider('#rngBeatSyncDecay', '#lblBeatSyncDecay', 'decayFrames', (v) => `${Math.round(v)}f`);
+    }
+
     body.querySelectorAll('[data-anim-unit-toggle]').forEach((toggleBtn) => {
       toggleBtn.onclick = (e) => {
         e.stopPropagation();
         if (!isTextLayer) return;
+        GsapMotionEngine.pulseUiControl(toggleBtn);
         const pid = toggleBtn.dataset.animUnitToggle;
+        const unitOrder = ['sentence', 'char', 'word', 'line', 'wave'];
         const prevUnit = getTileTextUnit(pid);
-        const nextUnit = prevUnit === 'char' ? 'sentence' : 'char';
+        const nextUnit = unitOrder[(unitOrder.indexOf(prevUnit) + 1) % unitOrder.length];
+        const nextMeta = getUnitMeta(nextUnit);
         this.textAnimUnitByPreset[pid] = nextUnit;
 
         const isLayerUsingPreset = Boolean(
@@ -2294,7 +2507,7 @@ export class PanelsUI {
         );
         const durF = Number(body.querySelector('#presetDurFrames')?.value) || effectiveDur || 24;
 
-        if (isLayerUsingPreset) {
+        if (isLayerUsingPreset || nextUnit === 'wave') {
           this.app.mutateProject(() => {
             layer.textAnimUnit = nextUnit;
           }, { preserveTemplatePreview: true });
@@ -2303,13 +2516,13 @@ export class PanelsUI {
             kind: 'layerAnimation',
             category: cat !== 'none' ? cat : this.activeAnimTab,
             layerId: layer.id,
-            durationFrames: durF
+            durationFrames: nextUnit === 'wave' ? Math.max(45, durF) : durF
           });
           this.renderKeyframesPanel();
         } else {
-          toggleBtn.classList.toggle('is-char', nextUnit === 'char');
-          toggleBtn.textContent = nextUnit === 'char' ? '1 Huruf' : '1 Kalimat';
-          toggleBtn.title = `Mode teks: ${nextUnit === 'char' ? 'Per 1 Huruf' : 'Per 1 Kalimat'}`;
+          toggleBtn.classList.toggle('is-char', nextUnit !== 'sentence');
+          toggleBtn.textContent = nextMeta.short;
+          toggleBtn.title = `Mode teks: ${nextMeta.label}`;
           const tile = toggleBtn.closest('[data-anim-preview]');
           const animItem = animItems.find((x) => x.id === pid);
           const stage = tile?.querySelector('.mf-tile-stage');
@@ -2333,7 +2546,7 @@ export class PanelsUI {
             textAnimUnit: nextUnit
           });
         }
-        this.app.showToast(`Mode teks: ${nextUnit === 'char' ? 'Per 1 Huruf' : 'Per 1 Kalimat'}`);
+        this.app.showToast(`Mode teks: ${nextMeta.label}`);
       };
     });
 

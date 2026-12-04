@@ -1,4 +1,5 @@
 import { applyEasing, lerp, lerpColorHex, normalizeHexColor, parseColorHexAndAlpha, hexToRgbaCss, uid } from '../utils/math.js';
+import { GsapMotionEngine } from './gsapEngine.js';
 
 export const COLOR_KEYFRAME_PROPS = new Set([
   'color',
@@ -225,6 +226,9 @@ export const ANIMATION_PRESETS = [
   { id: 'textWiggle', cat: 'combo', target: 'text', label: 'Getar Teks', icon: 'bi-vibrate' },
   { id: 'textFloatBob', cat: 'combo', target: 'text', label: 'Melayang', icon: 'bi-wind' },
   { id: 'textFlipCard3D', cat: 'combo', target: 'text', label: 'Ayun 3D', icon: 'bi-badge-3d' },
+  { id: 'textSeqHeadlineDrop', cat: 'in', target: 'text', label: 'Headline Multi', icon: 'bi-layers-half', multiStage: true },
+  { id: 'textSeqPopFlipOut', cat: 'out', target: 'text', label: 'Pop Lipat Out', icon: 'bi-layers-half', multiStage: true },
+  { id: 'textSeqCinemaReveal', cat: 'combo', target: 'text', label: 'Sinema Multi', icon: 'bi-layers-half', multiStage: true },
   { id: 'fadeIn', cat: 'in', label: 'Fade In', icon: 'bi-brightness-high' },
   { id: 'fadeOut', cat: 'out', label: 'Fade Out', icon: 'bi-brightness-low' },
   { id: 'slideInLeft', cat: 'in', label: 'Slide In Left', icon: 'bi-box-arrow-in-right' },
@@ -250,6 +254,9 @@ export const ANIMATION_PRESETS = [
   { id: 'swingIn', cat: 'in', label: 'Ayun Masuk', icon: 'bi-stopwatch' },
   { id: 'swingOut', cat: 'out', label: 'Ayun Keluar', icon: 'bi-stopwatch' },
   { id: 'popUp', cat: 'in', label: 'Pop Up', icon: 'bi-stars' },
+  { id: 'seqDramaticStage', cat: 'in', label: 'Masuk Beruntun', icon: 'bi-layers-half', multiStage: true },
+  { id: 'seqSlidePopLock', cat: 'in', label: 'Geser & Kunci', icon: 'bi-layers-half', multiStage: true },
+  { id: 'seqWhipBounceOut', cat: 'out', label: 'Keluar Beruntun', icon: 'bi-layers-half', multiStage: true },
   { id: 'rotate360', cat: 'combo', label: 'Rotate 360°', icon: 'bi-arrow-repeat' },
   { id: 'bounce', cat: 'combo', label: 'Bounce Pop', icon: 'bi-activity' },
   { id: 'shake', cat: 'combo', label: 'Shake', icon: 'bi-vibrate' },
@@ -258,7 +265,8 @@ export const ANIMATION_PRESETS = [
   { id: 'kenBurnsZoom', cat: 'combo', label: 'Ken Burns', icon: 'bi-arrows-angle-expand' },
   { id: 'swayFloat', cat: 'combo', label: 'Goyang Halus', icon: 'bi-wind' },
   { id: 'bounceFallLoop', cat: 'combo', label: 'Lompat Beat', icon: 'bi-music-note-beamed' },
-  { id: 'float3D', cat: 'combo', label: '3D Float', icon: 'bi-badge-3d' }
+  { id: 'float3D', cat: 'combo', label: '3D Float', icon: 'bi-badge-3d' },
+  { id: 'seqHeroShowcase', cat: 'combo', label: 'Showcase Multi', icon: 'bi-layers-half', multiStage: true }
 ];
 
 export const KeyframeEngine = {
@@ -776,93 +784,11 @@ export const KeyframeEngine = {
     if (isColorKeyframeProp(prop)) {
       return this.getColorAtFrame(target, frame, typeof fallbackValue === 'string' ? fallbackValue : '#ffffff', prop);
     }
-    const rawList = target?.keyframes?.[prop];
-    if (!rawList || rawList.length === 0) {
-      return fallbackValue;
-    }
-    let list = rawList;
-    if (opts?.excludePresetTags && opts.excludePresetTags.length > 0) {
-      list = rawList.filter((k) => !opts.excludePresetTags.includes(k.presetTag));
-      if (list.length === 0) return fallbackValue;
-    } else if (opts?.onlyPresetTag) {
-      list = rawList.filter((k) => k.presetTag === opts.onlyPresetTag);
-      if (list.length === 0) return fallbackValue;
-    }
-    if (list.length === 1 || frame <= list[0].frame) {
-      return list[0].value;
-    }
-    const last = list[list.length - 1];
-    if (frame >= last.frame) {
-      return last.value;
-    }
-    for (let i = 0; i < list.length - 1; i++) {
-      const a = list[i];
-      const b = list[i + 1];
-      if (frame >= a.frame && frame <= b.frame) {
-        const span = b.frame - a.frame;
-        if (span <= 0 || frame === b.frame) return b.value;
-        const easingMode = a.easing || 'linear';
-        if (easingMode === 'hold') {
-          return a.value;
-        }
-        const rawT = (frame - a.frame) / span;
-        if (easingMode === 'smooth') {
-          if (list.length === 2) {
-            return lerp(a.value, b.value, applyEasing(rawT, 'easeInOut'));
-          }
-          const km1 = i > 0 ? list[i - 1] : a;
-          const kp1 = i + 2 < list.length ? list[i + 2] : b;
-          const slope0 = i > 0
-            ? (b.value - km1.value) / Math.max(1e-4, b.frame - km1.frame)
-            : (b.value - a.value) / span;
-          const slope1 = i + 2 < list.length
-            ? (kp1.value - a.value) / Math.max(1e-4, kp1.frame - a.frame)
-            : (b.value - a.value) / span;
-          const m0 = slope0 * span;
-          const m1 = slope1 * span;
-          const u = rawT;
-          const u2 = u * u;
-          const u3 = u2 * u;
-          const h00 = 2 * u3 - 3 * u2 + 1;
-          const h10 = u3 - 2 * u2 + u;
-          const h01 = -2 * u3 + 3 * u2;
-          const h11 = u3 - u2;
-          const res = h00 * a.value + h10 * m0 + h01 * b.value + h11 * m1;
-          return Number.isFinite(res) ? res : fallbackValue;
-        }
-        const easedT = applyEasing(rawT, easingMode, a.bezier || [0.42, 0, 0.58, 1]);
-        const res = lerp(a.value, b.value, easedT);
-        return Number.isFinite(res) ? res : fallbackValue;
-      }
-    }
-    return fallbackValue;
+    return GsapMotionEngine.evaluateTrackAtFrame(target, prop, frame, fallbackValue, opts);
   },
 
   getColorAtFrame(target, frame, fallbackHex = '#ffffff', prop = 'color') {
-    const safeFallback = normalizeHexColor(fallbackHex, '#ffffff');
-    const list = target?.keyframes?.[prop];
-    if (!list || list.length === 0) return safeFallback;
-    if (list.length === 1 || frame <= list[0].frame) {
-      return normalizeHexColor(String(list[0].value), safeFallback);
-    }
-    const last = list[list.length - 1];
-    if (frame >= last.frame) {
-      return normalizeHexColor(String(last.value), safeFallback);
-    }
-    for (let i = 0; i < list.length - 1; i++) {
-      const a = list[i];
-      const b = list[i + 1];
-      if (frame >= a.frame && frame <= b.frame) {
-        const span = b.frame - a.frame;
-        if (span <= 0 || frame === b.frame) return normalizeHexColor(String(b.value), safeFallback);
-        if (a.easing === 'hold') return normalizeHexColor(String(a.value), safeFallback);
-        const rawT = (frame - a.frame) / span;
-        const mode = a.easing === 'smooth' ? 'easeInOut' : (a.easing || 'linear');
-        const easedT = applyEasing(rawT, mode, a.bezier || [0.42, 0, 0.58, 1]);
-        return lerpColorHex(String(a.value), String(b.value), easedT);
-      }
-    }
-    return safeFallback;
+    return GsapMotionEngine.evaluateColorAtFrame(target, frame, fallbackHex, prop);
   },
 
   moveAllKeyframesAtFrame(layer, oldFrame, newFrame) {
@@ -1032,6 +958,7 @@ export const KeyframeEngine = {
       textDropBounce: 'textFadeDown',
       textFlipUp3D: 'textFlipDown3D',
       textElasticPop: 'textZoomBurstOut',
+      textSeqHeadlineDrop: 'textSeqPopFlipOut',
       fadeIn: 'fadeOut',
       slideInLeft: 'slideOutLeft',
       slideInRight: 'slideOutRight',
@@ -1045,7 +972,9 @@ export const KeyframeEngine = {
       spinIn: 'spinOut',
       tilt3DIn: 'tilt3DOut',
       swingIn: 'swingOut',
-      popUp: 'zoomOut'
+      popUp: 'zoomOut',
+      seqDramaticStage: 'seqWhipBounceOut',
+      seqSlidePopLock: 'seqWhipBounceOut'
     };
     if (inPresetId && map[inPresetId]) {
       return map[inPresetId];
@@ -1053,161 +982,14 @@ export const KeyframeEngine = {
     return layerType === 'text' ? 'textFadeDown' : 'fadeOut';
   },
 
-  getTextCharAnimationState(layer, frame, charCount = 1) {
-    if (!layer || layer.type !== 'text' || layer.textAnimUnit !== 'char' || !layer.keyframes) {
-      return null;
-    }
-    const base = layer.transform || {};
-    const animProps = ['x', 'y', 'scaleX', 'scaleY', 'rotation', 'rotX', 'rotY', 'opacity'];
-    const categories = [];
-
-    for (const cat of ['in', 'out', 'combo']) {
-      let minF = Infinity;
-      let maxF = -Infinity;
-      const propsUsed = [];
-      for (const prop of animProps) {
-        const arr = layer.keyframes[prop];
-        if (!Array.isArray(arr)) continue;
-        const tagged = arr.filter((k) => k.presetTag === cat);
-        if (tagged.length === 0) continue;
-        propsUsed.push(prop);
-        for (const k of tagged) {
-          if (k.frame < minF) minF = k.frame;
-          if (k.frame > maxF) maxF = k.frame;
-        }
-      }
-      if (propsUsed.length === 0 || !Number.isFinite(minF) || !Number.isFinite(maxF)) continue;
-      const span = Math.max(1, maxF - minF);
-      const isCatAnimating =
-        cat === 'in'
-          ? frame <= maxF
-          : cat === 'out'
-            ? frame >= minF
-            : (frame >= minF && frame < maxF);
-      const restRefFrame = cat === 'in' ? maxF : minF;
-      const restVals = {};
-      for (const prop of propsUsed) {
-        const defVal = this.getDefaultPropValue(layer, prop);
-        const fb = base[prop] ?? defVal;
-        restVals[prop] = cat === 'combo'
-          ? fb
-          : this.getValueAtFrame(layer, prop, restRefFrame, fb, { onlyPresetTag: cat });
-      }
-      categories.push({
-        cat,
-        minF,
-        maxF,
-        span,
-        propsUsed,
-        restVals,
-        isCatAnimating
-      });
-    }
-
-    if (categories.length === 0) return null;
-    const isAnimating = categories.some((c) => c.isCatAnimating);
-    if (!isAnimating) {
-      return {
-        active: true,
-        isAnimating: false,
-        maxPadX: 56,
-        maxPadY: 56,
-        getCharDelta: () => ({
-          dx: 0, dy: 0, sxMul: 1, syMul: 1, dRot: 0, dRotX: 0, dRotY: 0, opMul: 1
-        })
-      };
-    }
-
-    let maxAbsDx = 0;
-    let maxAbsDy = 0;
-    for (const c of categories) {
-      if (!c.isCatAnimating) continue;
-      for (const k of (layer.keyframes.x || [])) {
-        if (k.presetTag === c.cat) {
-          maxAbsDx = Math.max(maxAbsDx, Math.abs(Number(k.value) - (c.restVals.x ?? (base.x ?? 0))));
-        }
-      }
-      for (const k of (layer.keyframes.y || [])) {
-        if (k.presetTag === c.cat) {
-          maxAbsDy = Math.max(maxAbsDy, Math.abs(Number(k.value) - (c.restVals.y ?? (base.y ?? 0))));
-        }
-      }
-    }
-    const maxPadX = Math.min(520, Math.max(56, Math.ceil(maxAbsDx + 72)));
-    const maxPadY = Math.min(360, Math.max(56, Math.ceil(maxAbsDy + 72)));
-    const N = Math.max(1, Math.round(charCount) || 1);
-    const LUT_STEPS = 96;
-    for (const c of categories) {
-      if (!c.isCatAnimating) continue;
-      c.charPortion = N <= 1
-        ? 1
-        : (c.cat === 'combo'
-            ? Math.max(0.45, Math.min(0.75, 2.6 / Math.sqrt(N)))
-            : Math.max(0.28, Math.min(0.62, 2.2 / Math.sqrt(N))));
-      c.globalNorm = Math.max(0, Math.min(1, (frame - c.minF) / c.span));
-      c.luts = {};
-      const opts = { onlyPresetTag: c.cat };
-      for (const prop of c.propsUsed) {
-        const defVal = this.getDefaultPropValue(layer, prop);
-        const fb = base[prop] ?? defVal;
-        const lut = new Float32Array(LUT_STEPS + 1);
-        for (let s = 0; s <= LUT_STEPS; s++) {
-          const cf = c.minF + (s / LUT_STEPS) * c.span;
-          lut[s] = this.getValueAtFrame(layer, prop, cf, fb, opts);
-        }
-        c.luts[prop] = lut;
-      }
-    }
-
-    return {
-      active: true,
-      isAnimating: true,
-      maxPadX,
-      maxPadY,
-      getCharDelta: (charIndex) => {
-        let dx = 0;
-        let dy = 0;
-        let sxMul = 1;
-        let syMul = 1;
-        let dRot = 0;
-        let dRotX = 0;
-        let dRotY = 0;
-        let opMul = 1;
-
-        for (let ci = 0; ci < categories.length; ci++) {
-          const c = categories[ci];
-          if (!c.isCatAnimating) continue;
-          const idxClamped = Math.max(0, Math.min(N - 1, charIndex));
-          const startNorm = N <= 1 ? 0 : (idxClamped / (N - 1)) * (1 - c.charPortion);
-          const u = Math.max(0, Math.min(1, (c.globalNorm - startNorm) / c.charPortion));
-          const fIdx = u * LUT_STEPS;
-          const i0 = Math.min(LUT_STEPS - 1, fIdx | 0);
-          const frac = fIdx - i0;
-
-          for (let pi = 0; pi < c.propsUsed.length; pi++) {
-            const prop = c.propsUsed[pi];
-            const lut = c.luts[prop];
-            const val = lut[i0] + (lut[i0 + 1] - lut[i0]) * frac;
-            const defVal = this.getDefaultPropValue(layer, prop);
-            const fb = base[prop] ?? defVal;
-            const rest = c.restVals[prop] ?? fb;
-            if (prop === 'x') dx += (val - rest);
-            else if (prop === 'y') dy += (val - rest);
-            else if (prop === 'scaleX') sxMul *= Math.abs(rest) > 1e-4 ? (val / rest) : val;
-            else if (prop === 'scaleY') syMul *= Math.abs(rest) > 1e-4 ? (val / rest) : val;
-            else if (prop === 'rotation') dRot += (val - rest);
-            else if (prop === 'rotX') dRotX += (val - rest);
-            else if (prop === 'rotY') dRotY += (val - rest);
-            else if (prop === 'opacity') {
-              const factor = rest > 1e-4 ? Math.max(0, Math.min(1.5, val / rest)) : Math.max(0, val);
-              opMul *= factor;
-            }
-          }
-        }
-
-        return { dx, dy, sxMul, syMul, dRot, dRotX, dRotY, opMul: Math.max(0, Math.min(1, opMul)) };
-      }
-    };
+  getTextCharAnimationState(layer, frame, layoutOrCount = 1, fps = 30) {
+    return GsapMotionEngine.evaluateTextCharState(
+      layer,
+      frame,
+      layoutOrCount,
+      (l, p) => this.getDefaultPropValue(l, p),
+      fps
+    );
   },
 
   getCameraAtFrame(camera, frame) {
@@ -1945,7 +1727,194 @@ export const KeyframeEngine = {
         });
         break;
       }
+      case 'textSeqHeadlineDrop': {
+        // Multi-stage In: 1) Drop + tilt, 2) Squash bounce overshoot, 3) Settle upright
+        const span = Math.max(6, end - start);
+        const s1 = start + Math.max(2, Math.round(span * 0.48));
+        const s2 = Math.min(end - 1, Math.max(s1 + 1, start + Math.round(span * 0.78)));
+        sk('y', start, baseY - Math.round(projectHeight * 0.16), 'expoOut');
+        sk('y', s1, baseY + 14, 'easeInOut');
+        sk('y', s2, baseY - 5, 'easeOut');
+        sk('y', end, baseY, 'linear');
+
+        sk('scaleX', start, baseScaleX * 0.78, 'easeOut');
+        sk('scaleX', s1, baseScaleX * 1.14, 'easeInOut');
+        sk('scaleX', s2, baseScaleX * 0.96, 'easeOutBack');
+        sk('scaleX', end, baseScaleX, 'linear');
+
+        sk('scaleY', start, baseScaleY * 1.18, 'easeOut');
+        sk('scaleY', s1, baseScaleY * 0.86, 'easeInOut');
+        sk('scaleY', s2, baseScaleY * 1.05, 'easeOutBack');
+        sk('scaleY', end, baseScaleY, 'linear');
+
+        sk('rotation', start, baseRot - 8, 'easeOut');
+        sk('rotation', s1, baseRot + 4, 'easeInOut');
+        sk('rotation', end, baseRot, 'linear');
+
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', Math.min(end, start + Math.max(2, Math.round(span * 0.35))), baseOp, 'linear');
+        break;
+      }
+      case 'textSeqPopFlipOut': {
+        // Multi-stage Out: 1) Anticipate punch scale, 2) 3D tilt + shrink vanish
+        const span = Math.max(6, outEnd - outStart);
+        const s1 = outStart + Math.max(2, Math.round(span * 0.32));
+        sk('scaleX', outStart, baseScaleX, 'easeOutBack');
+        sk('scaleX', s1, baseScaleX * 1.16, 'anticipate');
+        sk('scaleX', outEnd, Math.max(0.08, baseScaleX * 0.25), 'linear');
+
+        sk('scaleY', outStart, baseScaleY, 'easeOutBack');
+        sk('scaleY', s1, baseScaleY * 1.16, 'anticipate');
+        sk('scaleY', outEnd, Math.max(0.08, baseScaleY * 0.25), 'linear');
+
+        sk('rotX', outStart, baseRotX, 'easeInOut');
+        sk('rotX', s1, baseRotX - 18, 'easeIn');
+        sk('rotX', outEnd, baseRotX + 82, 'linear');
+
+        sk('opacity', s1, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+      }
+      case 'textSeqCinemaReveal': {
+        // Multi-stage Combo: Rise + zoom punch -> 3D showcase tilt -> smooth float settle
+        const span = Math.max(8, end - start);
+        const t1 = start + Math.round(span * 0.28);
+        const t2 = start + Math.round(span * 0.62);
+        sk('scaleX', start, baseScaleX, 'easeOutBack');
+        sk('scaleX', t1, baseScaleX * 1.12, 'sineInOut');
+        sk('scaleX', t2, baseScaleX * 0.96, 'easeInOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+
+        sk('scaleY', start, baseScaleY, 'easeOutBack');
+        sk('scaleY', t1, baseScaleY * 1.12, 'sineInOut');
+        sk('scaleY', t2, baseScaleY * 0.96, 'easeInOut');
+        sk('scaleY', end, baseScaleY, 'linear');
+
+        sk('y', start, baseY, 'easeOut');
+        sk('y', t1, baseY - 14, 'sineInOut');
+        sk('y', t2, baseY + 8, 'easeInOut');
+        sk('y', end, baseY, 'linear');
+
+        sk('rotY', start, baseRotY, 'easeInOut');
+        sk('rotY', t1, baseRotY - 14, 'sineInOut');
+        sk('rotY', t2, baseRotY + 14, 'easeInOut');
+        sk('rotY', end, baseRotY, 'linear');
+        break;
+      }
+      case 'seqDramaticStage': {
+        // Multi-stage In: 1) Diagonal sweep in rotated, 2) Overshoot scale + counter-tilt, 3) Lock crisp
+        const span = Math.max(6, end - start);
+        const s1 = start + Math.max(2, Math.round(span * 0.48));
+        const s2 = Math.min(end - 1, Math.max(s1 + 1, start + Math.round(span * 0.78)));
+        sk('x', start, baseX - Math.round(projectWidth * 0.36), 'expoOut');
+        sk('x', s1, baseX + 18, 'easeOutBack');
+        sk('x', end, baseX, 'linear');
+
+        sk('y', start, baseY + Math.round(projectHeight * 0.22), 'expoOut');
+        sk('y', s1, baseY - 12, 'easeOutBack');
+        sk('y', end, baseY, 'linear');
+
+        sk('scaleX', start, baseScaleX * 0.45, 'expoOut');
+        sk('scaleX', s1, baseScaleX * 1.14, 'easeInOut');
+        sk('scaleX', s2, baseScaleX * 0.97, 'easeOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+
+        sk('scaleY', start, baseScaleY * 0.45, 'expoOut');
+        sk('scaleY', s1, baseScaleY * 1.14, 'easeInOut');
+        sk('scaleY', s2, baseScaleY * 0.97, 'easeOut');
+        sk('scaleY', end, baseScaleY, 'linear');
+
+        sk('rotation', start, baseRot - 14, 'easeOut');
+        sk('rotation', s1, baseRot + 5, 'easeInOut');
+        sk('rotation', end, baseRot, 'linear');
+
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', Math.min(end, start + Math.max(2, Math.round(span * 0.38))), baseOp, 'linear');
+        break;
+      }
+      case 'seqSlidePopLock': {
+        // Multi-stage In: 1) Whip slide horizontal, 2) Elastic scale squash-pop, 3) Lock position
+        const span = Math.max(6, end - start);
+        const s1 = start + Math.max(2, Math.round(span * 0.45));
+        const s2 = Math.min(end - 1, Math.max(s1 + 1, start + Math.round(span * 0.76)));
+        sk('x', start, baseX + Math.round(projectWidth * 0.55), 'expoOut');
+        sk('x', s1, baseX - 16, 'easeOutBack');
+        sk('x', end, baseX, 'linear');
+
+        sk('scaleX', start, baseScaleX * 1.2, 'easeOut');
+        sk('scaleX', s1, baseScaleX * 0.88, 'easeOutBack');
+        sk('scaleX', s2, baseScaleX * 1.07, 'easeOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+
+        sk('scaleY', start, baseScaleY * 0.86, 'easeOut');
+        sk('scaleY', s1, baseScaleY * 1.12, 'easeOutBack');
+        sk('scaleY', s2, baseScaleY * 0.95, 'easeOut');
+        sk('scaleY', end, baseScaleY, 'linear');
+
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', Math.min(end, start + Math.max(2, Math.round(span * 0.32))), baseOp, 'linear');
+        break;
+      }
+      case 'seqWhipBounceOut': {
+        // Multi-stage Out: 1) Anticipate kick-back + enlarge, 2) Whip slide & shrink vanish
+        const span = Math.max(6, outEnd - outStart);
+        const s1 = outStart + Math.max(2, Math.round(span * 0.34));
+        sk('x', outStart, baseX, 'easeOut');
+        sk('x', s1, baseX - 28, 'easeIn');
+        sk('x', outEnd, baseX + Math.round(projectWidth * 0.55), 'linear');
+
+        sk('scaleX', outStart, baseScaleX, 'easeOut');
+        sk('scaleX', s1, baseScaleX * 1.15, 'anticipate');
+        sk('scaleX', outEnd, Math.max(0.08, baseScaleX * 0.3), 'linear');
+
+        sk('scaleY', outStart, baseScaleY, 'easeOut');
+        sk('scaleY', s1, baseScaleY * 1.15, 'anticipate');
+        sk('scaleY', outEnd, Math.max(0.08, baseScaleY * 0.3), 'linear');
+
+        sk('rotation', outStart, baseRot, 'easeOut');
+        sk('rotation', s1, baseRot - 6, 'easeIn');
+        sk('rotation', outEnd, baseRot + 18, 'linear');
+
+        sk('opacity', s1, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+      }
+      case 'seqHeroShowcase': {
+        // Multi-stage Combo: Zoom lift -> 3D card turn & tilt -> graceful settle
+        const span = Math.max(8, end - start);
+        const t1 = start + Math.round(span * 0.25);
+        const t2 = start + Math.round(span * 0.55);
+        const t3 = start + Math.round(span * 0.8);
+        sk('scaleX', start, baseScaleX, 'easeOutBack');
+        sk('scaleX', t1, baseScaleX * 1.12, 'sineInOut');
+        sk('scaleX', t2, baseScaleX * 1.06, 'sineInOut');
+        sk('scaleX', t3, baseScaleX * 0.98, 'easeInOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+
+        sk('scaleY', start, baseScaleY, 'easeOutBack');
+        sk('scaleY', t1, baseScaleY * 1.12, 'sineInOut');
+        sk('scaleY', t2, baseScaleY * 1.06, 'sineInOut');
+        sk('scaleY', t3, baseScaleY * 0.98, 'easeInOut');
+        sk('scaleY', end, baseScaleY, 'linear');
+
+        sk('y', start, baseY, 'easeOut');
+        sk('y', t1, baseY - 18, 'sineInOut');
+        sk('y', t2, baseY + 8, 'sineInOut');
+        sk('y', end, baseY, 'linear');
+
+        sk('rotY', start, baseRotY, 'easeInOut');
+        sk('rotY', t1, baseRotY + 14, 'sineInOut');
+        sk('rotY', t2, baseRotY - 14, 'sineInOut');
+        sk('rotY', end, baseRotY, 'linear');
+
+        sk('rotation', start, baseRot, 'easeInOut');
+        sk('rotation', t1, baseRot - 4, 'sineInOut');
+        sk('rotation', t2, baseRot + 4, 'sineInOut');
+        sk('rotation', end, baseRot, 'linear');
+        break;
+      }
     }
+    GsapMotionEngine.enhancePresetKeyframesWithGsap(layer, cat, presetId);
   },
 
   applyCameraPreset(camera, presetId, totalFrames = 150) {

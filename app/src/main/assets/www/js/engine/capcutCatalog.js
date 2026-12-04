@@ -27,6 +27,11 @@ export const ANIMATION_CATALOG = [
   { id: 'textFloatBob', cat: 'combo', target: 'text', label: 'Melayang', animClass: 'mf-anim-float-bob', color: '#34d399' },
   { id: 'textFlipCard3D', cat: 'combo', target: 'text', label: 'Ayun 3D', animClass: 'mf-anim-float3d', color: '#a78bfa', isPro: true },
 
+  // TEXT-SPECIFIC MULTI-STAGE SEQUENCE Animations (GSAP)
+  { id: 'textSeqHeadlineDrop', cat: 'in', target: 'text', label: 'Headline Multi', animClass: 'mf-anim-drop-bounce', color: '#38bdf8', multiStage: true },
+  { id: 'textSeqPopFlipOut', cat: 'out', target: 'text', label: 'Pop Lipat Out', animClass: 'mf-anim-flip-down', color: '#fb7185', multiStage: true },
+  { id: 'textSeqCinemaReveal', cat: 'combo', target: 'text', label: 'Sinema Multi', animClass: 'mf-anim-float3d', color: '#a78bfa', multiStage: true },
+
   // SHARED / VIDEO & IMAGE ITEM IN Animations
   { id: 'fadeIn', cat: 'in', target: 'all', label: 'Fade In', animClass: 'mf-anim-fade-in', color: '#a3ff12' },
   { id: 'slideInLeft', cat: 'in', target: 'all', label: 'Slide Left', animClass: 'mf-anim-slide-left', color: '#beff52' },
@@ -42,6 +47,8 @@ export const ANIMATION_CATALOG = [
   { id: 'tilt3DIn', cat: 'in', target: 'visual', label: 'Flip 3D In', animClass: 'mf-anim-flip-y-in', color: '#7c4dff', isPro: true },
   { id: 'swingIn', cat: 'in', target: 'visual', label: 'Ayun Masuk', animClass: 'mf-anim-swing-in', color: '#a3ff12', isPro: true },
   { id: 'popUp', cat: 'in', target: 'all', label: 'Pop Up', animClass: 'mf-anim-pop-up', color: '#ffd740' },
+  { id: 'seqDramaticStage', cat: 'in', target: 'all', label: 'Masuk Beruntun', animClass: 'mf-anim-diag-in', color: '#38bdf8', multiStage: true },
+  { id: 'seqSlidePopLock', cat: 'in', target: 'visual', label: 'Geser & Kunci', animClass: 'mf-anim-rubber-in', color: '#a3ff12', multiStage: true },
 
   // SHARED / VIDEO & IMAGE ITEM OUT Animations
   { id: 'fadeOut', cat: 'out', target: 'all', label: 'Fade Out', animClass: 'mf-anim-fade-out', color: '#a3ff12' },
@@ -55,6 +62,7 @@ export const ANIMATION_CATALOG = [
   { id: 'spinOut', cat: 'out', target: 'all', label: 'Spin Out', animClass: 'mf-anim-spin-out', color: '#b388ff' },
   { id: 'tilt3DOut', cat: 'out', target: 'visual', label: 'Flip 3D Out', animClass: 'mf-anim-flip-y-out', color: '#7c4dff', isPro: true },
   { id: 'swingOut', cat: 'out', target: 'visual', label: 'Ayun Keluar', animClass: 'mf-anim-swing-out', color: '#d4ff7a', isPro: true },
+  { id: 'seqWhipBounceOut', cat: 'out', target: 'all', label: 'Keluar Beruntun', animClass: 'mf-anim-shrink-bounce-out', color: '#fb7185', multiStage: true },
 
   // SHARED / VIDEO & IMAGE ITEM COMBO / LOOP Animations
   { id: 'bounce', cat: 'combo', target: 'all', label: 'Bounce Pop', animClass: 'mf-anim-bounce', color: '#ff4081' },
@@ -65,7 +73,8 @@ export const ANIMATION_CATALOG = [
   { id: 'swayFloat', cat: 'combo', target: 'visual', label: 'Goyang Halus', animClass: 'mf-anim-float-bob', color: '#a3ff12' },
   { id: 'bounceFallLoop', cat: 'combo', target: 'visual', label: 'Lompat Beat', animClass: 'mf-anim-bounce-loop', color: '#f59e0b', isPro: true },
   { id: 'float3D', cat: 'combo', target: 'all', label: '3D Float', animClass: 'mf-anim-float3d', color: '#7c4dff', isPro: true },
-  { id: 'rotate360', cat: 'combo', target: 'all', label: 'Spin 360°', animClass: 'mf-anim-spin-360', color: '#69f0ae', isPro: true }
+  { id: 'rotate360', cat: 'combo', target: 'all', label: 'Spin 360°', animClass: 'mf-anim-spin-360', color: '#69f0ae', isPro: true },
+  { id: 'seqHeroShowcase', cat: 'combo', target: 'visual', label: 'Showcase Multi', animClass: 'mf-anim-float3d', color: '#38bdf8', multiStage: true }
 ];
 
 export function getAnimationCatalogForLayerType(layerType, category = null) {

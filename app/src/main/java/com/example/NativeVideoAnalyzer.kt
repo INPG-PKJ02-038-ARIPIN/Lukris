@@ -157,20 +157,95 @@ class NativeVideoAnalyzer(
         }
     }
 
+    fun startDetectFeaturesJob(params: JSONObject): Boolean {
+        val jobId = params.optString("jobId", "").trim()
+        if (jobId.isEmpty() || executor.isShutdown) return false
+        val cancelFlag = AtomicBoolean(false)
+        cancelledJobs[jobId] = cancelFlag
+
+        return try {
+            executor.submit {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                } catch (_: Exception) {}
+                proxyWorker?.setAnalysisActive(true)
+                try {
+                    val res = runDetectFeaturesInternal(params, cancelFlag)
+                    if (cancelFlag.get()) {
+                        onError(jobId, "Feature detection cancelled")
+                    } else {
+                        onComplete(jobId, res)
+                    }
+                } catch (e: Exception) {
+                    val msg = if (cancelFlag.get()) "Feature detection cancelled" else (e.message ?: "native_detect_features_failed")
+                    onError(jobId, msg)
+                } finally {
+                    cancelledJobs.remove(jobId)
+                    proxyWorker?.setAnalysisActive(false)
+                }
+            }
+            true
+        } catch (_: Exception) {
+            cancelledJobs.remove(jobId)
+            false
+        }
+    }
+
+    fun startPlanarTrackJob(params: JSONObject): Boolean {
+        val jobId = params.optString("jobId", "").trim()
+        if (jobId.isEmpty() || executor.isShutdown) return false
+        val cancelFlag = AtomicBoolean(false)
+        cancelledJobs[jobId] = cancelFlag
+
+        return try {
+            executor.submit {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                } catch (_: Exception) {}
+                proxyWorker?.setAnalysisActive(true)
+                try {
+                    val res = runPlanarTrackInternal(jobId, params, cancelFlag)
+                    if (cancelFlag.get()) {
+                        onError(jobId, "Planar tracking cancelled")
+                    } else {
+                        onComplete(jobId, res)
+                    }
+                } catch (e: Exception) {
+                    val msg = if (cancelFlag.get()) "Planar tracking cancelled" else (e.message ?: "native_planar_tracking_failed")
+                    onError(jobId, msg)
+                } finally {
+                    cancelledJobs.remove(jobId)
+                    proxyWorker?.setAnalysisActive(false)
+                }
+            }
+            true
+        } catch (_: Exception) {
+            cancelledJobs.remove(jobId)
+            false
+        }
+    }
+
     private fun resolveVideoHandle(params: JSONObject): Pair<MediaStorageHelper.ResolvedMediaHandle, Boolean> {
         val mediaId = params.optString("mediaId", "").trim()
         val proxyName = params.optString("proxyFileName", "").trim()
         val origName = params.optString("fileName", "").trim()
 
-        if (origName.isNotEmpty() || mediaId.isNotEmpty()) {
-            val h = MediaStorageHelper.openResolvedMedia(mediaDir, origName, mediaId, allowProxyFallback = false)
-            if (h != null) return h to h.isProxy
-        }
-        if (proxyName.isNotEmpty() && MediaStorageHelper.findSourceEntry(mediaId, origName) == null) {
+        // Prefer lightweight proxy resolution for fast, low-memory OpenCV analysis when available
+        if (proxyName.isNotEmpty()) {
             val pf = File(mediaDir, File(proxyName).name)
-            if (pf.exists() && pf.length() > 1024L) {
+            if (pf.exists() && pf.isFile && pf.length() > 1024L) {
                 return MediaStorageHelper.ResolvedMediaHandle(pf.name, pf, null, pf.length(), isProxy = true) to true
             }
+        }
+        if (origName.isNotEmpty() || mediaId.isNotEmpty()) {
+            val h = MediaStorageHelper.openResolvedMedia(
+                mediaDir,
+                origName,
+                mediaId,
+                allowProxyFallback = true,
+                preferProxy = true
+            )
+            if (h != null) return h to h.isProxy
         }
         throw IllegalStateException("native_file_unavailable")
     }
@@ -766,6 +841,8 @@ class NativeVideoAnalyzer(
 
             val scaleToSrcX = srcW / aw
             val scaleToSrcY = srcH / ah
+            val useOpenCv = OpenCvVisionEngine.isAvailable()
+            var usedOpenCv = false
             val motions = JSONArray()
             var prevGray: FloatArray? = null
             var lastEmitMs = 0L
@@ -785,7 +862,13 @@ class NativeVideoAnalyzer(
                         .put("meshRows", zeroMesh)
                 )
             } else {
-                val m = NativeVisionAlgorithms.estimateInterFrameMotion(prevGray!!, gray, aw, ah, 16)
+                val cvMotion = if (useOpenCv) OpenCvVisionEngine.estimateInterFrameMotion(prevGray!!, gray, aw, ah) else null
+                val m = if (cvMotion != null) {
+                    usedOpenCv = true
+                    cvMotion
+                } else {
+                    NativeVisionAlgorithms.estimateInterFrameMotion(prevGray!!, gray, aw, ah, 16)
+                }
                 val meshArr = JSONArray()
                 for (mv in m.meshRows) meshArr.put(mv)
                 motions.put(
@@ -812,12 +895,14 @@ class NativeVideoAnalyzer(
                         .put("cur", idx + 1)
                         .put("total", total)
                         .put("usedProxy", usedProxy)
+                        .put("engine", if (usedOpenCv || useOpenCv) "opencv" else "kotlin")
                 )
             }
         }
 
             JSONObject()
                 .put("usedProxy", usedProxy)
+                .put("engine", if (usedOpenCv) "opencv" else "kotlin")
                 .put("srcW", srcW)
                 .put("srcH", srcH)
                 .put("motions", motions)
@@ -857,71 +942,102 @@ class NativeVideoAnalyzer(
             targetTimesUs[i] = secondsToMicros(s.getDouble("srcSec"))
         }
 
-        val runner = NativeVisionAlgorithms.SceneTrackRunner(
-            aw = aw,
-            ah = ah,
-            projWidth = projW,
-            projHeight = projH,
-            analysisScale = analysisScale,
-            targetPerFrame = targetPerFrame,
-            maxTotalTracks = maxTotalTracks,
-            minTrackFrames = minTrackFrames,
-            projScaleX = projScaleX,
-            projOffsetX = projOffsetX,
-            projScaleY = projScaleY,
-            projOffsetY = projOffsetY
-        )
+        val useOpenCv = OpenCvVisionEngine.isAvailable()
+        val cvRunner = if (useOpenCv) {
+            OpenCvVisionEngine.OpenCvSceneTrackRunner(
+                aw = aw,
+                ah = ah,
+                projHeight = projH,
+                targetPerFrame = targetPerFrame,
+                maxTotalTracks = maxTotalTracks,
+                minTrackFrames = minTrackFrames,
+                projScaleX = projScaleX,
+                projOffsetX = projOffsetX,
+                projScaleY = projScaleY,
+                projOffsetY = projOffsetY
+            )
+        } else null
+        val ktRunner = if (!useOpenCv) {
+            NativeVisionAlgorithms.SceneTrackRunner(
+                aw = aw,
+                ah = ah,
+                projWidth = projW,
+                projHeight = projH,
+                analysisScale = analysisScale,
+                targetPerFrame = targetPerFrame,
+                maxTotalTracks = maxTotalTracks,
+                minTrackFrames = minTrackFrames,
+                projScaleX = projScaleX,
+                projOffsetX = projOffsetX,
+                projScaleY = projScaleY,
+                projOffsetY = projOffsetY
+            )
+        } else null
 
         val startedMs = System.currentTimeMillis()
         var lastEmitMs = 0L
 
-        decodeTargetsSequentially(h, targetTimesUs, aw, ah, cancelFlag) { idx, gray, img, rotDeg ->
-            val fNum = sampleTimelineFrames[idx]
-            val preview = runner.stepFrame(
-                sampleIdx = idx,
-                totalSamples = total,
-                frameNum = fNum,
-                gray = gray,
-                colorResolver = { ax, ay -> sampleColorHex(img, ax, ay, aw, ah, rotDeg) }
-            )
-
-            val now = System.currentTimeMillis()
-            if (now - lastEmitMs >= 70L || idx == total - 1) {
-                lastEmitMs = now
-                val pct = min(99, (((idx + 1).toDouble() / max(1, total)) * 100.0).roundToInt())
-                val elapsed = max(1L, now - startedMs)
-                val etaMs = if (idx > 0) ((elapsed.toDouble() / (idx + 1)) * (total - (idx + 1))).roundToLong() else 0L
-                val prevArr = JSONArray()
-                for (pt in preview) {
-                    prevArr.put(
-                        JSONObject()
-                            .put("id", pt["id"])
-                            .put("label", pt["label"])
-                            .put("x", pt["x"])
-                            .put("y", pt["y"])
-                            .put("score", pt["score"])
-                            .put("colorHex", pt["colorHex"])
+        val finalTracks = try {
+            decodeTargetsSequentially(h, targetTimesUs, aw, ah, cancelFlag) { idx, gray, img, rotDeg ->
+                val fNum = sampleTimelineFrames[idx]
+                val preview = if (cvRunner != null) {
+                    cvRunner.stepFrame(
+                        sampleIdx = idx,
+                        totalSamples = total,
+                        frameNum = fNum,
+                        gray = gray,
+                        colorResolver = { ax, ay -> sampleColorHex(img, ax, ay, aw, ah, rotDeg) }
+                    )
+                } else {
+                    ktRunner!!.stepFrame(
+                        sampleIdx = idx,
+                        totalSamples = total,
+                        frameNum = fNum,
+                        gray = gray,
+                        colorResolver = { ax, ay -> sampleColorHex(img, ax, ay, aw, ah, rotDeg) }
                     )
                 }
-                onProgress(
-                    jobId,
-                    JSONObject()
-                        .put("pct", pct)
-                        .put("frame", fNum)
-                        .put("startFrame", startFrame)
-                        .put("endFrame", endFrame)
-                        .put("sampleIndex", idx + 1)
-                        .put("totalSampleFrames", total)
-                        .put("activeCount", preview.size)
-                        .put("totalTracks", preview.size)
-                        .put("etaMs", etaMs)
-                        .put("usedProxy", usedProxy)
-                        .put("previewPoints", prevArr)
-                )
-            }
-        }
 
-        val finalTracks = runner.buildFinalTracks(total)
+                val now = System.currentTimeMillis()
+                if (now - lastEmitMs >= 70L || idx == total - 1) {
+                    lastEmitMs = now
+                    val pct = min(99, (((idx + 1).toDouble() / max(1, total)) * 100.0).roundToInt())
+                    val elapsed = max(1L, now - startedMs)
+                    val etaMs = if (idx > 0) ((elapsed.toDouble() / (idx + 1)) * (total - (idx + 1))).roundToLong() else 0L
+                    val prevArr = JSONArray()
+                    for (pt in preview) {
+                        prevArr.put(
+                            JSONObject()
+                                .put("id", pt["id"])
+                                .put("label", pt["label"])
+                                .put("x", pt["x"])
+                                .put("y", pt["y"])
+                                .put("score", pt["score"])
+                                .put("colorHex", pt["colorHex"])
+                        )
+                    }
+                    onProgress(
+                        jobId,
+                        JSONObject()
+                            .put("pct", pct)
+                            .put("frame", fNum)
+                            .put("startFrame", startFrame)
+                            .put("endFrame", endFrame)
+                            .put("sampleIndex", idx + 1)
+                            .put("totalSampleFrames", total)
+                            .put("activeCount", preview.size)
+                            .put("totalTracks", preview.size)
+                            .put("etaMs", etaMs)
+                            .put("usedProxy", usedProxy)
+                            .put("engine", if (useOpenCv) "opencv" else "kotlin")
+                            .put("previewPoints", prevArr)
+                    )
+                }
+            }
+            cvRunner?.buildFinalTracks(total) ?: ktRunner!!.buildFinalTracks(total)
+        } finally {
+            cvRunner?.release()
+        }
         val tracksJson = JSONArray()
         for (trk in finalTracks) {
             val ptsJson = JSONArray()
@@ -952,6 +1068,7 @@ class NativeVideoAnalyzer(
 
             JSONObject()
                 .put("usedProxy", usedProxy)
+                .put("engine", if (useOpenCv) "opencv" else "kotlin")
                 .put("tracks", tracksJson)
         }
     }
@@ -1020,6 +1137,119 @@ class NativeVideoAnalyzer(
             throw IllegalStateException("native_point_track_no_anchor_frame")
         }
 
+        val seedsArr = params.optJSONArray("seeds")
+        if (seedsArr != null && seedsArr.length() > 0) {
+            val seeds = ArrayList<OpenCvVisionEngine.SeedPoint>(seedsArr.length())
+            for (i in 0 until seedsArr.length()) {
+                val so = seedsArr.optJSONObject(i) ?: continue
+                seeds.add(
+                    OpenCvVisionEngine.SeedPoint(
+                        id = so.optString("id", "mp_${i + 1}"),
+                        label = so.optString("label", "X${i + 1}"),
+                        projX = so.optDouble("x", 0.0),
+                        projY = so.optDouble("y", 0.0),
+                        colorHex = so.optString("colorHex", "#A3FF12")
+                    )
+                )
+            }
+            var lastTrackEmitMs = 0L
+            val cvTracks = OpenCvVisionEngine.trackMultiPointsLk(
+                frames = frames,
+                grays = grays,
+                anchorIdx = anchorIdx,
+                aw = aw,
+                ah = ah,
+                projHeight = projH,
+                projScaleX = projScaleX,
+                projOffsetX = projOffsetX,
+                projScaleY = projScaleY,
+                projOffsetY = projOffsetY,
+                seeds = seeds,
+                direction = direction,
+                maxCoastFrames = maxCoastFrames
+            ) { stepPct, fNum, activeCount ->
+                val now = System.currentTimeMillis()
+                if (now - lastTrackEmitMs >= 70L || stepPct >= 98) {
+                    lastTrackEmitMs = now
+                    val overallPct = 65 + (stepPct * 0.34).roundToInt().coerceIn(0, 34)
+                    onProgress(
+                        jobId,
+                        JSONObject()
+                            .put("pct", overallPct)
+                            .put("phase", "track")
+                            .put("frame", fNum)
+                            .put("activeCount", activeCount)
+                            .put("engine", "opencv")
+                    )
+                }
+            }
+            val usedCv = cvTracks != null
+            val finalTracks = cvTracks ?: seeds.map { s ->
+                val pts = NativeVisionAlgorithms.trackPointOverFrames(
+                    frames = frames,
+                    grays = grays,
+                    anchorIdx = anchorIdx,
+                    aw = aw,
+                    ah = ah,
+                    projWidth = projW,
+                    projHeight = projH,
+                    projScaleX = projScaleX,
+                    projOffsetX = projOffsetX,
+                    projScaleY = projScaleY,
+                    projOffsetY = projOffsetY,
+                    targetX = s.projX,
+                    targetY = s.projY,
+                    patchR = patchR,
+                    searchR = searchR,
+                    direction = direction,
+                    trackScale = trackScale,
+                    trackTilt3D = trackTilt3D,
+                    minConfidence = minConfidence,
+                    maxCoastFrames = maxCoastFrames
+                )
+                NativeVisionAlgorithms.SceneTrackItem(
+                    id = s.id,
+                    label = s.label,
+                    colorHex = s.colorHex,
+                    exitedEdge = false,
+                    points = pts
+                )
+            }
+            val tracksJson = JSONArray()
+            for (trk in finalTracks) {
+                val ptsJson = JSONArray()
+                for (pt in trk.points) {
+                    ptsJson.put(
+                        JSONObject()
+                            .put("frame", pt.frame)
+                            .put("x", pt.x)
+                            .put("y", pt.y)
+                            .put("z", pt.z)
+                            .put("scale", pt.scale)
+                            .put("rotation", pt.rotation)
+                            .put("rotX", pt.rotX)
+                            .put("rotY", pt.rotY)
+                            .put("score", pt.score)
+                            .put("coasting", pt.coasting)
+                    )
+                }
+                tracksJson.put(
+                    JSONObject()
+                        .put("id", trk.id)
+                        .put("label", trk.label)
+                        .put("colorHex", trk.colorHex)
+                        .put("exitedEdge", trk.exitedEdge)
+                        .put("points", ptsJson)
+                )
+            }
+            return@use JSONObject()
+                .put("usedProxy", usedProxy)
+                .put("engine", if (usedCv) "opencv" else "kotlin")
+                .put("anchorFrame", anchorFrame)
+                .put("direction", direction)
+                .put("tracks", tracksJson)
+        }
+
         var lastTrackEmitMs = 0L
         val tracked = NativeVisionAlgorithms.trackPointOverFrames(
             frames = frames,
@@ -1080,8 +1310,213 @@ class NativeVideoAnalyzer(
         }
             JSONObject()
                 .put("usedProxy", usedProxy)
+                .put("engine", "kotlin")
                 .put("anchorFrame", anchorFrame)
                 .put("points", ptsJson)
+        }
+    }
+
+    private fun runDetectFeaturesInternal(
+        params: JSONObject,
+        cancelFlag: AtomicBoolean
+    ): JSONObject {
+        val (handle, usedProxy) = resolveVideoHandle(params)
+        return handle.use { h ->
+            val aw = params.optInt("aw", 224).coerceIn(120, 360)
+            val ah = params.optInt("ah", 140).coerceIn(84, 360)
+            val maxPoints = params.optInt("maxPoints", 28).coerceIn(6, 80)
+            val projW = params.optDouble("projWidth", 1080.0)
+            val projH = params.optDouble("projHeight", 1920.0)
+            val analysisScale = params.optDouble("analysisScale", 0.25)
+            val projScaleX = params.optDouble("projScaleX", 1.0 / analysisScale)
+            val projOffsetX = params.optDouble("projOffsetX", -projW * 0.5)
+            val projScaleY = params.optDouble("projScaleY", 1.0 / analysisScale)
+            val projOffsetY = params.optDouble("projOffsetY", -projH * 0.5)
+            val srcSec = params.optDouble("srcSec", 0.0)
+            val frameNum = params.optInt("frame", 0)
+
+            var decodedGray: FloatArray? = null
+            var colorSamples = ArrayList<String>()
+            val ptsJson = JSONArray()
+            var usedOpenCv = false
+
+            decodeTargetsSequentially(h, longArrayOf(secondsToMicros(srcSec)), aw, ah, cancelFlag) { _, gray, img, rotDeg ->
+                decodedGray = gray.copyOf()
+                val minDist = max(8f, min(aw, ah) * 0.075f)
+                val cvPts = OpenCvVisionEngine.detectFeatures(
+                    gray = gray,
+                    width = aw,
+                    height = ah,
+                    maxPoints = maxPoints,
+                    minDist = minDist,
+                    qualityLevel = 0.012
+                )
+                val list = if (cvPts != null) {
+                    usedOpenCv = true
+                    cvPts
+                } else {
+                    NativeVisionAlgorithms.detectSceneFeatures(
+                        gray = gray,
+                        width = aw,
+                        height = ah,
+                        maxPoints = maxPoints,
+                        minDist = minDist
+                    )
+                }
+                for (i in list.indices) {
+                    val fp = list[i]
+                    val col = sampleColorHex(img, fp.x, fp.y, aw, ah, rotDeg)
+                    colorSamples.add(col)
+                    val px = ((fp.x * projScaleX + projOffsetX) * 10.0).roundToInt() / 10.0
+                    val py = ((fp.y * projScaleY + projOffsetY) * 10.0).roundToInt() / 10.0
+                    ptsJson.put(
+                        JSONObject()
+                            .put("id", "cand_${frameNum}_${i + 1}")
+                            .put("label", "X${i + 1}")
+                            .put("x", px)
+                            .put("y", py)
+                            .put("score", (fp.score * 100.0).roundToInt() / 100.0)
+                            .put("colorHex", col)
+                    )
+                }
+            }
+
+            if (decodedGray == null) {
+                throw IllegalStateException("native_detect_no_frame")
+            }
+
+            JSONObject()
+                .put("usedProxy", usedProxy)
+                .put("engine", if (usedOpenCv) "opencv" else "kotlin")
+                .put("frame", frameNum)
+                .put("points", ptsJson)
+        }
+    }
+
+    private fun runPlanarTrackInternal(
+        jobId: String,
+        params: JSONObject,
+        cancelFlag: AtomicBoolean
+    ): JSONObject {
+        val (handle, usedProxy) = resolveVideoHandle(params)
+        return handle.use { h ->
+            val aw = params.optInt("aw", 240).coerceIn(128, 360)
+            val ah = params.optInt("ah", 144).coerceIn(96, 360)
+            val projW = params.optDouble("projWidth", 1080.0)
+            val projH = params.optDouble("projHeight", 1920.0)
+            val analysisScale = params.optDouble("analysisScale", 0.25)
+            val projScaleX = params.optDouble("projScaleX", 1.0 / analysisScale)
+            val projOffsetX = params.optDouble("projOffsetX", -projW * 0.5)
+            val projScaleY = params.optDouble("projScaleY", 1.0 / analysisScale)
+            val projOffsetY = params.optDouble("projOffsetY", -projH * 0.5)
+            val anchorFrame = params.optInt("anchorFrame", 0)
+            val direction = params.optString("direction", "both")
+
+            val cornersArr = params.getJSONArray("corners")
+            if (cornersArr.length() != 4) {
+                throw IllegalArgumentException("planar_requires_4_corners")
+            }
+            val cx = DoubleArray(4) { i -> cornersArr.getJSONObject(i).getDouble("x") }
+            val cy = DoubleArray(4) { i -> cornersArr.getJSONObject(i).getDouble("y") }
+
+            val specs = params.getJSONArray("sampleSpecs")
+            val total = specs.length()
+            val frames = IntArray(total)
+            val targetTimesUs = LongArray(total)
+            var anchorIdx = 0
+            for (i in 0 until total) {
+                val s = specs.getJSONObject(i)
+                frames[i] = s.getInt("frame")
+                targetTimesUs[i] = secondsToMicros(s.getDouble("srcSec"))
+                if (frames[i] == anchorFrame) anchorIdx = i
+            }
+
+            val grays = Array(total) { FloatArray(0) }
+            var lastEmitMs = 0L
+            decodeTargetsSequentially(h, targetTimesUs, aw, ah, cancelFlag) { idx, gray, _, _ ->
+                grays[idx] = gray.copyOf()
+                val now = System.currentTimeMillis()
+                if (now - lastEmitMs >= 80L || idx == total - 1) {
+                    lastEmitMs = now
+                    val pct = min(60, (((idx + 1).toDouble() / max(1, total)) * 60.0).roundToInt())
+                    onProgress(
+                        jobId,
+                        JSONObject()
+                            .put("pct", pct)
+                            .put("phase", "decode")
+                            .put("frame", frames[idx])
+                            .put("usedProxy", usedProxy)
+                    )
+                }
+            }
+
+            if (cancelFlag.get() || grays[anchorIdx].isEmpty()) {
+                throw IllegalStateException("native_planar_no_anchor_frame")
+            }
+
+            var lastTrackEmitMs = 0L
+            val cvSamples = OpenCvVisionEngine.trackPlanarSurface(
+                frames = frames,
+                grays = grays,
+                anchorIdx = anchorIdx,
+                aw = aw,
+                ah = ah,
+                projScaleX = projScaleX,
+                projOffsetX = projOffsetX,
+                projScaleY = projScaleY,
+                projOffsetY = projOffsetY,
+                anchorCornersProjX = cx,
+                anchorCornersProjY = cy,
+                direction = direction
+            ) { stepPct, sample, count ->
+                val now = System.currentTimeMillis()
+                if (now - lastTrackEmitMs >= 70L || stepPct >= 98) {
+                    lastTrackEmitMs = now
+                    val overallPct = 60 + (stepPct * 0.39).roundToInt().coerceIn(0, 39)
+                    onProgress(
+                        jobId,
+                        JSONObject()
+                            .put("pct", overallPct)
+                            .put("phase", "track")
+                            .put("frame", sample.frame)
+                            .put("count", count)
+                            .put("inliers", sample.inliers)
+                            .put("score", sample.score)
+                            .put("engine", "opencv")
+                    )
+                }
+            }
+
+            if (cvSamples == null) {
+                throw IllegalStateException("opencv_unavailable_for_planar")
+            }
+
+            val framesJson = JSONArray()
+            for (s in cvSamples) {
+                val cArr = JSONArray()
+                for (ci in 0 until 4) {
+                    cArr.put(JSONObject().put("x", s.cornersX[ci]).put("y", s.cornersY[ci]))
+                }
+                framesJson.put(
+                    JSONObject()
+                        .put("frame", s.frame)
+                        .put("corners", cArr)
+                        .put("x", s.centerX)
+                        .put("y", s.centerY)
+                        .put("scale", s.scale)
+                        .put("rotation", s.rotation)
+                        .put("score", s.score)
+                        .put("inliers", s.inliers)
+                        .put("coasting", s.coasting)
+                )
+            }
+
+            JSONObject()
+                .put("usedProxy", usedProxy)
+                .put("engine", "opencv")
+                .put("anchorFrame", anchorFrame)
+                .put("direction", direction)
+                .put("frames", framesJson)
         }
     }
 }

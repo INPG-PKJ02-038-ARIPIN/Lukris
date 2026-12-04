@@ -1565,8 +1565,8 @@ export class PanelsUI {
     const getPresetLabel = (id) => (id ? (ANIMATION_CATALOG.find((x) => x.id === id)?.label || id) : 'Kosong');
     const slotList = [
       { cat: 'in', title: 'In', id: layer?.presetInId || null, dur: layer?.presetInDurFrames },
-      { cat: 'out', title: 'Out', id: layer?.presetOutId || null, dur: layer?.presetOutDurFrames },
-      { cat: 'combo', title: 'Combo', id: layer?.presetComboId || null, dur: layer?.presetComboDurFrames }
+      { cat: 'combo', title: 'Loop', id: layer?.presetComboId || null, dur: layer?.presetComboDurFrames },
+      { cat: 'out', title: 'Out', id: layer?.presetOutId || null, dur: layer?.presetOutDurFrames }
     ];
     const matchingBatchLayers = canApplyToLayer && (isTextLayer || isMediaLayer)
       ? (this.app.project?.layers || []).filter((l) => !l.locked && (isTextLayer ? l.type === 'text' : (l.type === 'video' || l.type === 'image')))
@@ -1580,8 +1580,8 @@ export class PanelsUI {
     ));
     const activePresetChips = layer ? [
       layer.presetInId ? { cat: 'in', label: `In: ${ANIMATION_CATALOG.find((x) => x.id === layer.presetInId)?.label || layer.presetInId}` } : null,
-      layer.presetOutId ? { cat: 'out', label: `Out: ${ANIMATION_CATALOG.find((x) => x.id === layer.presetOutId)?.label || layer.presetOutId}` } : null,
-      layer.presetComboId ? { cat: 'combo', label: `Combo: ${ANIMATION_CATALOG.find((x) => x.id === layer.presetComboId)?.label || layer.presetComboId}` } : null
+      layer.presetComboId ? { cat: 'combo', label: `Loop: ${ANIMATION_CATALOG.find((x) => x.id === layer.presetComboId)?.label || layer.presetComboId}` } : null,
+      layer.presetOutId ? { cat: 'out', label: `Out: ${ANIMATION_CATALOG.find((x) => x.id === layer.presetOutId)?.label || layer.presetOutId}` } : null
     ].filter(Boolean) : [];
     const copiedGroup = this.app.timelineView?.copiedKfGroup;
     const TEXT_UNIT_OPTIONS = [
@@ -1632,8 +1632,8 @@ export class PanelsUI {
         <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
           <div class="btn-group btn-group-sm mf-hscroll-tabs" role="group" data-scroll-key="kf_anim_tabs">
             <button type="button" class="btn ${this.activeAnimTab === 'in' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="in">In (${getAnimationCatalogForLayerType(layer?.type, 'in').length})</button>
+            <button type="button" class="btn ${this.activeAnimTab === 'combo' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="combo">Loop (${getAnimationCatalogForLayerType(layer?.type, 'combo').length})</button>
             <button type="button" class="btn ${this.activeAnimTab === 'out' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="out">Out (${getAnimationCatalogForLayerType(layer?.type, 'out').length})</button>
-            <button type="button" class="btn ${this.activeAnimTab === 'combo' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="combo">Combo (${getAnimationCatalogForLayerType(layer?.type, 'combo').length})</button>
           </div>
           <div class="d-flex align-items-center gap-1">
             ${isMediaLayer && this.app?.canUseTransitions?.() ? `
@@ -1642,7 +1642,7 @@ export class PanelsUI {
               </button>
             ` : ''}
             ${canApplyToLayer && activeTabPresetId && matchingBatchLayers.length >= 2 ? `
-              <button type="button" id="btnApplyAnimAll" class="btn btn-xs btn-outline-info py-1 px-2" title="Terapkan preset ${this.activeAnimTab.toUpperCase()} ini ke semua item sejenis">
+              <button type="button" id="btnApplyAnimAll" class="btn btn-xs btn-outline-info py-1 px-2" title="Terapkan preset ${this.activeAnimTab === 'combo' ? 'LOOP' : this.activeAnimTab.toUpperCase()} ini ke semua item sejenis">
                 <i class="bi bi-layers me-1"></i>Ke Semua (${matchingBatchLayers.length})
               </button>
             ` : ''}
@@ -1686,11 +1686,11 @@ export class PanelsUI {
           }
         </div>
 
-        <div class="mf-tile-grid mb-2">
+        <div class="mf-tile-grid mf-anim-tile-grid mb-2">
           ${canApplyToLayer ? `
-            <div role="button" tabindex="0" class="mf-preview-tile ${!activeTabPresetId ? 'active' : ''}" data-clear-tile="${this.activeAnimTab}" aria-label="Tanpa animation ${this.activeAnimTab}">
+            <div role="button" tabindex="0" class="mf-preview-tile ${!activeTabPresetId ? 'active' : ''}" data-clear-tile="${this.activeAnimTab}" aria-label="Tanpa animation ${this.activeAnimTab === 'combo' ? 'loop' : this.activeAnimTab}">
               <div class="mf-tile-stage">
-                <i class="bi bi-slash-circle text-secondary fs-4"></i>
+                <i class="bi bi-slash-circle text-secondary fs-5"></i>
               </div>
               ${this._renderCardMetaHtml('Reset', 'Tanpa')}
             </div>
@@ -1698,7 +1698,7 @@ export class PanelsUI {
           ${animItems.map((a) => {
             const tileUnit = getTileTextUnit(a.id);
             const unitMeta = getUnitMeta(tileUnit);
-            const animCatLabel = a.multiStage ? 'Multi-Tahap' : (a.target === 'text' ? 'Teks' : (a.cat === 'in' ? 'In' : a.cat === 'out' ? 'Out' : 'Combo'));
+            const animCatLabel = a.multiStage ? 'Multi' : (a.target === 'text' ? (a.cat === 'combo' ? 'Loop' : 'Teks') : (a.cat === 'in' ? 'In' : a.cat === 'out' ? 'Out' : 'Loop'));
             const multiBadge = a.multiStage ? '<span class="badge bg-info text-dark position-absolute top-0 start-0 m-1" style="font-size:0.46rem;z-index:6;">GSAP Multi</span>' : '';
             return `
             <div role="button" tabindex="0" class="mf-preview-tile has-add-btn ${isPresetActive(a.id) ? 'active' : ''} ${previewAnimSpec?.presetId === a.id ? 'is-previewing' : ''}" data-anim-preview="${a.id}" aria-label="Preview ${a.label}">
@@ -1726,13 +1726,13 @@ export class PanelsUI {
         <div id="animDurCard" class="mf-anim-dur-card is-sticky ${flashDurCls}">
           <div class="mf-slider-head mb-1">
             <span class="small fw-semibold text-info text-truncate" style="font-size:0.72rem;">
-              <i class="bi bi-stopwatch me-1"></i>Durasi ${this.activeAnimTab.toUpperCase()}${activeTabPresetId ? ` • ${this.esc(getPresetLabel(activeTabPresetId))}` : ''}
+              <i class="bi bi-stopwatch me-1"></i>Durasi ${this.activeAnimTab === 'combo' ? 'LOOP' : this.activeAnimTab.toUpperCase()}${activeTabPresetId ? ` • ${this.esc(getPresetLabel(activeTabPresetId))}` : ''}
             </span>
             <div class="mf-slider-head-right">
               <span id="lblPresetDurSec" class="badge text-bg-dark border border-info-subtle font-monospace" style="font-size:0.66rem;">${curSecText}s</span>
               <input id="presetDurFrames" type="number" min="${minTabDur}" max="${maxTabDur}" value="${effectiveDur}" class="form-control form-control-sm text-center px-1" style="width:52px;" title="Durasi dalam frame" />
               <span class="small text-secondary" style="font-size:0.66rem;">f</span>
-              ${this._sliderInfoBtnHtml('Durasi Animasi', 'Mengatur berapa lama animasi masuk, keluar, atau combo berjalan pada klip.')}
+              ${this._sliderInfoBtnHtml('Durasi Animasi', 'Mengatur berapa lama animasi masuk (In), loop di tengah, atau keluar (Out) berjalan pada klip.')}
             </div>
           </div>
           <div class="d-flex align-items-center gap-1 mb-1">
@@ -4020,10 +4020,187 @@ export class PanelsUI {
     if (!body) return;
     const layer = this.app.getSelectedLayer();
 
+    const titleEl = document.querySelector('#sheetClipTools .offcanvas-title');
     let innerHtml = '';
     if (!layer) {
+      if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>Clip Tools`;
       innerHtml = `<div class="text-center text-secondary py-4 small">Pilih layer Video, Audio, atau Gambar di timeline untuk membuka alat &amp; pengaturan klip.</div>`;
-    } else if (layer.type === 'audio' || layer.type === 'video') {
+    } else if (layer.type === 'audio') {
+      const ap = layer.audioProps || { volume: 1, fadeInFrames: 0, fadeOutFrames: 0, muted: false, voiceEffect: 'none', reduceNoise: false, normalize: false };
+      const beatCount = Array.isArray(this.app.project.beatMarkers) ? this.app.project.beatMarkers.length : 0;
+      const tab = this.activeClipToolTab || 'volume';
+      const voiceEffects = [
+        { id: 'none', label: 'Normal' },
+        { id: 'deep', label: 'Deep' },
+        { id: 'chipmunk', label: 'High' },
+        { id: 'robot', label: 'Robot' },
+        { id: 'radio', label: 'Radio' },
+        { id: 'echo', label: 'Echo' },
+        { id: 'reverb', label: 'Reverb' },
+        { id: 'megaphone', label: 'Megaphone' },
+        { id: 'synth', label: 'Synth' }
+      ];
+      const eqPresets = [
+        { id: 'flat', label: 'Flat' },
+        { id: 'bass_boost', label: 'Bass Boost' },
+        { id: 'vocal_clarity', label: 'Vocal Clarity' },
+        { id: 'bright', label: 'Bright' },
+        { id: 'warm', label: 'Warm' },
+        { id: 'telephone', label: 'Telephone' }
+      ];
+      const titleMap = {
+        volume: `<i class="bi bi-volume-up me-2 text-warning"></i>Volume Audio`,
+        fade: `<i class="bi bi-graph-up me-2 text-info"></i>Fade Audio`,
+        voicefx: `<i class="bi bi-soundwave me-2 text-info"></i>Voice Effect`,
+        speed: `<i class="bi bi-speedometer2 me-2 text-info"></i>Kecepatan Audio`,
+        clean: `<i class="bi bi-stars me-2 text-success"></i>Noise &amp; Normalize`,
+        dsp: `<i class="bi bi-sliders me-2 text-info"></i>Pitch &amp; EQ`,
+        beat: `<i class="bi bi-music-note-list me-2 text-warning"></i>Beat Audio`
+      };
+      if (titleEl) titleEl.innerHTML = titleMap[tab] || titleMap.volume;
+
+      if (tab === 'fade') {
+        const maxFade = Math.max(30, Math.min(300, Math.floor(((layer.endFrame ?? 90) - (layer.startFrame ?? 0)) / 2) || 150));
+        const fadeInVal = Math.max(0, Math.min(300, Math.round(Number(ap.fadeInFrames) || 0)));
+        const fadeOutVal = Math.max(0, Math.min(300, Math.round(Number(ap.fadeOutFrames) || 0)));
+        innerHtml = `
+          <div class="d-flex flex-column gap-3 py-1">
+            <div>
+              ${this._sliderHeadHtml({
+                labelHtml: `Fade In (<span id="lblAudFadeIn">${fadeInVal}f</span>)`,
+                infoTitle: 'Fade In',
+                infoText: 'Suara masuk perlahan di awal klip audio.'
+              })}
+              <div class="d-flex align-items-center gap-2">
+                <input id="audFadeInRange" type="range" min="0" max="${maxFade}" step="1" class="form-range flex-grow-1" value="${Math.min(fadeInVal, maxFade)}" />
+                <input id="audFadeIn" type="number" min="0" max="300" class="form-control form-control-sm text-center" style="width:68px;" value="${fadeInVal}" />
+              </div>
+            </div>
+            <div>
+              ${this._sliderHeadHtml({
+                labelHtml: `Fade Out (<span id="lblAudFadeOut">${fadeOutVal}f</span>)`,
+                infoTitle: 'Fade Out',
+                infoText: 'Suara memudar perlahan di akhir klip audio.'
+              })}
+              <div class="d-flex align-items-center gap-2">
+                <input id="audFadeOutRange" type="range" min="0" max="${maxFade}" step="1" class="form-range flex-grow-1" value="${Math.min(fadeOutVal, maxFade)}" />
+                <input id="audFadeOut" type="number" min="0" max="300" class="form-control form-control-sm text-center" style="width:68px;" value="${fadeOutVal}" />
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (tab === 'voicefx') {
+        innerHtml = `
+          <div class="py-1">
+            <label class="form-label small text-secondary mb-2">Pilih Efek Suara</label>
+            <div class="d-flex flex-wrap gap-2">
+              ${voiceEffects.map((ve) => `
+                <button type="button" class="btn btn-sm ${(ap.voiceEffect || 'none') === ve.id ? 'btn-info text-dark fw-semibold' : 'btn-outline-light'} px-3 py-1" data-voice-fx="${ve.id}">${ve.label}</button>
+              `).join('')}
+            </div>
+          </div>
+        `;
+      } else if (tab === 'speed') {
+        innerHtml = `
+          <div class="d-flex flex-column gap-2 py-1">
+            <div>
+              ${this._sliderHeadHtml({
+                labelHtml: `Kecepatan (<span id="lblAudSpeed">${(layer.speed || 1).toFixed(2)}x</span>)`,
+                infoTitle: 'Kecepatan Audio',
+                infoText: 'Mengatur kecepatan putar audio (0.25x lambat hingga 4.00x cepat).'
+              })}
+              <input id="audSpeed" type="range" min="0.25" max="4" step="0.05" class="form-range" value="${layer.speed || 1}" />
+            </div>
+            <div class="d-flex justify-content-between align-items-center pt-1">
+              <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" id="audPreservePitch" ${ap.preservePitch !== false ? 'checked' : ''} />
+                <label class="form-check-label small" for="audPreservePitch">Pertahankan Pitch (WSOLA)</label>
+              </div>
+              <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" id="audReverse" ${layer.reversed ? 'checked' : ''} />
+                <label class="form-check-label small text-info" for="audReverse">Reverse</label>
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (tab === 'clean') {
+        innerHtml = `
+          <div class="d-flex flex-column gap-2 py-1">
+            <div class="d-flex align-items-center justify-content-between p-2 rounded bg-dark border border-secondary-subtle">
+              <div>
+                <div class="small fw-semibold text-success">Noise Cut</div>
+                <div class="text-secondary" style="font-size:0.7rem;">Mengurangi suara bising latar belakang</div>
+              </div>
+              <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" id="audNoise" ${ap.reduceNoise ? 'checked' : ''} />
+              </div>
+            </div>
+            <div class="d-flex align-items-center justify-content-between p-2 rounded bg-dark border border-secondary-subtle">
+              <div>
+                <div class="small fw-semibold text-warning">Auto Normalize</div>
+                <div class="text-secondary" style="font-size:0.7rem;">Menyeimbangkan tingkat kekerasan suara otomatis</div>
+              </div>
+              <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" id="audNormalize" ${ap.normalize ? 'checked' : ''} />
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (tab === 'dsp') {
+        innerHtml = `
+          <div class="d-flex flex-column gap-3 py-1">
+            <div>
+              ${this._sliderHeadHtml({
+                labelHtml: `Pitch Shift (<span id="lblAudPitch">${(ap.pitchSemitones || 0) > 0 ? `+${Number(ap.pitchSemitones || 0).toFixed(1)}` : Number(ap.pitchSemitones || 0).toFixed(1)} st</span>)`,
+                infoTitle: 'Pitch Shift',
+                infoText: 'Menaikkan atau menurunkan tinggi nada suara dalam satuan semitone.'
+              })}
+              <input id="audPitchSemi" type="range" min="-12" max="12" step="0.5" class="form-range" value="${ap.pitchSemitones || 0}" />
+            </div>
+            <div>
+              <label class="form-label small text-secondary mb-1">Parametric EQ Preset</label>
+              <div class="d-flex flex-wrap gap-2">
+                ${eqPresets.map((eq) => `
+                  <button type="button" class="btn btn-sm ${(ap.eqPreset || 'flat') === eq.id ? 'btn-info text-dark fw-semibold' : 'btn-outline-light'} px-3 py-1" data-aud-eq="${eq.id}">${eq.label}</button>
+                `).join('')}
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (tab === 'beat') {
+        innerHtml = `
+          <div class="d-flex flex-column gap-2 py-1">
+            <div class="small text-secondary">Total penanda beat saat ini: <strong class="text-warning">${beatCount}</strong></div>
+            <div class="d-flex flex-wrap gap-2">
+              <button id="btnToggleBeatMarker" class="btn btn-sm btn-outline-warning px-3"><i class="bi bi-music-note-list me-1"></i>Tambah / Hapus Beat di Playhead</button>
+              <button id="btnAutoBeatDetect" class="btn btn-sm btn-info text-dark fw-semibold px-3" title="Auto-detect rhythm peaks"><i class="bi bi-activity me-1"></i>Auto Detect Beat</button>
+            </div>
+          </div>
+        `;
+      } else {
+        // Default: dedicated Volume panel ONLY
+        innerHtml = `
+          <div class="d-flex flex-column gap-2 py-1">
+            <div class="d-flex align-items-center justify-content-between mb-1">
+              <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" id="audMute" ${ap.muted ? 'checked' : ''} />
+                <label class="form-check-label small fw-semibold" for="audMute">Bisukan (Mute)</label>
+              </div>
+              <a href="#" id="btnAudVolKf" class="btn btn-xs btn-outline-info py-1 px-2 text-decoration-none"><i class="bi bi-diamond-fill me-1"></i>Keyframe</a>
+            </div>
+            <div>
+              ${this._sliderHeadHtml({
+                labelHtml: `Volume (<span id="lblAudVol">${Math.round((ap.volume ?? 1) * 100)}%</span>)`,
+                infoTitle: 'Volume Audio',
+                infoText: 'Mengatur keras-pelannya tingkat suara klip dari 0% hingga 200%.'
+              })}
+              <input id="audVol" type="range" min="0" max="2" step="0.05" class="form-range" value="${ap.volume ?? 1}" />
+            </div>
+          </div>
+        `;
+      }
+    } else if (layer.type === 'video') {
+      if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>Clip Tools`;
       const ap = layer.audioProps || { volume: 1, fadeInFrames: 0, fadeOutFrames: 0, muted: false, voiceEffect: 'none', reduceNoise: false };
       const beatCount = Array.isArray(this.app.project.beatMarkers) ? this.app.project.beatMarkers.length : 0;
       const voiceEffects = [
@@ -4136,15 +4313,22 @@ export class PanelsUI {
           const stState = this.app.stabilizerState || {};
           const stab = layer.stabilizer || null;
           const activeLevel = stab?.level || stState.level || 'recommended';
+          const presetObj = STABILIZE_PRESETS.find((p) => p.id === activeLevel) || STABILIZE_PRESETS[1];
+          const curStrength = Math.round(((stab?.strength ?? stState.strength ?? presetObj.smoothStrength) || 0.85) * 100);
+          const curSmoothing = Math.round(stab?.smoothing ?? stState.smoothing ?? presetObj.smoothRadius ?? 11);
+          const autoCropEnabled = stab ? (stab.autoCrop !== false) : (stState.autoCrop !== false);
           const rsEnabled = stab ? (stab.rollingShutterFix !== false) : (stState.rollingShutterFix !== false);
           const isBusy = Boolean(stState.isStabilizing && stState.targetLayerId === layer.id);
+          const engineBadge = stab?.engine === 'opencv'
+            ? `<span class="badge bg-success-subtle text-success" style="font-size:0.58rem;">OpenCV</span>`
+            : '';
           return `
             <div id="videoStabilizerCard" class="p-2 rounded bg-dark border border-secondary-subtle mb-2">
-              <div class="d-flex justify-content-between align-items-center mb-1">
-                <span class="small fw-semibold text-info"><i class="bi bi-camera-reels me-1"></i>Optical EIS + Mesh Stabilizer</span>
+              <div class="d-flex justify-content-between align-items-center mb-1 gap-1">
+                <span class="small fw-semibold text-info text-truncate"><i class="bi bi-camera-reels me-1"></i>Video Stabilizer ${engineBadge}</span>
                 ${stab?.frames?.length ? `
-                  <div class="d-flex align-items-center gap-2">
-                    <span class="badge bg-info-subtle text-info" style="font-size:0.62rem;">Crop ${stab.cropScale}x · Shake ${stab.avgShakePx}px</span>
+                  <div class="d-flex align-items-center gap-2 flex-shrink-0">
+                    <span class="badge bg-info-subtle text-info" style="font-size:0.62rem;">Crop ${stab.cropScale}x · ${stab.avgShakePx}px</span>
                     <div class="form-check form-switch mb-0">
                       <input class="form-check-input" type="checkbox" id="chkStabEnabled" ${stab.enabled ? 'checked' : ''} />
                     </div>
@@ -4156,6 +4340,26 @@ export class PanelsUI {
                   <button type="button" class="btn ${activeLevel === sp.id ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-stab-lvl="${sp.id}" ${isBusy ? 'disabled' : ''}>${sp.label}</button>
                 `).join('')}
               </div>
+              <div class="row g-2 mb-2">
+                <div class="col-6">
+                  <div class="d-flex justify-content-between small text-secondary" style="font-size:0.68rem;">
+                    <span>Strength</span><span id="stabStrengthVal">${curStrength}%</span>
+                  </div>
+                  <input type="range" class="form-range" id="rngStabStrength" min="0" max="100" step="1" value="${curStrength}" ${isBusy ? 'disabled' : ''} />
+                </div>
+                <div class="col-6">
+                  <div class="d-flex justify-content-between small text-secondary" style="font-size:0.68rem;">
+                    <span>Smoothing</span><span id="stabSmoothVal">${curSmoothing}</span>
+                  </div>
+                  <input type="range" class="form-range" id="rngStabSmoothing" min="1" max="30" step="1" value="${curSmoothing}" ${isBusy ? 'disabled' : ''} />
+                </div>
+              </div>
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <span class="small text-secondary" style="font-size:0.72rem;"><i class="bi bi-crop me-1"></i>Auto Crop (Anti Border Hitam)</span>
+                <div class="form-check form-switch mb-0">
+                  <input class="form-check-input" type="checkbox" id="chkStabAutoCrop" ${autoCropEnabled ? 'checked' : ''} ${isBusy ? 'disabled' : ''} />
+                </div>
+              </div>
               <div class="d-flex justify-content-between align-items-center mb-2">
                 <span class="small text-secondary" style="font-size:0.72rem;"><i class="bi bi-grid-3x3-gap me-1"></i>Rolling Shutter / Jello Fix</span>
                 <div class="form-check form-switch mb-0">
@@ -4164,7 +4368,7 @@ export class PanelsUI {
               </div>
               ${isBusy ? `
                 <div class="d-flex justify-content-between small mb-1">
-                  <span class="text-info">Analyzing sparse optical flow...</span>
+                  <span class="text-info">Analyzing optical flow (OpenCV)...</span>
                   <span id="stabPctLbl">${stState.progressPct || 0}%</span>
                 </div>
                 <div class="progress mf-export-progress mb-1">
@@ -4226,7 +4430,7 @@ export class PanelsUI {
         });
         this.app.showToast(`Volume keyframed (${Math.round(curVol * 100)}%) @ F${this.app.currentFrame}`);
       });
-      body.querySelector('#audMute').onchange = (e) => this.app.mutateProject(() => { ap.muted = e.target.checked; });
+      body.querySelector('#audMute')?.addEventListener('change', (e) => this.app.mutateProject(() => { ap.muted = e.target.checked; }));
       body.querySelector('#audNoise')?.addEventListener('change', (e) => {
         this.app.mutateProject(() => { ap.reduceNoise = e.target.checked; });
         this.app.showToast(e.target.checked ? 'Noise Reduction enabled' : 'Noise Reduction off');
@@ -4235,17 +4439,46 @@ export class PanelsUI {
         this.app.mutateProject(() => { ap.normalize = e.target.checked; });
         this.app.showToast(e.target.checked ? 'Auto Loudness Normalize On' : 'Normalize Off');
       });
-      body.querySelector('#audReverse').onchange = (e) => this.app.mutateProject(() => { layer.reversed = e.target.checked; });
+      body.querySelector('#audReverse')?.addEventListener('change', (e) => this.app.mutateProject(() => { layer.reversed = e.target.checked; }));
       if (layer.type === 'video') {
         body.querySelectorAll('[data-stab-lvl]').forEach((btn) => {
           btn.onclick = () => {
-            this.app.stabilizerState.level = btn.dataset.stabLvl;
+            const lvl = btn.dataset.stabLvl;
+            const pObj = STABILIZE_PRESETS.find((p) => p.id === lvl);
+            this.app.stabilizerState.level = lvl;
+            if (pObj) {
+              this.app.stabilizerState.strength = pObj.smoothStrength;
+              this.app.stabilizerState.smoothing = pObj.smoothRadius;
+            }
             if (layer.stabilizer?.frames?.length) {
-              this.app.recomputeStabilizerLevel(layer.id, btn.dataset.stabLvl);
+              this.app.recomputeStabilizerLevel(layer.id, lvl);
             } else {
               this.renderClipToolsPanel({ force: true });
             }
           };
+        });
+        body.querySelector('#rngStabStrength')?.addEventListener('input', (e) => {
+          const pct = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+          const lbl = body.querySelector('#stabStrengthVal');
+          if (lbl) lbl.textContent = `${pct}%`;
+          this.app.stabilizerState.strength = pct / 100;
+        });
+        body.querySelector('#rngStabStrength')?.addEventListener('change', (e) => {
+          const pct = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+          this.app.updateStabilizerParams(layer.id, { strength: pct / 100 });
+        });
+        body.querySelector('#rngStabSmoothing')?.addEventListener('input', (e) => {
+          const val = Math.max(1, Math.min(30, Math.round(Number(e.target.value) || 11)));
+          const lbl = body.querySelector('#stabSmoothVal');
+          if (lbl) lbl.textContent = String(val);
+          this.app.stabilizerState.smoothing = val;
+        });
+        body.querySelector('#rngStabSmoothing')?.addEventListener('change', (e) => {
+          const val = Math.max(1, Math.min(30, Math.round(Number(e.target.value) || 11)));
+          this.app.updateStabilizerParams(layer.id, { smoothing: val });
+        });
+        body.querySelector('#chkStabAutoCrop')?.addEventListener('change', (e) => {
+          this.app.updateStabilizerParams(layer.id, { autoCrop: e.target.checked });
         });
         body.querySelector('#chkStabEnabled')?.addEventListener('change', (e) => {
           this.app.toggleStabilizerEnabled(layer.id, e.target.checked);
@@ -4265,13 +4498,54 @@ export class PanelsUI {
         this.bindLayer3DExtrudeEvents(body, layer);
         this.bindLayerMotionBlurEvents(body, layer);
       }
-      this.bindLiveRange(body.querySelector('#audVol'), body.querySelector('#lblAudVol'), ap, 'volume', (v) => `${Math.round(v * 100)}%`);
+      const audVolEl = body.querySelector('#audVol');
+      if (audVolEl) {
+        this.bindLiveRange(audVolEl, body.querySelector('#lblAudVol'), ap, 'volume', (v) => `${Math.round(v * 100)}%`);
+      }
       const audSpeedEl = body.querySelector('#audSpeed');
       const lblAudSpeed = body.querySelector('#lblAudSpeed');
-      audSpeedEl.oninput = (e) => { if (lblAudSpeed) lblAudSpeed.textContent = `${Number(e.target.value).toFixed(2)}x`; };
-      audSpeedEl.onchange = (e) => this.app.mutateProject(() => TimelineEngine.setClipSpeed(this.app.project, layer.id, Number(e.target.value)));
-      body.querySelector('#audFadeIn').onchange = (e) => this.app.mutateProject(() => { ap.fadeInFrames = Number(e.target.value) || 0; });
-      body.querySelector('#audFadeOut').onchange = (e) => this.app.mutateProject(() => { ap.fadeOutFrames = Number(e.target.value) || 0; });
+      if (audSpeedEl) {
+        audSpeedEl.oninput = (e) => { if (lblAudSpeed) lblAudSpeed.textContent = `${Number(e.target.value).toFixed(2)}x`; };
+        audSpeedEl.onchange = (e) => this.app.mutateProject(() => TimelineEngine.setClipSpeed(this.app.project, layer.id, Number(e.target.value)));
+      }
+      const audFadeInEl = body.querySelector('#audFadeIn');
+      const audFadeInRange = body.querySelector('#audFadeInRange');
+      const lblAudFadeIn = body.querySelector('#lblAudFadeIn');
+      if (audFadeInRange) {
+        audFadeInRange.oninput = (e) => {
+          const v = Math.max(0, Math.round(Number(e.target.value) || 0));
+          if (audFadeInEl) audFadeInEl.value = String(v);
+          if (lblAudFadeIn) lblAudFadeIn.textContent = `${v}f`;
+        };
+        audFadeInRange.onchange = (e) => this.app.mutateProject(() => { ap.fadeInFrames = Math.max(0, Math.round(Number(e.target.value) || 0)); });
+      }
+      if (audFadeInEl) {
+        audFadeInEl.onchange = (e) => {
+          const v = Math.max(0, Math.min(300, Math.round(Number(e.target.value) || 0)));
+          if (audFadeInRange) audFadeInRange.value = String(Math.min(v, Number(audFadeInRange.max) || 300));
+          if (lblAudFadeIn) lblAudFadeIn.textContent = `${v}f`;
+          this.app.mutateProject(() => { ap.fadeInFrames = v; });
+        };
+      }
+      const audFadeOutEl = body.querySelector('#audFadeOut');
+      const audFadeOutRange = body.querySelector('#audFadeOutRange');
+      const lblAudFadeOut = body.querySelector('#lblAudFadeOut');
+      if (audFadeOutRange) {
+        audFadeOutRange.oninput = (e) => {
+          const v = Math.max(0, Math.round(Number(e.target.value) || 0));
+          if (audFadeOutEl) audFadeOutEl.value = String(v);
+          if (lblAudFadeOut) lblAudFadeOut.textContent = `${v}f`;
+        };
+        audFadeOutRange.onchange = (e) => this.app.mutateProject(() => { ap.fadeOutFrames = Math.max(0, Math.round(Number(e.target.value) || 0)); });
+      }
+      if (audFadeOutEl) {
+        audFadeOutEl.onchange = (e) => {
+          const v = Math.max(0, Math.min(300, Math.round(Number(e.target.value) || 0)));
+          if (audFadeOutRange) audFadeOutRange.value = String(Math.min(v, Number(audFadeOutRange.max) || 300));
+          if (lblAudFadeOut) lblAudFadeOut.textContent = `${v}f`;
+          this.app.mutateProject(() => { ap.fadeOutFrames = v; });
+        };
+      }
       body.querySelectorAll('[data-voice-fx]').forEach((btn) => {
         btn.onclick = () => {
           const vfx = btn.dataset.voiceFx;
@@ -4283,13 +4557,16 @@ export class PanelsUI {
         this.app.mutateProject(() => { ap.preservePitch = e.target.checked; });
         this.app.showToast(e.target.checked ? 'WSOLA Pitch Preservation On' : 'Chipmunk/Resample Speed Mode');
       });
-      this.bindLiveRange(
-        body.querySelector('#audPitchSemi'),
-        body.querySelector('#lblAudPitch'),
-        ap,
-        'pitchSemitones',
-        (v) => `${v > 0 ? '+' : ''}${Number(v).toFixed(1)} st`
-      );
+      const audPitchEl = body.querySelector('#audPitchSemi');
+      if (audPitchEl) {
+        this.bindLiveRange(
+          audPitchEl,
+          body.querySelector('#lblAudPitch'),
+          ap,
+          'pitchSemitones',
+          (v) => `${v > 0 ? '+' : ''}${Number(v).toFixed(1)} st`
+        );
+      }
       body.querySelectorAll('[data-aud-eq]').forEach((btn) => {
         btn.onclick = () => {
           const eqId = btn.dataset.audEq || 'flat';
@@ -7887,7 +8164,7 @@ export class PanelsUI {
             Susun atau rapatkan 2 klip Video/Gambar berurutan di timeline tanpa celah untuk memakai Transisi.
           </div>
           <div class="small text-info-emphasis" style="font-size:0.7rem;">
-            Untuk animasi gerak satu klip saja (In / Out / Combo), gunakan menu <strong>Animation</strong>.
+            Untuk animasi gerak satu klip saja (In / Loop / Out), gunakan menu <strong>Animation</strong>.
           </div>
         </div>
       `);
@@ -8101,13 +8378,27 @@ export class PanelsUI {
       ? `<span class="d-inline-block rounded-circle ms-1 align-middle border border-light" style="width:10px;height:10px;background:${trackData.colorSignature.hex};" title="Color-Lock ${trackData.colorSignature.hex}"></span>`
       : '';
 
+    const planarData = srcLayer?.planarTrackData || null;
+    const pinnedPlanarLayers = this.app.project.layers.filter(
+      (l) => l.planarPin?.sourceLayerId === srcLayer?.id
+    );
+    const candidates = Array.isArray(tr.candidatePoints) ? tr.candidatePoints : [];
+    const selectedCandIds = new Set(Array.isArray(tr.selectedCandidateIds) ? tr.selectedCandidateIds : []);
+    const trackDir = tr.multiDirection || 'both';
+    const isSceneMode = mode === 'scene';
+    const isPlanarMode = mode === 'planar';
+    const isManualMode = mode === 'manual';
+
     return `
       <div class="btn-group btn-group-sm w-100 mb-2">
-        <button id="btnTrkModeScene" type="button" class="btn ${mode !== 'manual' ? 'btn-warning text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" ${tr.isTracking ? 'disabled' : ''}>
-          <i class="bi bi-x-diamond-fill me-1"></i>Auto 3D Scene (Titik X)
+        <button id="btnTrkModeScene" type="button" class="btn ${isSceneMode ? 'btn-warning text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" ${tr.isTracking ? 'disabled' : ''}>
+          <i class="bi bi-x-diamond-fill me-1"></i>Titik X
         </button>
-        <button id="btnTrkModeManual" type="button" class="btn ${mode === 'manual' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" ${tr.isTracking ? 'disabled' : ''}>
-          <i class="bi bi-crosshair me-1"></i>Manual 1 Titik (+)
+        <button id="btnTrkModePlanar" type="button" class="btn ${isPlanarMode ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" ${tr.isTracking ? 'disabled' : ''}>
+          <i class="bi bi-bounding-box me-1"></i>Planar 4-Titik
+        </button>
+        <button id="btnTrkModeManual" type="button" class="btn ${isManualMode ? 'btn-light text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" ${tr.isTracking ? 'disabled' : ''}>
+          <i class="bi bi-crosshair me-1"></i>Manual (+)
         </button>
       </div>
 
@@ -8120,16 +8411,78 @@ export class PanelsUI {
         </div>
         <div class="col-5">
           <button id="btnTrkAimToggle" class="btn btn-sm w-100 ${tr.active ? 'btn-warning text-dark fw-semibold' : 'btn-outline-warning'}">
-            <i class="bi ${mode !== 'manual' ? 'bi-x-lg' : 'bi-crosshair'} me-1"></i>${tr.active ? (mode !== 'manual' ? 'Titik X: ON' : 'Aiming On') : (mode !== 'manual' ? 'Tampilkan X' : 'Aim Target')}
+            <i class="bi ${isPlanarMode ? 'bi-bounding-box' : (isSceneMode ? 'bi-x-lg' : 'bi-crosshair')} me-1"></i>${tr.active ? (isPlanarMode ? 'Quad: ON' : (isSceneMode ? 'Titik X: ON' : 'Aiming On')) : (isPlanarMode ? 'Tampil Quad' : (isSceneMode ? 'Tampilkan X' : 'Aim Target'))}
           </button>
         </div>
       </div>
 
-      ${mode !== 'manual' ? `
+      ${isPlanarMode ? `
+        ${tr.isTracking ? `
+          <div class="p-2 rounded bg-dark border border-info-subtle mb-2">
+            <div class="d-flex justify-content-between small mb-1">
+              <span class="text-info fw-semibold"><i class="bi bi-cpu me-1"></i>OpenCV Planar Homography Tracking...</span>
+              <span id="trkPctLbl" class="fw-bold text-info">${tr.progressPct}%</span>
+            </div>
+            <div class="progress mf-export-progress mb-1">
+              <div class="progress-bar bg-info" style="width:${tr.progressPct}%"></div>
+            </div>
+            <div class="d-flex justify-content-between align-items-center gap-2">
+              <span id="trkDetailLbl" class="small text-secondary text-truncate">${this.esc(tr.progressDetail)}</span>
+              <button id="btnTrkCancel" class="btn btn-xs btn-outline-danger py-0 px-2 flex-shrink-0">Stop</button>
+            </div>
+          </div>
+        ` : `
+          <div class="p-2 rounded bg-dark border border-info-subtle mb-2">
+            <div class="d-flex justify-content-between align-items-center mb-1">
+              <span class="small fw-semibold text-info"><i class="bi bi-bounding-box me-1"></i>Planar Tracking <span class="badge bg-success-subtle text-success" style="font-size:0.58rem;">OpenCV</span></span>
+              <div class="d-flex gap-1">
+                <button id="btnPlanarResetQuad" type="button" class="btn btn-xs btn-outline-warning py-0 px-2">Reset Quad</button>
+                ${planarData?.frames?.length ? `<button id="btnPlanarClear" type="button" class="btn btn-xs btn-outline-danger py-0 px-2">Hapus</button>` : ''}
+              </div>
+            </div>
+            <div class="small text-secondary mb-2" style="font-size:0.72rem;">Geser 4 sudut <strong>TL / TR / BR / BL</strong> pada permukaan datar di preview (dinding, layar, poster, papan), lalu jalankan tracking.</div>
+            <div class="d-flex gap-1 mb-2">
+              <button id="btnPlanarTrackBack" type="button" class="btn btn-sm btn-outline-info flex-grow-1"><i class="bi bi-skip-backward-fill me-1"></i>Mundur</button>
+              <button id="btnPlanarTrackBoth" type="button" class="btn btn-sm btn-info text-dark fw-bold flex-grow-1"><i class="bi bi-arrows-expand-vertical me-1"></i>Maju+Mundur</button>
+              <button id="btnPlanarTrackFwd" type="button" class="btn btn-sm mf-btn-accent fw-semibold flex-grow-1">Maju<i class="bi bi-skip-forward-fill ms-1"></i></button>
+            </div>
+            ${planarData?.frames?.length ? `
+              <div class="small text-success mb-2" style="font-size:0.72rem;">
+                <i class="bi bi-check-circle-fill me-1"></i>Tersimpan: F${planarData.startFrame} → F${planarData.endFrame} (${planarData.frames.length} frame · ${Math.round((planarData.avgConfidence || 0) * 100)}%${planarData.usedProxyAnalysis ? ' · Proxy' : ''})
+              </div>
+              <div class="input-group input-group-sm mb-2">
+                <input id="trkPlanarNewTextVal" type="text" class="form-control" placeholder="Ketik teks untuk ditempel..." value="LUKRIS 3D" />
+                <button id="btnPinPlanarNewText" type="button" class="btn mf-btn-accent fw-semibold">
+                  <i class="bi bi-pin-angle-fill me-1"></i>Tempel Teks
+                </button>
+              </div>
+              ${pinnableLayers.length > 0 ? `
+                <div class="input-group input-group-sm mb-2">
+                  <select id="trkPlanarTargetLayerSel" class="form-select">
+                    ${pinnableLayers.map((l) => `<option value="${l.id}">${this.esc(l.name)} (${l.type})</option>`).join('')}
+                  </select>
+                  <button id="btnPinPlanarExistingLayer" type="button" class="btn btn-outline-info">Tempel Sticker/Img</button>
+                </div>
+              ` : ''}
+              ${pinnedPlanarLayers.length > 0 ? `
+                <div class="border-top border-secondary-subtle pt-2 mt-1">
+                  <div class="small text-secondary mb-1">Layer Ter-Pin ke Permukaan Planar (Perspektif GLES):</div>
+                  ${pinnedPlanarLayers.map((pl) => `
+                    <div class="d-flex align-items-center justify-content-between gap-1 mb-1">
+                      <span class="small text-light text-truncate">${this.esc(pl.name)} <span class="text-secondary">(${pl.type})</span></span>
+                      <button type="button" class="btn btn-xs btn-outline-danger py-0 px-2" data-unpin-planar="${pl.id}">Lepas</button>
+                    </div>
+                  `).join('')}
+                </div>
+              ` : ''}
+            ` : ''}
+          </div>
+        `}
+      ` : isSceneMode ? `
         ${tr.isTracking ? `
           <div class="p-2 rounded bg-dark border border-warning-subtle mb-2">
             <div class="d-flex justify-content-between small mb-1">
-              <span class="text-warning fw-semibold"><i class="bi bi-cpu me-1"></i>Menganalisis titik fitur X di seluruh video...</span>
+              <span class="text-warning fw-semibold"><i class="bi bi-cpu me-1"></i>Menganalisis titik fitur X (OpenCV)...</span>
               <span id="trkPctLbl" class="fw-bold text-warning">${tr.progressPct}%</span>
             </div>
             <div class="progress mf-export-progress mb-1">
@@ -8140,22 +8493,46 @@ export class PanelsUI {
               <button id="btnTrkCancel" class="btn btn-xs btn-outline-danger py-0 px-2 flex-shrink-0">Stop</button>
             </div>
           </div>
-        ` : !sceneData?.tracks?.length ? `
-          <div class="p-3 rounded bg-dark border border-secondary-subtle text-center mb-2">
-            <div class="small text-light fw-semibold mb-1">Keyflow Auto 3D Camera Tracker</div>
-            <div class="small text-secondary mb-2">Memindai video &amp; memunculkan 5–14 tanda <strong>X</strong> per frame otomatis untuk menempelkan teks pada tembok, pinggir jalan, atau objek bergerak.</div>
-            <button id="btnStartAutoSceneTrack" type="button" class="btn btn-sm btn-warning text-dark fw-bold w-100">
-              <i class="bi bi-magic me-1"></i>Mulai Analisis Tracking (X)
-            </button>
-          </div>
         ` : `
+          <div class="p-2 rounded bg-dark border border-secondary-subtle mb-2">
+            <div class="d-flex justify-content-between align-items-center mb-1">
+              <span class="small fw-semibold text-warning"><i class="bi bi-x-lg me-1"></i>Deteksi &amp; Multi-Point Tracking <span class="badge bg-success-subtle text-success" style="font-size:0.58rem;">OpenCV</span></span>
+              ${candidates.length ? `<button id="btnClearCandX" type="button" class="btn btn-xs btn-outline-secondary py-0 px-2">Tutup</button>` : ''}
+            </div>
+            <div class="d-flex gap-1 mb-2">
+              <button id="btnDetectFeaturesX" type="button" class="btn btn-xs btn-outline-info flex-grow-1 py-1 fw-semibold">
+                <i class="bi bi-bullseye me-1"></i>Deteksi Titik X @ F${curFrame}
+              </button>
+              <button id="btnStartAutoSceneTrack" type="button" class="btn btn-xs btn-warning text-dark flex-grow-1 py-1 fw-bold">
+                <i class="bi bi-magic me-1"></i>Auto Scan Semua
+              </button>
+            </div>
+            ${candidates.length > 0 ? `
+              <div class="small text-secondary mb-1" style="font-size:0.7rem;">Tap titik <strong>X</strong> di video atau pilih di bawah (${selectedCandIds.size} dipilih):</div>
+              <div class="d-flex gap-1 overflow-x-auto pb-1 mb-2" data-scroll-key="tracker_cand_x_chips">
+                ${candidates.map((cp) => {
+                  const picked = selectedCandIds.has(cp.id);
+                  return `<button type="button" class="btn btn-xs ${picked ? 'btn-warning text-dark fw-bold' : 'btn-outline-secondary'} flex-shrink-0 py-0 px-2" data-cand-x-toggle="${cp.id}">${this.esc(cp.label)}</button>`;
+                }).join('')}
+              </div>
+              <div class="d-flex gap-1">
+                <button type="button" class="btn btn-xs btn-outline-info flex-grow-1 py-1" data-multi-track-dir="backward" ${selectedCandIds.size === 0 ? 'disabled' : ''}><i class="bi bi-skip-backward-fill me-1"></i>Mundur</button>
+                <button type="button" class="btn btn-xs btn-warning text-dark fw-bold flex-grow-1 py-1" data-multi-track-dir="both" ${selectedCandIds.size === 0 ? 'disabled' : ''}>Track ${selectedCandIds.size} X</button>
+                <button type="button" class="btn btn-xs mf-btn-accent fw-semibold flex-grow-1 py-1" data-multi-track-dir="forward" ${selectedCandIds.size === 0 ? 'disabled' : ''}>Maju<i class="bi bi-skip-forward-fill ms-1"></i></button>
+              </div>
+            ` : !sceneData?.tracks?.length ? `
+              <div class="small text-secondary text-center" style="font-size:0.72rem;">Deteksi banyak titik <strong>X</strong> lalu pilih 1 atau beberapa titik sekaligus untuk dilacak maju/mundur.</div>
+            ` : ''}
+          </div>
+        `}
+        ${!tr.isTracking && sceneData?.tracks?.length ? `
           <div class="p-2 rounded bg-dark border border-info-subtle mb-2">
             <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
               <div class="small fw-semibold text-info">
                 <i class="bi bi-x-lg text-warning me-1"></i>${sceneData.tracks.length} titik X · <strong>${activeSceneTracks.length} X aktif @ F${curFrame}</strong>
+                ${sceneData.engine === 'opencv' ? `<span class="badge bg-success-subtle text-success ms-1" style="font-size:0.56rem;">OpenCV</span>` : ''}
               </div>
               <div class="d-flex gap-1">
-                <button id="btnStartAutoSceneTrack" type="button" class="btn btn-xs btn-outline-warning py-0 px-2" title="Analisis Ulang Video">Track Ulang</button>
                 <button id="btnSceneTrkClear" type="button" class="btn btn-xs btn-outline-danger py-0 px-2">Hapus</button>
               </div>
             </div>
@@ -8236,7 +8613,7 @@ export class PanelsUI {
               </div>
             ` : ''}
           </div>
-        `}
+        ` : ''}
       ` : `
         <div class="row g-2 mb-2">
           <div class="col-3">
@@ -8374,6 +8751,14 @@ export class PanelsUI {
       this.renderTrackerPanel({ force: true });
     });
 
+    body.querySelector('#btnTrkModePlanar')?.addEventListener('click', () => {
+      tr.mode = 'planar';
+      tr.active = true;
+      this.app.ensureDefaultPlanarCorners();
+      this.app.syncTrackerOverlay();
+      this.renderTrackerPanel({ force: true });
+    });
+
     body.querySelector('#btnTrkModeManual')?.addEventListener('click', () => {
       tr.mode = 'manual';
       tr.active = true;
@@ -8381,9 +8766,71 @@ export class PanelsUI {
       this.renderTrackerPanel({ force: true });
     });
 
+    body.querySelector('#btnDetectFeaturesX')?.addEventListener('click', () => {
+      this.app.detectTrackerFeaturePoints();
+    });
+
+    body.querySelector('#btnClearCandX')?.addEventListener('click', () => {
+      tr.candidatePoints = [];
+      tr.selectedCandidateIds = [];
+      this.app.syncTrackerOverlay();
+      this.renderTrackerPanel({ force: true });
+    });
+
+    body.querySelectorAll('[data-cand-x-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.app.toggleCandidateFeaturePoint(btn.dataset.candXToggle);
+      });
+    });
+
+    body.querySelectorAll('[data-multi-track-dir]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.app.runMultiPointXTrack(btn.dataset.multiTrackDir || 'both');
+      });
+    });
+
+    body.querySelector('#btnPlanarResetQuad')?.addEventListener('click', () => {
+      this.app.resetPlanarCorners();
+    });
+
+    body.querySelector('#btnPlanarClear')?.addEventListener('click', () => {
+      this.app.mutateProject(() => { srcLayer.planarTrackData = null; });
+      tr.editingPlanarAnchor = true;
+      this.app.syncTrackerOverlay();
+      this.renderTrackerPanel({ force: true });
+    });
+
+    body.querySelector('#btnPlanarTrackBack')?.addEventListener('click', () => {
+      this.app.runPlanarSurfaceTrack('backward');
+    });
+    body.querySelector('#btnPlanarTrackBoth')?.addEventListener('click', () => {
+      this.app.runPlanarSurfaceTrack('both');
+    });
+    body.querySelector('#btnPlanarTrackFwd')?.addEventListener('click', () => {
+      this.app.runPlanarSurfaceTrack('forward');
+    });
+
+    body.querySelector('#btnPinPlanarNewText')?.addEventListener('click', () => {
+      const txt = body.querySelector('#trkPlanarNewTextVal')?.value?.trim() || 'LUKRIS 3D';
+      this.app.pinNewTextToPlanar(srcLayer, txt);
+    });
+
+    body.querySelector('#btnPinPlanarExistingLayer')?.addEventListener('click', () => {
+      const targetId = body.querySelector('#trkPlanarTargetLayerSel')?.value;
+      if (targetId) this.app.pinExistingLayerToPlanar(srcLayer, targetId);
+    });
+
+    body.querySelectorAll('[data-unpin-planar]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.app.unpinPlanarLayer(btn.dataset.unpinPlanar);
+      });
+    });
+
     body.querySelector('#trkSourceSel')?.addEventListener('change', (e) => {
       tr.sourceLayerId = e.target.value;
       tr.active = true;
+      tr.candidatePoints = [];
+      tr.selectedCandidateIds = [];
       this.app.syncTrackerOverlay();
       this.renderTrackerPanel({ force: true });
     });

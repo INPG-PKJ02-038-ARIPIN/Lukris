@@ -11,7 +11,11 @@ import {
 } from './bgRemovalEngine.js';
 import { decodeAnimatedGif } from '../utils/gifDecoder.js';
 import { Mat4 } from '../utils/mat4.js';
-import { resolveSurfaceOrientation } from './trackerEngine.js';
+import {
+  resolveSurfaceOrientation,
+  getPlanarCornersAtFrame,
+  computePlanarHomographyMat4
+} from './trackerEngine.js';
 import { SharedThreeWorld } from './threeWorldEngine.js';
 import { GsapMotionEngine } from './gsapEngine.js';
 
@@ -1442,8 +1446,24 @@ export class RendererEngine {
         return null;
       }
 
-      const buildMvp = (pTf, tf, trState) => {
+      const buildMvp = (pTf, tf, trState, evalFrame = subFrame) => {
         if (isAdjustment) return Array.from(Mat4.scale(Mat4.identity(), 2, 2, 1));
+        if (layer.planarPin?.sourceLayerId) {
+          const pinSrc = project.layers.find((pl) => pl.id === layer.planarPin.sourceLayerId);
+          const pinCorners = pinSrc?.planarTrackData
+            ? getPlanarCornersAtFrame(pinSrc.planarTrackData, evalFrame)
+            : null;
+          if (pinCorners) {
+            const h4 = computePlanarHomographyMat4(pinCorners, {
+              flipX: Boolean(layer.flipX),
+              flipY: Boolean(layer.flipY),
+              inset: Number(layer.planarPin.inset) || 0
+            });
+            if (h4) {
+              return Array.from(Mat4.multiply(projMat, Mat4.multiply(viewMat, h4)));
+            }
+          }
+        }
         let model = Mat4.identity();
         if (pTf) {
           model = Mat4.translate(model, pTf.x, -pTf.y, isFlat2DPreview ? 0 : (pTf.z || 0));
@@ -1499,7 +1519,7 @@ export class RendererEngine {
           const pose = computePoseMvpAlpha(effFrame, mbWeights[ls]);
           const tSec = layer.type === 'video' ? this._computeVideoTargetTime(layer, effFrame, fps, null, mediaItem) : 0;
           subPasses.push({
-            mvp: buildMvp(pose.pTf, pose.tf, pose.trState),
+            mvp: buildMvp(pose.pTf, pose.tf, pose.trState, effFrame),
             alpha: pose.alpha,
             timeMs: Math.max(0, Math.round(tSec * 1000)),
             timeSec: (effFrame - layer.startFrame) / fps
@@ -1969,6 +1989,7 @@ export class RendererEngine {
       const l = project.layers[i];
       if (!l.visible || l.type === 'audio' || l.type === 'group' || l.type === 'camera') continue;
       if (frame < l.startFrame || frame > l.endFrame) continue;
+      if (l.planarPin?.sourceLayerId) return null;
       if (l.parentId) {
         const p = layersById.get(l.parentId);
         if (p && (!p.visible || frame < p.startFrame || frame > p.endFrame)) continue;
@@ -2207,6 +2228,7 @@ export class RendererEngine {
     const isDirectExport = Boolean(opts?.isDirectExport);
     if (!fullNative || isDirectExport || !project || !Array.isArray(project.layers)) return null;
     if (this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') return null;
+    if (project.layers.some((l) => l?.visible && l?.planarPin?.sourceLayerId)) return null;
 
     const f0 = Math.floor(Number(startFrame));
     if (!Number.isFinite(f0) || f0 < 0) return null;
@@ -6305,11 +6327,12 @@ export class RendererEngine {
 
   hasThreeWorldContent(project, frame = 0, allowPending = false) {
     if (!project) return false;
+    const layers = project.layers || [];
+    if (layers.length === 0) return false;
     const w3d = project.world3d;
     if (w3d && ((w3d.skybox && w3d.skybox !== 'none') || w3d.fogEnabled || w3d.floorEnabled)) {
       return true;
     }
-    const layers = project.layers || [];
     for (let i = 0; i < layers.length; i++) {
       const l = layers[i];
       if (!l || !l.visible || frame < l.startFrame || frame > l.endFrame) continue;
@@ -6323,11 +6346,12 @@ export class RendererEngine {
 
   projectHasThreeWorldOrExtrude(project) {
     if (!project) return false;
+    const layers = project.layers || [];
+    if (layers.length === 0) return false;
     const w3d = project.world3d;
     if (w3d && ((w3d.skybox && w3d.skybox !== 'none') || w3d.fogEnabled || w3d.floorEnabled)) {
       return true;
     }
-    const layers = project.layers || [];
     for (let i = 0; i < layers.length; i++) {
       const l = layers[i];
       if (!l || !l.visible) continue;
@@ -6462,6 +6486,7 @@ export class RendererEngine {
 
   hasAny3DContentAtFrame(project, frame, allowPending = false) {
     if (!project) return false;
+    if (!Array.isArray(project.layers) || project.layers.length === 0) return false;
     if (project.camera?.enabled) return true;
     const w3d = project.world3d;
     if (w3d && ((w3d.skybox && w3d.skybox !== 'none') || w3d.fogEnabled || w3d.floorEnabled)) {
@@ -7747,8 +7772,27 @@ export class RendererEngine {
             Mat4.translateInPlace(modelMat, -tf.anchorX, tf.anchorY, 0);
             Mat4.scaleInPlace(modelMat, drawable.w, drawable.h, isExtruded3D ? effExtrude : 1);
 
-            Mat4.multiplyInto(vmMat, viewMat, modelMat);
-            mvp = Mat4.multiplyInto(mvpMat, projMat, vmMat);
+            let planarH4 = null;
+            if (layer.planarPin?.sourceLayerId) {
+              const pinSrc = project.layers.find((pl) => pl.id === layer.planarPin.sourceLayerId);
+              const pinCorners = pinSrc?.planarTrackData
+                ? getPlanarCornersAtFrame(pinSrc.planarTrackData, frame)
+                : null;
+              if (pinCorners) {
+                planarH4 = computePlanarHomographyMat4(pinCorners, {
+                  flipX: Boolean(layer.flipX),
+                  flipY: Boolean(layer.flipY),
+                  inset: Number(layer.planarPin.inset) || 0
+                });
+              }
+            }
+            if (planarH4) {
+              Mat4.multiplyInto(vmMat, viewMat, planarH4);
+              mvp = Mat4.multiplyInto(mvpMat, projMat, vmMat);
+            } else {
+              Mat4.multiplyInto(vmMat, viewMat, modelMat);
+              mvp = Mat4.multiplyInto(mvpMat, projMat, vmMat);
+            }
             this.getOrCreateTexture(compositor, drawable.cacheKey || layer.mediaId || layer.id, drawable.el, drawable.token ?? null);
             texelW = Math.max(1, drawable.w);
             texelH = Math.max(1, drawable.h);
@@ -10005,12 +10049,89 @@ export class RendererEngine {
     const srcLayer = project.layers.find((l) => l.id === tr.sourceLayerId);
     const roundFrame = Math.round(frame);
     this.lastSceneTrackerPoints = [];
+    this.lastCandidateTrackerPoints = [];
+    this.lastPlanarHandles = [];
+
+    // OpenCV Planar 4-Corner Perspective Quad Mode
+    if (tr.mode === 'planar') {
+      this.lastTrackerBox = null;
+      const trackedCorners = (!tr.editingPlanarAnchor && srcLayer?.planarTrackData?.frames?.length)
+        ? getPlanarCornersAtFrame(srcLayer.planarTrackData, frame)
+        : null;
+      const corners = trackedCorners || tr.planarCorners;
+      if (Array.isArray(corners) && corners.length === 4) {
+        const pts = corners.map((c) => ({
+          rx: (project.width / 2 + (Number(c.x) || 0)) * sx,
+          ry: (project.height / 2 + (Number(c.y) || 0)) * sy
+        }));
+        octx.save();
+        // Translucent fill
+        octx.fillStyle = trackedCorners ? 'rgba(0, 229, 255, 0.12)' : 'rgba(255, 171, 64, 0.14)';
+        octx.beginPath();
+        octx.moveTo(pts[0].rx, pts[0].ry);
+        octx.lineTo(pts[1].rx, pts[1].ry);
+        octx.lineTo(pts[2].rx, pts[2].ry);
+        octx.lineTo(pts[3].rx, pts[3].ry);
+        octx.closePath();
+        octx.fill();
+
+        // 3x3 internal perspective-like grid lines
+        octx.strokeStyle = trackedCorners ? 'rgba(0, 229, 255, 0.45)' : 'rgba(255, 171, 64, 0.45)';
+        octx.lineWidth = 1;
+        for (const t of [1 / 3, 2 / 3]) {
+          octx.beginPath();
+          octx.moveTo(pts[0].rx + (pts[1].rx - pts[0].rx) * t, pts[0].ry + (pts[1].ry - pts[0].ry) * t);
+          octx.lineTo(pts[3].rx + (pts[2].rx - pts[3].rx) * t, pts[3].ry + (pts[2].ry - pts[3].ry) * t);
+          octx.moveTo(pts[0].rx + (pts[3].rx - pts[0].rx) * t, pts[0].ry + (pts[3].ry - pts[0].ry) * t);
+          octx.lineTo(pts[1].rx + (pts[2].rx - pts[1].rx) * t, pts[1].ry + (pts[2].ry - pts[1].ry) * t);
+          octx.stroke();
+        }
+
+        // Quad border
+        octx.strokeStyle = trackedCorners ? '#00E5FF' : '#FFAB40';
+        octx.lineWidth = 2.4;
+        octx.beginPath();
+        octx.moveTo(pts[0].rx, pts[0].ry);
+        octx.lineTo(pts[1].rx, pts[1].ry);
+        octx.lineTo(pts[2].rx, pts[2].ry);
+        octx.lineTo(pts[3].rx, pts[3].ry);
+        octx.closePath();
+        octx.stroke();
+
+        // Corner handles (TL, TR, BR, BL)
+        const labels = ['TL', 'TR', 'BR', 'BL'];
+        pts.forEach((p, idx) => {
+          const isActive = tr.activePlanarCorner === idx;
+          octx.fillStyle = isActive ? '#FFFFFF' : (trackedCorners ? '#00E5FF' : '#FFAB40');
+          octx.strokeStyle = '#0B0F17';
+          octx.lineWidth = 2;
+          octx.beginPath();
+          octx.arc(p.rx, p.ry, isActive ? 10 : 8, 0, Math.PI * 2);
+          octx.fill();
+          octx.stroke();
+
+          octx.font = 'bold 10px sans-serif';
+          octx.fillStyle = '#FFFFFF';
+          octx.textAlign = 'center';
+          octx.textBaseline = 'bottom';
+          octx.fillText(labels[idx], p.rx, p.ry - 10);
+
+          this.lastPlanarHandles.push({ index: idx, rx: p.rx, ry: p.ry });
+        });
+        octx.restore();
+      }
+      return;
+    }
+
+    // Detected Candidate X Feature Points (for user multi-point selection before tracking)
+    const hasCandidates = Array.isArray(tr.candidatePoints) && tr.candidatePoints.length > 0;
+    const selectedCandSet = new Set(Array.isArray(tr.selectedCandidateIds) ? tr.selectedCandidateIds : []);
 
     // Keyflow Multi-Point Auto 3D Scene X Markers Mode
     const hasSceneTracks = Boolean(srcLayer?.sceneTrackData?.tracks?.length);
     const isLiveSceneScan = Boolean(tr.isTracking && tr.mode !== 'manual' && Array.isArray(tr.livePreviewPoints));
 
-    if (tr.mode !== 'manual' && (isLiveSceneScan || hasSceneTracks)) {
+    if (tr.mode !== 'manual' && (isLiveSceneScan || hasCandidates || hasSceneTracks)) {
       this.lastTrackerBox = null;
 
       if (isLiveSceneScan) {
@@ -10022,7 +10143,29 @@ export class RendererEngine {
         return;
       }
 
-      const tracks = srcLayer.sceneTrackData.tracks;
+      if (hasCandidates) {
+        for (const cp of tr.candidatePoints) {
+          const rx = (project.width / 2 + cp.x) * sx;
+          const ry = (project.height / 2 + cp.y) * sy;
+          const isPicked = selectedCandSet.has(cp.id);
+          this._drawSceneXMarker(octx, rx, ry, cp.label, {
+            selected: isPicked,
+            showLabel: isPicked || tr.candidatePoints.length <= 24,
+            badgeText: isPicked ? 'PILIH' : ''
+          });
+          this.lastCandidateTrackerPoints.push({
+            id: cp.id,
+            label: cp.label,
+            rx,
+            ry,
+            x: cp.x,
+            y: cp.y
+          });
+        }
+        if (!hasSceneTracks) return;
+      }
+
+      const tracks = srcLayer?.sceneTrackData?.tracks || [];
       const activeAtFrame = [];
       for (const track of tracks) {
         if (!track?.points?.length) continue;
@@ -10037,19 +10180,22 @@ export class RendererEngine {
         activeAtFrame.push({ track, pt });
       }
 
+      const multiSelSet = new Set(Array.isArray(tr.selectedSceneTrackIds) ? tr.selectedSceneTrackIds : []);
       const selTrackObj = activeAtFrame.find((it) => it.track.id === tr.selectedSceneTrackId)
         || activeAtFrame[0]
         || null;
 
-      // Draw motion trail for currently selected X marker
-      if (selTrackObj?.track?.points?.length > 1) {
-        const sPts = selTrackObj.track.points;
+      // Draw motion trail for currently selected X marker(s)
+      for (const { track } of activeAtFrame) {
+        const isPrimary = selTrackObj?.track?.id === track.id;
+        if (!isPrimary && !multiSelSet.has(track.id)) continue;
+        if (track.points.length <= 1) continue;
         octx.save();
-        octx.strokeStyle = 'rgba(255, 171, 64, 0.72)';
-        octx.lineWidth = 1.8;
+        octx.strokeStyle = isPrimary ? 'rgba(255, 171, 64, 0.78)' : 'rgba(0, 229, 255, 0.65)';
+        octx.lineWidth = isPrimary ? 1.9 : 1.4;
         octx.setLineDash([4, 4]);
         octx.beginPath();
-        sPts.forEach((p, idx) => {
+        track.points.forEach((p, idx) => {
           const px = (project.width / 2 + p.x) * sx;
           const py = (project.height / 2 + p.y) * sy;
           if (idx === 0) octx.moveTo(px, py);
@@ -10069,17 +10215,17 @@ export class RendererEngine {
       for (const { track, pt } of activeAtFrame) {
         const rx = (project.width / 2 + pt.x) * sx;
         const ry = (project.height / 2 + pt.y) * sy;
-        const isSel = selTrackObj?.track?.id === track.id;
+        const isSel = selTrackObj?.track?.id === track.id || multiSelSet.has(track.id);
         const orient = resolveSurfaceOrientation(tr.surfaceMode || 'auto', track);
 
-        if (isSel) {
+        if (selTrackObj?.track?.id === track.id) {
           this._drawPerspectivePlanePreview(octx, rx, ry, pt.scale || 1, orient, ow, oh);
         }
 
         const badge = surfLabels[tr.surfaceMode && tr.surfaceMode !== 'auto' ? tr.surfaceMode : track.surfaceHint] || '3D';
         this._drawSceneXMarker(octx, rx, ry, track.label, {
           selected: isSel,
-          showLabel: isSel || activeAtFrame.length <= 12,
+          showLabel: isSel || activeAtFrame.length <= 16,
           badgeText: isSel ? badge : ''
         });
 
@@ -10256,6 +10402,30 @@ export class RendererEngine {
   }
 
   hitTestOverlay(px, py) {
+    if (this.trackerOverlay?.active && this.trackerOverlay?.mode === 'planar' && this.lastPlanarHandles?.length) {
+      let bestIdx = -1;
+      let bestDist = 34;
+      for (const h of this.lastPlanarHandles) {
+        const d = Math.hypot(px - h.rx, py - h.ry);
+        if (d <= bestDist) {
+          bestDist = d;
+          bestIdx = h.index;
+        }
+      }
+      if (bestIdx >= 0) return `planar_corner:${bestIdx}`;
+    }
+    if (this.trackerOverlay?.active && this.trackerOverlay?.mode !== 'manual' && this.lastCandidateTrackerPoints?.length) {
+      let bestCand = null;
+      let bestDist = 28;
+      for (const cp of this.lastCandidateTrackerPoints) {
+        const d = Math.hypot(px - cp.rx, py - cp.ry);
+        if (d <= bestDist) {
+          bestDist = d;
+          bestCand = cp.id;
+        }
+      }
+      if (bestCand) return `cand_x:${bestCand}`;
+    }
     if (this.trackerOverlay?.active && this.trackerOverlay?.mode !== 'manual' && this.lastSceneTrackerPoints?.length) {
       let bestId = null;
       let bestDist = 28;

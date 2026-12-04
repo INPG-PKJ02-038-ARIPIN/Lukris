@@ -310,9 +310,25 @@ export function computeStabilizedTransforms(motions, srcW, srcH, level = 'recomm
   const safeH = Math.max(1, srcH || 720);
   const asp = safeW / safeH;
   const rollingShutterFix = opts.rollingShutterFix !== false;
+  const autoCrop = opts.autoCrop !== false;
+  const strength = opts.strength !== undefined && Number.isFinite(Number(opts.strength))
+    ? clamp(Number(opts.strength), 0, 1)
+    : preset.smoothStrength;
+  const smoothRadius = opts.smoothing !== undefined && Number.isFinite(Number(opts.smoothing))
+    ? clamp(Math.round(Number(opts.smoothing)), 1, 30)
+    : preset.smoothRadius;
 
   if (!Array.isArray(motions) || motions.length === 0) {
-    return { level: preset.id, rollingShutterFix, cropScale: 1.0, avgShakePx: 0, frames: [] };
+    return {
+      level: preset.id,
+      strength,
+      smoothing: smoothRadius,
+      autoCrop,
+      rollingShutterFix,
+      cropScale: 1.0,
+      avgShakePx: 0,
+      frames: []
+    };
   }
 
   const n = motions.length;
@@ -329,16 +345,17 @@ export function computeStabilizedTransforms(motions, srcW, srcH, level = 'recomm
   }
 
   // Dual-stage smoothing: primary low-pass envelope + subtle secondary velocity polish
-  const smoothX1 = gaussianSmoothSeries(rawX, preset.smoothRadius);
-  const smoothY1 = gaussianSmoothSeries(rawY, preset.smoothRadius);
-  const smoothX = gaussianSmoothSeries(smoothX1, Math.max(2, Math.round(preset.smoothRadius * 0.35)));
-  const smoothY = gaussianSmoothSeries(smoothY1, Math.max(2, Math.round(preset.smoothRadius * 0.35)));
-  const smoothR = gaussianSmoothSeries(rawR, Math.max(3, Math.round(preset.smoothRadius * 0.85)));
-  const smoothShear = gaussianSmoothSeries(rawShear, Math.max(2, Math.round(preset.smoothRadius * 0.5)));
+  const smoothX1 = gaussianSmoothSeries(rawX, smoothRadius);
+  const smoothY1 = gaussianSmoothSeries(rawY, smoothRadius);
+  const smoothX = gaussianSmoothSeries(smoothX1, Math.max(2, Math.round(smoothRadius * 0.35)));
+  const smoothY = gaussianSmoothSeries(smoothY1, Math.max(2, Math.round(smoothRadius * 0.35)));
+  const smoothR = gaussianSmoothSeries(rawR, Math.max(2, Math.round(smoothRadius * 0.85)));
+  const smoothShear = gaussianSmoothSeries(rawShear, Math.max(2, Math.round(smoothRadius * 0.5)));
 
-  const maxShiftX = safeW * preset.maxShiftRatio;
-  const maxShiftY = safeH * preset.maxShiftRatio;
-  const maxRotRad = (preset.maxRotDeg * Math.PI) / 180;
+  const maxShiftRatio = clamp(preset.maxShiftRatio * (0.55 + strength * 0.65), 0.02, 0.24);
+  const maxShiftX = safeW * maxShiftRatio;
+  const maxShiftY = safeH * maxShiftRatio;
+  const maxRotRad = (preset.maxRotDeg * (0.55 + strength * 0.65) * Math.PI) / 180;
   const maxShear = preset.maxShear ?? 0.035;
 
   const hasMeshRows = motions.some((m) => Array.isArray(m?.meshRows) && m.meshRows.length === 8);
@@ -350,7 +367,7 @@ export function computeStabilizedTransforms(motions, srcW, srcH, level = 'recomm
         const val = Array.isArray(motions[i]?.meshRows) ? (Number(motions[i].meshRows[band]) || 0) : 0;
         rawBand[i] = rawBand[i - 1] + val;
       }
-      const smBand = gaussianSmoothSeries(rawBand, Math.max(2, Math.round(preset.smoothRadius * 0.45)));
+      const smBand = gaussianSmoothSeries(rawBand, Math.max(2, Math.round(smoothRadius * 0.45)));
       smoothedMeshBands.push({ rawBand, smBand });
     }
   }
@@ -366,11 +383,11 @@ export function computeStabilizedTransforms(motions, srcW, srcH, level = 'recomm
     shakeAccum += Math.hypot(diffX, diffY);
 
     // Soft-tanh saturation prevents abrupt hits against crop limits during fast camera pans
-    const dx = softLimit(diffX * preset.smoothStrength, maxShiftX);
-    const dy = softLimit(diffY * preset.smoothStrength, maxShiftY);
-    const rot = clamp(diffR * preset.smoothStrength, -maxRotRad, maxRotRad);
+    const dx = softLimit(diffX * strength, maxShiftX);
+    const dy = softLimit(diffY * strength, maxShiftY);
+    const rot = clamp(diffR * strength, -maxRotRad, maxRotRad);
     const shearX = rollingShutterFix
-      ? clamp(diffShear * preset.smoothStrength, -maxShear, maxShear)
+      ? clamp(diffShear * strength, -maxShear, maxShear)
       : 0;
 
     let meshRows = null;
@@ -378,7 +395,7 @@ export function computeStabilizedTransforms(motions, srcW, srcH, level = 'recomm
       meshRows = new Array(8);
       for (let b = 0; b < 8; b++) {
         const bandDiff = (smoothedMeshBands[b].smBand[i] - smoothedMeshBands[b].rawBand[i]) - diffX;
-        const normShift = clamp((bandDiff * preset.smoothStrength) / safeW, -0.055, 0.055);
+        const normShift = clamp((bandDiff * strength) / safeW, -0.055, 0.055);
         meshRows[b] = Number(normShift.toFixed(5));
       }
     }
@@ -404,13 +421,18 @@ export function computeStabilizedTransforms(motions, srcW, srcH, level = 'recomm
     };
   });
 
-  const cropScale = Number(clamp(reqCropScale + 0.005, 1.0, 1.6).toFixed(3));
+  const computedCrop = Number(clamp(reqCropScale + 0.005, 1.0, 1.6).toFixed(3));
+  const cropScale = autoCrop ? computedCrop : 1.0;
   const avgShakePx = Number((shakeAccum / Math.max(1, n)).toFixed(2));
 
   return {
     level: preset.id,
+    strength: Number(strength.toFixed(2)),
+    smoothing: smoothRadius,
+    autoCrop,
     rollingShutterFix,
     cropScale,
+    computedCropScale: computedCrop,
     avgShakePx,
     frames
   };
@@ -527,6 +549,9 @@ export class StabilizerEngine {
     aw,
     sampleFrames,
     level,
+    strength,
+    smoothing,
+    autoCrop = true,
     rollingShutterFix,
     onProgress
   }) {
@@ -556,7 +581,7 @@ export class StabilizerEngine {
       jobs.set(jobId, {
         onProgress: (ev) => {
           if (onProgress && ev) {
-            onProgress(ev.pct ?? 0, ev.cur ?? 0, ev.total ?? sampleFrames.length, Boolean(ev.usedProxy));
+            onProgress(ev.pct ?? 0, ev.cur ?? 0, ev.total ?? sampleFrames.length, Boolean(ev.usedProxy), ev.engine || 'kotlin');
           }
         },
         onComplete: (payload) => {
@@ -566,14 +591,24 @@ export class StabilizerEngine {
             resolve(null);
             return;
           }
-          const result = computeStabilizedTransforms(payload.motions, srcW, srcH, level, { rollingShutterFix });
+          const result = computeStabilizedTransforms(payload.motions, srcW, srcH, level, {
+            rollingShutterFix,
+            strength,
+            smoothing,
+            autoCrop
+          });
           resolve({
             enabled: true,
             nativeAnalyzed: true,
+            engine: payload.engine || 'kotlin',
             level: result.level,
+            strength: result.strength,
+            smoothing: result.smoothing,
+            autoCrop: result.autoCrop,
             rollingShutterFix: result.rollingShutterFix,
             usedProxyAnalysis: Boolean(payload.usedProxy),
             cropScale: result.cropScale,
+            computedCropScale: result.computedCropScale,
             avgShakePx: result.avgShakePx,
             srcW,
             srcH,
@@ -622,6 +657,9 @@ export class StabilizerEngine {
     videoLayer,
     mediaMap,
     level = 'recommended',
+    strength,
+    smoothing,
+    autoCrop = true,
     rollingShutterFix = true,
     onProgress
   }) {
@@ -659,7 +697,7 @@ export class StabilizerEngine {
       sampleFrames.push(maxSrcFrame);
     }
 
-    // Prefer native Android hardware MediaCodec sequential Y-plane decoding inside APK
+    // Prefer native Android hardware MediaCodec sequential Y-plane decoding + OpenCV inside APK
     const nativePayload = await this._tryAnalyzeNative({
       mediaItem,
       fps,
@@ -668,6 +706,9 @@ export class StabilizerEngine {
       aw,
       sampleFrames,
       level,
+      strength,
+      smoothing,
+      autoCrop,
       rollingShutterFix,
       onProgress
     });
@@ -676,7 +717,7 @@ export class StabilizerEngine {
     }
     if (nativePayload) {
       videoLayer.stabilizer = nativePayload;
-      if (onProgress) onProgress(100, sampleFrames.length, sampleFrames.length, nativePayload.usedProxyAnalysis);
+      if (onProgress) onProgress(100, sampleFrames.length, sampleFrames.length, nativePayload.usedProxyAnalysis, nativePayload.engine);
       return nativePayload;
     }
 
@@ -757,14 +798,24 @@ export class StabilizerEngine {
       }
     }
 
-    const result = computeStabilizedTransforms(motions, srcW, srcH, level, { rollingShutterFix });
+    const result = computeStabilizedTransforms(motions, srcW, srcH, level, {
+      rollingShutterFix,
+      strength,
+      smoothing,
+      autoCrop
+    });
     const stabPayload = {
       enabled: true,
       nativeAnalyzed: false,
+      engine: 'js',
       level: result.level,
+      strength: result.strength,
+      smoothing: result.smoothing,
+      autoCrop: result.autoCrop,
       rollingShutterFix: result.rollingShutterFix,
       usedProxyAnalysis: useProxyDecode,
       cropScale: result.cropScale,
+      computedCropScale: result.computedCropScale,
       avgShakePx: result.avgShakePx,
       srcW,
       srcH,
@@ -772,28 +823,43 @@ export class StabilizerEngine {
       frames: result.frames
     };
     videoLayer.stabilizer = stabPayload;
-    if (onProgress) onProgress(100, sampleFrames.length, sampleFrames.length, useProxyDecode);
+    if (onProgress) onProgress(100, sampleFrames.length, sampleFrames.length, useProxyDecode, 'js');
     return stabPayload;
   }
 
   static recomputePreset(stabilizerData, level, opts = {}) {
     if (!stabilizerData?.rawMotions?.length) return null;
+    const nextLevel = level || stabilizerData.level || 'recommended';
+    const presetChanged = Boolean(level && level !== stabilizerData.level);
     const rollingShutterFix = opts.rollingShutterFix !== undefined
       ? Boolean(opts.rollingShutterFix)
       : (stabilizerData.rollingShutterFix !== false);
+    const autoCrop = opts.autoCrop !== undefined
+      ? Boolean(opts.autoCrop)
+      : (stabilizerData.autoCrop !== false);
+    const strength = opts.strength !== undefined
+      ? Number(opts.strength)
+      : (presetChanged ? undefined : stabilizerData.strength);
+    const smoothing = opts.smoothing !== undefined
+      ? Number(opts.smoothing)
+      : (presetChanged ? undefined : stabilizerData.smoothing);
     const res = computeStabilizedTransforms(
       stabilizerData.rawMotions,
       stabilizerData.srcW || 1280,
       stabilizerData.srcH || 720,
-      level || stabilizerData.level || 'recommended',
-      { rollingShutterFix }
+      nextLevel,
+      { rollingShutterFix, autoCrop, strength, smoothing }
     );
     return {
       ...stabilizerData,
       enabled: true,
       level: res.level,
+      strength: res.strength,
+      smoothing: res.smoothing,
+      autoCrop: res.autoCrop,
       rollingShutterFix: res.rollingShutterFix,
       cropScale: res.cropScale,
+      computedCropScale: res.computedCropScale,
       avgShakePx: res.avgShakePx,
       frames: res.frames
     };

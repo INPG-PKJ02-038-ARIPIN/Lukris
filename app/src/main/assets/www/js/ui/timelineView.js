@@ -258,8 +258,8 @@ export function getClipStatusBadges(layer) {
   if (layer.presetInId || layer.presetOutId || layer.presetComboId) {
     const parts = [];
     if (layer.presetInId) parts.push(`In${layer.presetInDurFrames ? ` ${layer.presetInDurFrames}f` : ''}`);
+    if (layer.presetComboId) parts.push(`Loop${layer.presetComboDurFrames ? ` ${layer.presetComboDurFrames}f` : ''}`);
     if (layer.presetOutId) parts.push(`Out${layer.presetOutDurFrames ? ` ${layer.presetOutDurFrames}f` : ''}`);
-    if (layer.presetComboId) parts.push(`Cmb${layer.presetComboDurFrames ? ` ${layer.presetComboDurFrames}f` : ''}`);
     badges.push({
       kind: 'anim',
       icon: 'bi-magic',
@@ -2028,8 +2028,17 @@ export class TimelineView {
     if (layer.presetComboId) {
       const comboSpan = document.createElement('div');
       comboSpan.className = 'mf-clip-anim-span is-combo';
-      const comboPct = Math.min(100, Math.max(6, ((Number(layer.presetComboDurFrames) || clipTotalFrames) / clipTotalFrames) * 100));
-      comboSpan.style.width = `${comboPct.toFixed(1)}%`;
+      const inPctRaw = layer.presetInId
+        ? Math.min(45, Math.max(0, ((Number(layer.presetInDurFrames) || 0) / clipTotalFrames) * 100))
+        : 0;
+      const outPctRaw = layer.presetOutId
+        ? Math.min(45, Math.max(0, ((Number(layer.presetOutDurFrames) || 0) / clipTotalFrames) * 100))
+        : 0;
+      const midSpanPct = Math.max(12, 100 - inPctRaw - outPctRaw);
+      const leftPct = Math.max(0, Math.min(100 - midSpanPct, inPctRaw));
+      comboSpan.style.left = `${leftPct.toFixed(1)}%`;
+      comboSpan.style.width = `${midSpanPct.toFixed(1)}%`;
+      comboSpan.title = `Loop (${Number(layer.presetComboDurFrames) || clipTotalFrames}f)`;
       clip.appendChild(comboSpan);
     }
 

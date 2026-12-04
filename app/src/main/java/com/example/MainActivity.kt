@@ -998,6 +998,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         isActivityPaused = false
         try { webView?.onResume() } catch (_: Exception) {}
+        nativeGpuPreview?.resyncDecodersIfNeeded()
         webView?.post { flushPendingJsScripts() }
         evalJs("window.__mfNative && window.__mfNative.onAppResumed && window.__mfNative.onAppResumed();")
     }
@@ -1953,6 +1954,45 @@ class MainActivity : ComponentActivity() {
             return try {
                 if (!::nativeVideoAnalyzer.isInitialized) return false
                 nativeVideoAnalyzer.startPointTrackJob(JSONObject(paramsJson))
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun isOpenCvAvailable(): Boolean {
+            return try {
+                OpenCvVisionEngine.isAvailable()
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun startNativeDetectFeatures(paramsJson: String): Boolean {
+            return try {
+                if (!::nativeVideoAnalyzer.isInitialized) return false
+                nativeVideoAnalyzer.startDetectFeaturesJob(JSONObject(paramsJson))
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun startNativeMultiPointTrackAnalysis(paramsJson: String): Boolean {
+            return try {
+                if (!::nativeVideoAnalyzer.isInitialized) return false
+                nativeVideoAnalyzer.startPointTrackJob(JSONObject(paramsJson))
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun startNativePlanarTrackAnalysis(paramsJson: String): Boolean {
+            return try {
+                if (!::nativeVideoAnalyzer.isInitialized) return false
+                nativeVideoAnalyzer.startPlanarTrackJob(JSONObject(paramsJson))
             } catch (_: Exception) {
                 false
             }

@@ -1088,12 +1088,35 @@ export const KeyframeEngine = {
     return spec?.cat || 'combo';
   },
 
+  getLoopWindow(layer) {
+    if (!layer) return { start: 0, end: 24 };
+    const clipStart = Math.round(layer.startFrame ?? 0);
+    const clipEnd = Math.max(clipStart + 2, Math.round(layer.endFrame ?? (clipStart + 24)));
+    const inDur = layer.presetInId ? Math.max(0, Math.round(Number(layer.presetInDurFrames) || 0)) : 0;
+    const outDur = layer.presetOutId ? Math.max(0, Math.round(Number(layer.presetOutDurFrames) || 0)) : 0;
+    const padIn = inDur > 0 ? Math.min(clipEnd - clipStart, inDur + 1) : 0;
+    const padOut = outDur > 0 ? Math.min(clipEnd - clipStart, outDur + 1) : 0;
+    let loopStart = clipStart + padIn;
+    let loopEnd = clipEnd - padOut;
+    if (loopEnd - loopStart < 4) {
+      loopStart = clipStart + (inDur > 0 ? Math.min(Math.floor((clipEnd - clipStart) * 0.3), inDur) : 0);
+      loopEnd = clipEnd - (outDur > 0 ? Math.min(Math.floor((clipEnd - clipStart) * 0.3), outDur) : 0);
+    }
+    if (loopEnd <= loopStart + 1) {
+      loopStart = clipStart;
+      loopEnd = clipEnd;
+    }
+    return { start: loopStart, end: loopEnd };
+  },
+
   getClampedPresetDuration(layer, category, requestedFrames = 24) {
     if (!layer) return Math.max(3, Math.round(Number(requestedFrames) || 24));
     const clipLen = Math.max(2, Math.round((layer.endFrame ?? 0) - (layer.startFrame ?? 0)));
     const raw = Math.max(Math.min(clipLen, 3), Math.round(Number(requestedFrames) || 24));
     if (category === 'combo') {
-      return Math.min(clipLen, raw);
+      const win = this.getLoopWindow(layer);
+      const winLen = Math.max(3, win.end - win.start);
+      return Math.min(winLen, raw);
     }
     const otherPresetId = category === 'in' ? layer.presetOutId : layer.presetInId;
     if (!otherPresetId) {
@@ -1283,7 +1306,7 @@ export const KeyframeEngine = {
     return count;
   },
 
-  applyPreset(layer, presetId, projectWidth, projectHeight, durationFrames = 24) {
+  applyPreset(layer, presetId, projectWidth, projectHeight, durationFrames = 24, _internalOpts = null) {
     const cat = this.getPresetCategory(presetId);
     if (cat === 'none') return;
     this.clearPresetCategory(layer, cat);
@@ -1300,10 +1323,13 @@ export const KeyframeEngine = {
       layer.presetComboDurFrames = dur;
     }
 
-    const start = layer.startFrame;
-    const end = Math.min(layer.endFrame, start + dur);
-    const outStart = Math.max(layer.startFrame, layer.endFrame - dur);
-    const outEnd = layer.endFrame;
+    const loopWin = cat === 'combo' ? this.getLoopWindow(layer) : null;
+    const start = cat === 'combo' ? loopWin.start : Math.round(layer.startFrame);
+    const end = cat === 'combo'
+      ? Math.min(loopWin.end, start + dur)
+      : Math.min(Math.round(layer.endFrame), start + dur);
+    const outStart = Math.max(Math.round(layer.startFrame), Math.round(layer.endFrame) - dur);
+    const outEnd = Math.round(layer.endFrame);
     const base = layer.transform || {};
     const baseOp = base.opacity ?? 1;
     const baseScaleX = base.scaleX ?? 1;
@@ -1313,7 +1339,7 @@ export const KeyframeEngine = {
     const baseRot = base.rotation ?? 0;
     const baseRotX = base.rotX ?? 0;
     const baseRotY = base.rotY ?? 0;
-    const fullEnd = layer.endFrame;
+    const fullEnd = Math.round(layer.endFrame);
     const tagOpts = { presetTag: cat };
     const sk = (prop, f, val, easing = 'easeInOut') =>
       this.setKeyframe(layer, prop, f, val, easing, [0.42, 0, 0.58, 1], tagOpts);
@@ -1992,7 +2018,45 @@ export const KeyframeEngine = {
         break;
       }
     }
+    // Repeat Loop ('combo') keyframes cleanly across the middle window [loopWin.start .. loopWin.end]
+    if (cat === 'combo' && loopWin && layer.keyframes) {
+      const cycleLen = Math.max(4, end - start);
+      const totalSpan = loopWin.end - loopWin.start;
+      if (totalSpan > cycleLen) {
+        const maxCycles = Math.min(24, Math.ceil(totalSpan / cycleLen));
+        for (const prop of Object.keys(layer.keyframes)) {
+          const arr = layer.keyframes[prop];
+          if (!Array.isArray(arr)) continue;
+          const seed = arr
+            .filter((k) => k?.presetTag === 'combo' && k.frame >= start && k.frame <= end)
+            .sort((a, b) => a.frame - b.frame)
+            .map((k) => ({ ...k, bezier: Array.isArray(k.bezier) ? [...k.bezier] : undefined }));
+          if (seed.length < 2) continue;
+          for (let c = 1; c < maxCycles; c++) {
+            const offset = c * cycleLen;
+            if (start + offset >= loopWin.end) break;
+            for (const s of seed) {
+              const rel = s.frame - start;
+              if (rel === 0 && c > 0) continue; // avoid duplicating boundary frame
+              const targetF = start + offset + rel;
+              if (targetF > loopWin.end) continue;
+              const isRotateCont = presetId === 'rotate360' && prop === 'rotation';
+              const nextVal = isRotateCont ? (s.value + c * 360) : s.value;
+              this.setKeyframe(layer, prop, targetF, nextVal, s.easing || 'easeInOut', s.bezier || [0.42, 0, 0.58, 1], tagOpts);
+            }
+          }
+        }
+      }
+    }
+
     GsapMotionEngine.enhancePresetKeyframesWithGsap(layer, cat, presetId);
+
+    // If In or Out changed while a Loop animation exists, re-seat Loop strictly in the middle window
+    if ((cat === 'in' || cat === 'out') && layer.presetComboId && !_internalOpts?.skipLoopReseat) {
+      const savedLoopId = layer.presetComboId;
+      const savedLoopDur = Number(layer.presetComboDurFrames) || 24;
+      this.applyPreset(layer, savedLoopId, projectWidth, projectHeight, savedLoopDur, { skipLoopReseat: true });
+    }
   },
 
   applyCameraPreset(camera, presetId, totalFrames = 150) {

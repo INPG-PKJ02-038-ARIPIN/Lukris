@@ -313,6 +313,12 @@ class MediaStorageHelper(private val context: Context) {
                             }
                         }
                     } catch (_: SecurityException) {
+                        if (entry.fileName.isNotBlank()) {
+                            val localCopy = File(File(ctx.filesDir, "media"), File(entry.fileName).name)
+                            if (localCopy.exists() && localCopy.isFile && localCopy.length() > 0L) {
+                                return true to "ok"
+                            }
+                        }
                         return false to "permission_lost"
                     } catch (_: Exception) {}
 
@@ -345,6 +351,14 @@ class MediaStorageHelper(private val context: Context) {
                 }
             }
 
+            // Fallback to local persisted copy (saved when provider rejected persistable URI permission)
+            if (entry.fileName.isNotBlank()) {
+                val localCopy = File(File(ctx.filesDir, "media"), File(entry.fileName).name)
+                if (localCopy.exists() && localCopy.isFile && localCopy.length() > 0L) {
+                    return true to "ok"
+                }
+            }
+
             return false to "missing"
         }
 
@@ -352,8 +366,21 @@ class MediaStorageHelper(private val context: Context) {
             mediaDir: File,
             fileName: String,
             mediaId: String = "",
-            allowProxyFallback: Boolean = false
+            allowProxyFallback: Boolean = false,
+            preferProxy: Boolean = false
         ): ResolvedMediaHandle? {
+            if (preferProxy && mediaId.isNotBlank()) {
+                val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(mediaId))
+                if (proxy.exists() && proxy.isFile && proxy.length() > 1024L) {
+                    return ResolvedMediaHandle(
+                        key = proxy.name,
+                        file = proxy,
+                        pfd = null,
+                        lengthBytes = proxy.length(),
+                        isProxy = true
+                    )
+                }
+            }
             val ctx = appContext
             val entry = findSourceEntry(mediaId, fileName)
             if (entry != null) {
@@ -419,7 +446,34 @@ class MediaStorageHelper(private val context: Context) {
                         )
                     }
                 }
-                // External user-referenced file is missing: do NOT fall back to any duplicate/proxy!
+                // If provider permission expired after reboot/next day, use local fallback copy if one was saved
+                val candidateName = entry.fileName.ifBlank { fileName }
+                if (candidateName.isNotBlank()) {
+                    val localCopy = File(mediaDir, File(candidateName).name)
+                    if (localCopy.exists() && localCopy.isFile && localCopy.length() > 0L) {
+                        return ResolvedMediaHandle(
+                            key = "${entry.mediaId}_local_${localCopy.name}",
+                            file = localCopy,
+                            pfd = null,
+                            lengthBytes = localCopy.length(),
+                            isProxy = localCopy.name.startsWith("proxy_")
+                        )
+                    }
+                }
+                if (allowProxyFallback && (entry.mediaId.isNotBlank() || mediaId.isNotBlank())) {
+                    val pid = entry.mediaId.ifBlank { mediaId }
+                    val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(pid))
+                    if (proxy.exists() && proxy.isFile && proxy.length() > 0L) {
+                        return ResolvedMediaHandle(
+                            key = proxy.name,
+                            file = proxy,
+                            pfd = null,
+                            lengthBytes = proxy.length(),
+                            isProxy = true
+                        )
+                    }
+                }
+                // External user-referenced file is missing
                 return null
             }
 
@@ -480,13 +534,21 @@ class MediaStorageHelper(private val context: Context) {
         val displayPath: String
     )
 
-    private fun takeReadPermissionQuietly(uri: Uri) {
+    private fun takeReadPermissionQuietly(uri: Uri): Boolean {
         try {
             context.contentResolver.takePersistableUriPermission(
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION
             )
         } catch (_: Exception) {}
+        return try {
+            val uriStr = uri.toString()
+            context.contentResolver.persistedUriPermissions.any { p ->
+                p.isReadPermission && (p.uri == uri || p.uri.toString() == uriStr)
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -693,7 +755,7 @@ class MediaStorageHelper(private val context: Context) {
     ): JSONObject? {
         val t0 = System.currentTimeMillis()
         onStageProgress?.invoke(5, "importing")
-        takeReadPermissionQuietly(uri)
+        val hasPersistedPermission = takeReadPermissionQuietly(uri)
 
         val meta = queryUriMeta(uri)
         val displayName = meta.displayName
@@ -762,6 +824,37 @@ class MediaStorageHelper(private val context: Context) {
         onStageProgress?.invoke(25, "importing")
 
         val targetFileName = "${id}.${ext}"
+        // Guard against next-day stuck playback when Android Photo Picker / non-SAF provider grants temporary URI access
+        val hasReadableDirectPath = meta.sourcePath.isNotBlank() && try {
+            val f = File(meta.sourcePath)
+            f.exists() && f.isFile && f.canRead() && f.length() > 0L
+        } catch (_: Exception) { false }
+        if (!hasPersistedPermission && !hasReadableDirectPath) {
+            val fallbackFile = File(mediaDir, targetFileName)
+            if (!fallbackFile.exists() || fallbackFile.length() <= 0L) {
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(fallbackFile).use { output ->
+                            val buf = ByteArray(128 * 1024)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                            }
+                            output.flush()
+                        }
+                    }
+                    NativeRuntimeLogStore.log(
+                        "import",
+                        "info",
+                        "Menyimpan salinan lokal $targetFileName karena izin URI tidak persisten",
+                        "MediaStorageHelper"
+                    )
+                } catch (_: Exception) {
+                    try { if (fallbackFile.exists()) fallbackFile.delete() } catch (_: Exception) {}
+                }
+            }
+        }
         var width = 0
         var height = 0
         var durationMs = 0L

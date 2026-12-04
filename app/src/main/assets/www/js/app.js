@@ -262,6 +262,7 @@ class MotionFlowApp {
     this.openverseAudio = new OpenverseAudioController(this);
     this.stickerLibrary = new StickerLibraryController(this);
     this.panels = new PanelsUI(this);
+    this.installThumbOnlyRangeSliders();
     this.timelineView = new TimelineView({
       onSeekFrame: (f) => this.seekToFrame(f),
       onScrollSeekFrame: (f) => this.seekFromTimelineScroll(f),
@@ -993,9 +994,105 @@ class MotionFlowApp {
     return TimelineEngine.getPlayheadMaxFrame(this.project);
   }
 
+  installThumbOnlyRangeSliders() {
+    if (typeof document === 'undefined' || document.__lukrisThumbOnlySliders) return;
+    document.__lukrisThumbOnlySliders = true;
+    const isHitOnThumb = (input, clientX, clientY) => {
+      if (!input || input.disabled) return true;
+      const rect = input.getBoundingClientRect();
+      if (rect.width <= 0 && rect.height <= 0) return true;
+      const min = Number.isFinite(parseFloat(input.min)) ? parseFloat(input.min) : 0;
+      const max = Number.isFinite(parseFloat(input.max)) ? parseFloat(input.max) : 100;
+      const val = Number.isFinite(parseFloat(input.value)) ? parseFloat(input.value) : min;
+      const ratio = max > min ? Math.max(0, Math.min(1, (val - min) / (max - min))) : 0;
+      const isVertical = rect.height > rect.width * 1.5;
+      const thumbSize = 20;
+      const hitRadius = 24;
+      if (isVertical) {
+        const usableH = Math.max(0, rect.height - thumbSize);
+        const thumbY = rect.bottom - (thumbSize * 0.5) - ratio * usableH;
+        return Math.abs(clientY - thumbY) <= hitRadius;
+      }
+      const usableW = Math.max(0, rect.width - thumbSize);
+      const thumbX = rect.left + (thumbSize * 0.5) + ratio * usableW;
+      return Math.abs(clientX - thumbX) <= hitRadius;
+    };
+    const guardStart = (e) => {
+      const target = e.target;
+      if (!target || target.tagName !== 'INPUT' || target.type !== 'range') return;
+      const pt = e.touches && e.touches.length > 0 ? e.touches[0] : e;
+      if (typeof pt.clientX !== 'number' || typeof pt.clientY !== 'number') return;
+      if (!isHitOnThumb(target, pt.clientX, pt.clientY)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    document.addEventListener('pointerdown', guardStart, { capture: true, passive: false });
+    document.addEventListener('mousedown', guardStart, { capture: true, passive: false });
+  }
+
+  reset3DStateIfTimelineEmpty() {
+    if (!this.project || (Array.isArray(this.project.layers) && this.project.layers.length > 0)) {
+      return false;
+    }
+    let changed = false;
+    if (this.viewport3D?.enabled || this.viewport3D?.viewMode !== 'camera' || this.viewport3D?.autoRecord) {
+      this.clearPending3DPose?.(false);
+      this.viewport3D.enabled = false;
+      this.viewport3D.viewMode = 'camera';
+      this.viewport3D.axisLock = 'free';
+      this.viewport3D.autoRecord = false;
+      if (typeof this._getDefaultSceneCam === 'function') {
+        this.viewport3D.sceneCam = this._getDefaultSceneCam();
+      }
+      changed = true;
+    }
+    if (this.project.camera) {
+      const cam = this.project.camera;
+      const hasCamKf = Object.values(cam.keyframes || {}).some((arr) => Array.isArray(arr) && arr.length > 0);
+      if (
+        cam.enabled || hasCamKf ||
+        cam.x || cam.y || cam.z || cam.rotX || cam.rotY || cam.rotZ ||
+        (Number.isFinite(cam.zoom) && Math.abs(cam.zoom - 1) > 0.001)
+      ) {
+        cam.enabled = false;
+        cam.x = 0;
+        cam.y = 0;
+        cam.z = 0;
+        cam.rotX = 0;
+        cam.rotY = 0;
+        cam.rotZ = 0;
+        cam.zoom = 1;
+        cam.keyframes = { x: [], y: [], z: [], rotX: [], rotY: [], rotZ: [], zoom: [] };
+        changed = true;
+      }
+    }
+    if (this.project.world3d) {
+      const w3d = this.project.world3d;
+      if ((w3d.skybox && w3d.skybox !== 'none') || w3d.fogEnabled || w3d.floorEnabled || w3d.enabled) {
+        w3d.enabled = false;
+        w3d.skybox = 'none';
+        w3d.fogEnabled = false;
+        w3d.floorEnabled = false;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.renderer?.setViewport3DState?.(this.viewport3D);
+      this.renderer?.threeWorld?.clearScene?.();
+      this._lastNativeSceneJsonSent = '';
+      this._lastNativeViewportSig = '';
+      this.renderer?.invalidateNativeStaticScene?.();
+      this.renderer?.invalidateNativeBakedChunk?.();
+      this.syncViewport3DUI?.();
+    }
+    return changed;
+  }
+
   onTimelineMutated() {
     this.renderer?.invalidateNativeStaticScene?.();
     this.renderer?.invalidateNativeBakedChunk?.();
+    this.reset3DStateIfTimelineEmpty();
     TimelineEngine.normalizeTrackZOrder(this.project);
     if (this.project?.settings?.rippleMode !== false && this.project?.layers?.some((l) => l.trackRole === 'main')) {
       TimelineEngine.reflowMainTrack(this.project, 0);
@@ -2278,6 +2375,9 @@ class MotionFlowApp {
   renderPreview() {
     try {
       const isTpl = Boolean(this._templatePreview?.active && this._templatePreview.previewProject);
+      if (!isTpl && this.project && (!Array.isArray(this.project.layers) || this.project.layers.length === 0)) {
+        this.reset3DStateIfTimelineEmpty();
+      }
       const activeProject = isTpl ? this._templatePreview.previewProject : this.project;
       const activeFrame = isTpl ? this._templatePreview.previewFrame : this.currentFrame;
       const isNativePlaying = this.isPlaying && !isTpl;
@@ -2622,7 +2722,14 @@ class MotionFlowApp {
         cloned.textAnimUnit = spec.textAnimUnit;
       }
       previewProject.layers[idx] = cloned;
-      const durF = Math.max(3, Math.min(600, Number(spec.durationFrames) || 24));
+      const cat = KeyframeEngine.getPresetCategory(spec.presetId);
+      // When previewing a Loop ('combo') animation, isolate it on the temp clone so existing In/Out fade or off-screen positions never hide the loop preview
+      if (cat === 'combo') {
+        KeyframeEngine.clearPresetCategory(cloned, 'in');
+        KeyframeEngine.clearPresetCategory(cloned, 'out');
+      }
+      cloned.activePresetId = spec.presetId;
+      const durF = Math.max(4, Math.min(600, Number(spec.durationFrames) || 24));
       KeyframeEngine.applyPreset(
         cloned,
         spec.presetId,
@@ -2630,7 +2737,6 @@ class MotionFlowApp {
         previewProject.height || 720,
         durF
       );
-      const cat = KeyframeEngine.getPresetCategory(spec.presetId);
       if (spec.easing && cat !== 'none') {
         KeyframeEngine.setPresetCategoryCurve(cloned, cat, spec.easing, spec.bezier);
       }
@@ -2644,9 +2750,13 @@ class MotionFlowApp {
         winEnd = cloned.endFrame;
         winStart = Math.max(cloned.startFrame, cloned.endFrame - appliedDur - 4);
       } else {
-        winStart = cloned.startFrame;
-        const loopCap = Math.min(90, Math.max(appliedDur + 6, cloned.endFrame - cloned.startFrame));
-        winEnd = Math.min(cloned.endFrame, cloned.startFrame + loopCap);
+        const lw = KeyframeEngine.getLoopWindow(cloned);
+        winStart = lw.start;
+        winEnd = Math.min(lw.end, lw.start + Math.max(6, appliedDur));
+        if (winEnd <= winStart + 1) {
+          winStart = cloned.startFrame;
+          winEnd = Math.max(cloned.startFrame + 6, cloned.endFrame);
+        }
       }
     } else if (spec.kind === 'layerAnimation') {
       const targetId = spec.layerId || this.selectedLayerId;
@@ -2672,8 +2782,15 @@ class MotionFlowApp {
           }
         }
       }
-      const fallbackDur = Math.max(3, Math.min(600, Number(cloned[durProp]) || Number(spec.durationFrames) || 24));
-      if (Number.isFinite(minF) && Number.isFinite(maxF) && maxF > minF) {
+      const fallbackDur = Math.max(4, Math.min(600, Number(cloned[durProp]) || Number(spec.durationFrames) || 24));
+      if (cat === 'combo') {
+        const lw = KeyframeEngine.getLoopWindow(cloned);
+        winStart = Number.isFinite(minF) ? Math.max(cloned.startFrame, minF) : lw.start;
+        winEnd = Math.min(lw.end, winStart + fallbackDur);
+        if (winEnd <= winStart + 1 && Number.isFinite(maxF) && maxF > winStart) {
+          winEnd = Math.min(cloned.endFrame, maxF);
+        }
+      } else if (Number.isFinite(minF) && Number.isFinite(maxF) && maxF > minF) {
         winStart = Math.max(cloned.startFrame, minF);
         winEnd = Math.min(cloned.endFrame, maxF + 4);
       } else if (cat === 'in') {
@@ -2682,10 +2799,6 @@ class MotionFlowApp {
       } else if (cat === 'out') {
         winEnd = cloned.endFrame;
         winStart = Math.max(cloned.startFrame, cloned.endFrame - fallbackDur - 4);
-      } else {
-        winStart = cloned.startFrame;
-        const loopCap = Math.min(90, Math.max(fallbackDur + 6, cloned.endFrame - cloned.startFrame));
-        winEnd = Math.min(cloned.endFrame, cloned.startFrame + loopCap);
       }
     } else if (spec.kind === 'transition') {
       const tgt = spec.target || {};
@@ -2736,7 +2849,9 @@ class MotionFlowApp {
     this._templatePreview = state;
 
     const frameMs = 1000 / fps;
-    const holdMs = 340;
+    const isLoopPreview = (spec.kind === 'animation' && KeyframeEngine.getPresetCategory(spec.presetId) === 'combo') ||
+      (spec.kind === 'layerAnimation' && spec.category === 'combo');
+    const holdMs = isLoopPreview ? 0 : 340;
     const cycleMs = span * frameMs + holdMs;
     const startMs = performance.now();
     let lastSeekFrame = -9999;
@@ -5182,6 +5297,16 @@ class MotionFlowApp {
       }
     }
     if (resolvedSheetId === 'sheetAudioTools' && subTab) this.panels.activeAudioHubTab = subTab;
+    if (resolvedSheetId === 'sheetClipTools') {
+      const sel = this.getSelectedLayer();
+      if (subTab) {
+        this.panels.activeClipToolTab = subTab;
+      } else if (sel?.type === 'audio') {
+        this.panels.activeClipToolTab = this.panels.activeClipToolTab || 'volume';
+      } else {
+        this.panels.activeClipToolTab = 'all';
+      }
+    }
 
     const targetEl = document.getElementById(resolvedSheetId);
     if (!targetEl) return;
@@ -6600,11 +6725,13 @@ class MotionFlowApp {
       ];
     } else if (layer.type === 'audio') {
       ctxItems = [
-        ['bi-volume-up text-warning', 'Volume', () => this.openSheet('sheetClipTools')],
-        ['bi-soundwave text-info', 'Voice FX', () => this.openSheet('sheetClipTools')],
-        ['bi-graph-up', 'Fade', () => this.openSheet('sheetClipTools')],
-        ['bi-speedometer2 text-info', 'Speed', () => this.openSheet('sheetClipTools')],
-        ['bi-music-note-list text-warning', 'Beat', () => this.toggleBeatAtPlayhead()],
+        ['bi-volume-up text-warning', 'Volume', () => this.openSheet('sheetClipTools', null, 'volume')],
+        ['bi-graph-up text-info', 'Fade', () => this.openSheet('sheetClipTools', null, 'fade')],
+        ['bi-soundwave text-info', 'Voice FX', () => this.openSheet('sheetClipTools', null, 'voicefx')],
+        ['bi-speedometer2 text-info', 'Speed', () => this.openSheet('sheetClipTools', null, 'speed')],
+        ['bi-stars text-success', 'Clean', () => this.openSheet('sheetClipTools', null, 'clean')],
+        ['bi-sliders text-info', 'Pitch/EQ', () => this.openSheet('sheetClipTools', null, 'dsp')],
+        ['bi-music-note-list text-warning', 'Beat', () => this.openSheet('sheetClipTools', null, 'beat')],
         ['bi-bookmark-plus text-success', 'Marker', () => this.toggleMarkerAtPlayhead()],
         ['bi-arrow-counterclockwise', 'Reverse', () => {
           this.mutateProject(() => { layer.reversed = !layer.reversed; });
@@ -6699,12 +6826,15 @@ class MotionFlowApp {
           videoLayer: layer,
           mediaMap: this.mediaMap,
           level,
+          strength: this.stabilizerState.strength,
+          smoothing: this.stabilizerState.smoothing,
+          autoCrop: this.stabilizerState.autoCrop !== false,
           rollingShutterFix: this.stabilizerState.rollingShutterFix !== false,
-          onProgress: (pct, cur, total, usedProxy) => {
+          onProgress: (pct, cur, total, usedProxy, engine) => {
             this.stabilizerState.progressPct = pct;
             const elapsedSec = (performance.now() - startedAt) / 1000;
             const etaSec = cur > 3 ? Math.max(0, Math.round((elapsedSec / cur) * (total - cur))) : null;
-            const modeTag = usedProxy ? ' · Proxy Fast' : '';
+            const modeTag = (engine === 'opencv' ? ' · OpenCV' : '') + (usedProxy ? ' · Proxy' : '');
             const etaTag = etaSec !== null && pct < 98 ? ` · ~${etaSec}s` : '';
             this.stabilizerState.progressDetail = `Frame ${cur} / ${total}${modeTag}${etaTag}`;
             report(pct, this.stabilizerState.progressDetail);
@@ -6725,7 +6855,8 @@ class MotionFlowApp {
           layer.stabilizer = newStab;
         });
         await this.seekToFrame(this.currentFrame);
-        this.showToast(`Stabilized (${result.level}) · Crop ${result.cropScale}x`);
+        const engLabel = result.engine === 'opencv' ? ' [OpenCV]' : '';
+        this.showToast(`Stabilized${engLabel} · Crop ${result.cropScale}x`);
       } catch (err) {
         this.stabilizerState.isStabilizing = false;
         this.stabilizerState.targetLayerId = null;
@@ -6751,13 +6882,37 @@ class MotionFlowApp {
     const layer = this.project.layers.find((l) => l.id === layerId);
     if (!layer?.stabilizer?.rawMotions?.length) return;
     const recomputed = StabilizerEngine.recomputePreset(layer.stabilizer, level, {
-      rollingShutterFix: this.stabilizerState.rollingShutterFix !== false
+      rollingShutterFix: this.stabilizerState.rollingShutterFix !== false,
+      autoCrop: this.stabilizerState.autoCrop !== false
+    });
+    if (!recomputed) return;
+    this.stabilizerState.strength = recomputed.strength;
+    this.stabilizerState.smoothing = recomputed.smoothing;
+    this.mutateProject(() => {
+      layer.stabilizer = recomputed;
+    });
+    this.showToast(`Stabilizer: ${recomputed.level} · Crop ${recomputed.cropScale}x`);
+  }
+
+  updateStabilizerParams(layerId, patch = {}) {
+    if (patch.strength !== undefined) this.stabilizerState.strength = patch.strength;
+    if (patch.smoothing !== undefined) this.stabilizerState.smoothing = patch.smoothing;
+    if (patch.autoCrop !== undefined) this.stabilizerState.autoCrop = Boolean(patch.autoCrop);
+    const layer = this.project.layers.find((l) => l.id === layerId);
+    if (!layer?.stabilizer?.rawMotions?.length) {
+      this.panels.renderClipToolsPanel({ force: true });
+      return;
+    }
+    const recomputed = StabilizerEngine.recomputePreset(layer.stabilizer, layer.stabilizer.level, {
+      rollingShutterFix: this.stabilizerState.rollingShutterFix !== false,
+      autoCrop: this.stabilizerState.autoCrop !== false,
+      ...(patch.strength !== undefined ? { strength: patch.strength } : {}),
+      ...(patch.smoothing !== undefined ? { smoothing: patch.smoothing } : {})
     });
     if (!recomputed) return;
     this.mutateProject(() => {
       layer.stabilizer = recomputed;
     });
-    this.showToast(`Stabilizer: ${recomputed.level} · Crop ${recomputed.cropScale}x`);
   }
 
   toggleStabilizerEnabled(layerId, enabled) {
@@ -6776,7 +6931,8 @@ class MotionFlowApp {
       return;
     }
     const recomputed = StabilizerEngine.recomputePreset(layer.stabilizer, layer.stabilizer.level, {
-      rollingShutterFix: this.stabilizerState.rollingShutterFix
+      rollingShutterFix: this.stabilizerState.rollingShutterFix,
+      autoCrop: this.stabilizerState.autoCrop !== false
     });
     if (!recomputed) return;
     this.mutateProject(() => {
@@ -6919,6 +7075,233 @@ class MotionFlowApp {
     }
     this.syncSceneTrackerHuds();
     this.renderPreview();
+  }
+
+  ensureDefaultPlanarCorners() {
+    const tr = this.trackerState;
+    if (!Array.isArray(tr.planarCorners) || tr.planarCorners.length !== 4) {
+      const hw = Math.round((this.project?.width || 1080) * 0.22);
+      const hh = Math.round((this.project?.height || 1920) * 0.14);
+      tr.planarCorners = [
+        { x: -hw, y: -hh }, // TL
+        { x: +hw, y: -hh }, // TR
+        { x: +hw, y: +hh }, // BR
+        { x: -hw, y: +hh }  // BL
+      ];
+      tr.editingPlanarAnchor = true;
+    }
+    return tr.planarCorners;
+  }
+
+  resetPlanarCorners() {
+    this.trackerState.planarCorners = null;
+    this.ensureDefaultPlanarCorners();
+    this.trackerState.editingPlanarAnchor = true;
+    this.syncTrackerOverlay();
+    this.panels.renderTrackerPanel({ force: true });
+  }
+
+  async detectTrackerFeaturePoints() {
+    this.pause();
+    const src = this.ensureTrackerSourceSelected();
+    if (!src || src.type !== 'video') {
+      this.showToast('Pilih layer video untuk deteksi titik X');
+      return;
+    }
+    try {
+      this.showToast('Mendeteksi titik fitur X...');
+      const res = await this.trackerEngine.detectFrameFeatures({
+        project: this.project,
+        videoLayer: src,
+        mediaMap: this.mediaMap,
+        frame: this.currentFrame,
+        maxPoints: 28
+      });
+      this.trackerState.mode = 'scene';
+      this.trackerState.active = true;
+      this.trackerState.candidatePoints = res.points || [];
+      this.trackerState.selectedCandidateIds = [];
+      this.syncTrackerOverlay();
+      this.panels.renderTrackerPanel({ force: true });
+      const tag = res.engine === 'opencv' ? ' [OpenCV]' : '';
+      this.showToast(`${res.points.length} titik X terdeteksi${tag} · Tap untuk memilih`);
+    } catch (err) {
+      this.showToast(err?.message || 'Gagal mendeteksi titik fitur');
+    }
+  }
+
+  toggleCandidateFeaturePoint(candId) {
+    if (!candId) return;
+    const list = Array.isArray(this.trackerState.selectedCandidateIds)
+      ? [...this.trackerState.selectedCandidateIds]
+      : [];
+    const idx = list.indexOf(candId);
+    if (idx >= 0) list.splice(idx, 1);
+    else list.push(candId);
+    this.trackerState.selectedCandidateIds = list;
+    this.syncTrackerOverlay();
+    this.panels.renderTrackerPanel({ force: true });
+  }
+
+  async runMultiPointXTrack(direction = 'both') {
+    this.pause();
+    const src = this.ensureTrackerSourceSelected();
+    if (!src || src.type !== 'video') {
+      this.showToast('Pilih layer video terlebih dahulu');
+      return;
+    }
+    const selSet = new Set(this.trackerState.selectedCandidateIds || []);
+    const seeds = (this.trackerState.candidatePoints || []).filter((p) => selSet.has(p.id));
+    if (!seeds.length) {
+      this.showToast('Pilih minimal 1 titik X terlebih dahulu');
+      return;
+    }
+    return this.taskQueue.enqueue('Multi-Point Tracking (X)', async (report) => {
+      const tr = this.trackerState;
+      tr.isTracking = true;
+      tr.progressPct = 0;
+      tr.progressDetail = `Melacak ${seeds.length} titik X (${direction})...`;
+      this.panels.renderTrackerPanel({ force: true });
+      const prevData = src.sceneTrackData ? JSON.parse(JSON.stringify(src.sceneTrackData)) : null;
+      try {
+        const result = await this.trackerEngine.trackMultiPoints({
+          project: this.project,
+          videoLayer: src,
+          mediaMap: this.mediaMap,
+          anchorFrame: this.currentFrame,
+          seeds,
+          direction,
+          onProgress: (ev) => {
+            const pct = ev?.pct ?? 0;
+            tr.progressPct = pct;
+            tr.progressDetail = `F${ev?.frame ?? 0} · ${ev?.activeCount ?? seeds.length} titik aktif · OpenCV`;
+            report(pct, tr.progressDetail);
+            const lbl = document.getElementById('trkPctLbl');
+            if (lbl) lbl.textContent = `${pct}%`;
+            const det = document.getElementById('trkDetailLbl');
+            if (det) det.textContent = tr.progressDetail;
+          }
+        });
+        tr.isTracking = false;
+        tr.candidatePoints = [];
+        tr.selectedCandidateIds = [];
+        tr.selectedSceneTrackId = result.tracks[0]?.id || null;
+        tr.selectedSceneTrackIds = result.tracks.map((t) => t.id);
+        src.sceneTrackData = prevData;
+        this.mutateProject(() => {
+          src.sceneTrackData = result;
+        });
+        this.syncTrackerOverlay();
+        this.panels.renderTrackerPanel({ force: true });
+        this.showToast(`${result.tracks.length} titik X berhasil dilacak (${result.engine})`);
+      } catch (err) {
+        tr.isTracking = false;
+        src.sceneTrackData = prevData;
+        this.panels.renderTrackerPanel({ force: true });
+        this.showToast(err?.message || 'Multi-point tracking gagal');
+      }
+    }, src.name || 'Video');
+  }
+
+  async runPlanarSurfaceTrack(direction = 'both') {
+    this.pause();
+    const src = this.ensureTrackerSourceSelected();
+    if (!src || src.type !== 'video') {
+      this.showToast('Pilih layer video terlebih dahulu');
+      return;
+    }
+    const corners = this.ensureDefaultPlanarCorners();
+    return this.taskQueue.enqueue('Planar Tracking (OpenCV)', async (report) => {
+      const tr = this.trackerState;
+      tr.isTracking = true;
+      tr.progressPct = 0;
+      tr.progressDetail = `Menghitung homography planar (${direction})...`;
+      this.panels.renderTrackerPanel({ force: true });
+      const prevPlanar = src.planarTrackData ? JSON.parse(JSON.stringify(src.planarTrackData)) : null;
+      try {
+        const result = await this.trackerEngine.trackPlanarSurface({
+          project: this.project,
+          videoLayer: src,
+          mediaMap: this.mediaMap,
+          anchorFrame: this.currentFrame,
+          corners,
+          direction,
+          onProgress: (ev) => {
+            const pct = ev?.pct ?? 0;
+            tr.progressPct = pct;
+            const inl = ev?.inliers !== undefined ? ` · ${ev.inliers} inliers` : '';
+            tr.progressDetail = `F${ev?.frame ?? 0}${inl} · OpenCV`;
+            report(pct, tr.progressDetail);
+            const lbl = document.getElementById('trkPctLbl');
+            if (lbl) lbl.textContent = `${pct}%`;
+            const det = document.getElementById('trkDetailLbl');
+            if (det) det.textContent = tr.progressDetail;
+          }
+        });
+        tr.isTracking = false;
+        tr.editingPlanarAnchor = false;
+        src.planarTrackData = prevPlanar;
+        this.mutateProject(() => {
+          src.planarTrackData = result;
+        });
+        this.syncTrackerOverlay();
+        this.panels.renderTrackerPanel({ force: true });
+        this.showToast(`Planar tracking selesai (${result.frames.length} frame · OpenCV)`);
+      } catch (err) {
+        tr.isTracking = false;
+        src.planarTrackData = prevPlanar;
+        this.panels.renderTrackerPanel({ force: true });
+        this.showToast(err?.message || 'Planar tracking gagal');
+      }
+    }, src.name || 'Video');
+  }
+
+  pinNewTextToPlanar(srcLayer, text = 'LUKRIS 3D') {
+    if (!srcLayer?.planarTrackData?.frames?.length) {
+      this.showToast('Jalankan planar tracking terlebih dahulu');
+      return;
+    }
+    const pData = srcLayer.planarTrackData;
+    const newLayer = TimelineEngine.createTextLayer({
+      text: text || 'LUKRIS 3D',
+      startFrame: pData.startFrame ?? srcLayer.startFrame ?? 0,
+      endFrame: pData.endFrame ?? srcLayer.endFrame ?? 90,
+      trackIndex: Math.max(0, (srcLayer.trackIndex ?? 0) + 1)
+    });
+    this.mutateProject(() => {
+      TrackerEngine.applyPlanarTrackToLayer(newLayer, srcLayer, pData, { autoTrim: true });
+      this.project.layers.push(newLayer);
+      this.selectedLayerId = newLayer.id;
+    });
+    this.panels.renderTrackerPanel({ force: true });
+    this.renderPreview();
+    this.showToast(`Teks "${text}" ditempel ke permukaan planar`);
+  }
+
+  pinExistingLayerToPlanar(srcLayer, targetLayerId) {
+    if (!srcLayer?.planarTrackData?.frames?.length) {
+      this.showToast('Jalankan planar tracking terlebih dahulu');
+      return;
+    }
+    const target = this.project.layers.find((l) => l.id === targetLayerId);
+    if (!target || target.id === srcLayer.id) return;
+    this.mutateProject(() => {
+      TrackerEngine.applyPlanarTrackToLayer(target, srcLayer, srcLayer.planarTrackData, { autoTrim: true });
+    });
+    this.panels.renderTrackerPanel({ force: true });
+    this.renderPreview();
+    this.showToast(`Layer "${target.name}" ditempel ke permukaan planar`);
+  }
+
+  unpinPlanarLayer(layerId) {
+    const target = this.project.layers.find((l) => l.id === layerId);
+    if (!target) return;
+    this.mutateProject(() => {
+      delete target.planarPin;
+    });
+    this.panels.renderTrackerPanel({ force: true });
+    this.renderPreview();
+    this.showToast(`Pin planar dilepas dari "${target.name}"`);
   }
 
   openTrackerUI(sourceLayerId = null, opts = {}) {
@@ -8747,6 +9130,37 @@ class MotionFlowApp {
 
       const hit = this.renderer.hitTestOverlay(px, py);
 
+      if (hit && hit.startsWith('planar_corner:')) {
+        const cornerIdx = Number(hit.slice('planar_corner:'.length));
+        const corners = this.ensureDefaultPlanarCorners();
+        if (cornerIdx >= 0 && cornerIdx < 4) {
+          this.trackerState.activePlanarCorner = cornerIdx;
+          this.trackerState.editingPlanarAnchor = true;
+          const sx = rect.width / Math.max(1, this.project.width);
+          const sy = rect.height / Math.max(1, this.project.height);
+          gesture = {
+            mode: 'planar_corner',
+            cornerIdx,
+            undoPushed: false,
+            dragStarted: true,
+            startX: px,
+            startY: py,
+            origCX: corners[cornerIdx].x,
+            origCY: corners[cornerIdx].y,
+            sx,
+            sy
+          };
+          this.renderPreview();
+          return;
+        }
+      }
+
+      if (hit && hit.startsWith('cand_x:')) {
+        const candId = hit.slice('cand_x:'.length);
+        this.toggleCandidateFeaturePoint(candId);
+        return;
+      }
+
       if (hit && hit.startsWith('scene_x:')) {
         const trackId = hit.slice('scene_x:'.length);
         this.trackerState.selectedSceneTrackId = trackId;
@@ -9036,6 +9450,18 @@ class MotionFlowApp {
         gesture.lastRX = nextRX;
         const recPrefix = gesture.staged3DOnly ? 'Pending 3D · ' : (this.viewport3D.autoRecord ? 'REC · ' : '');
         this.set3DHudReadout(`${recPrefix}Orbit Y:${Math.round(nextRY)}° X:${Math.round(nextRX)}°`);
+        return;
+      }
+
+      if (gesture.mode === 'planar_corner') {
+        const corners = this.ensureDefaultPlanarCorners();
+        const dx = (px - gesture.startX) / Math.max(1e-4, gesture.sx);
+        const dy = (py - gesture.startY) / Math.max(1e-4, gesture.sy);
+        corners[gesture.cornerIdx] = {
+          x: clamp(Math.round(gesture.origCX + dx), -this.project.width / 2, this.project.width / 2),
+          y: clamp(Math.round(gesture.origCY + dy), -this.project.height / 2, this.project.height / 2)
+        };
+        this.renderPreview();
         return;
       }
 
@@ -10305,7 +10731,15 @@ class MotionFlowApp {
         this.showToast('Pencarian file dibatalkan');
       },
       onAppResumed: () => {
+        this._lastNativeSceneJsonSent = '';
+        this._nativeBakedChunkMeta = null;
+        if (this.renderer) {
+          this.renderer._nativeStaticScene = null;
+        }
         this._syncMediaAvailability({ silent: true });
+        if (this.project) {
+          this.renderPreview();
+        }
       },
       onMemoryTrim: (level) => this.handleMemoryTrim(level)
     };

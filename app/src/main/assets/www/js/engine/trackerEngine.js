@@ -2294,4 +2294,522 @@ export class TrackerEngine {
     }
     return ok;
   }
+
+  _ensureNativeJobMap() {
+    const win = globalThis.window;
+    if (!win) return null;
+    if (!win.__mfNative) win.__mfNative = {};
+    if (!(win.__mfNative._analysisJobs instanceof Map)) {
+      win.__mfNative._analysisJobs = new Map();
+    }
+    const jobs = win.__mfNative._analysisJobs;
+    if (!win.__mfNative.onAnalysisProgress) {
+      win.__mfNative.onAnalysisProgress = (id, ev) => jobs.get(id)?.onProgress?.(ev);
+    }
+    if (!win.__mfNative.onAnalysisComplete) {
+      win.__mfNative.onAnalysisComplete = (id, data) => jobs.get(id)?.onComplete?.(data);
+    }
+    if (!win.__mfNative.onAnalysisError) {
+      win.__mfNative.onAnalysisError = (id, err) => jobs.get(id)?.onError?.(err);
+    }
+    return jobs;
+  }
+
+  _buildNativeProjectionParams(project, videoLayer, mediaItem, refFrame, targetAw = 224) {
+    const fps = Math.max(1, project.fps || 30);
+    const drawableInit = this.renderer?.resolveLayerDrawable?.(videoLayer, refFrame, fps, new Map(mediaItem ? [[mediaItem.id, mediaItem]] : []));
+    const srcW = Math.max(64, Number(mediaItem?.width) || drawableInit?.w || project.width || 1280);
+    const srcH = Math.max(64, Number(mediaItem?.height) || drawableInit?.h || project.height || 720);
+    const aw = clamp(Math.round(targetAw), 120, 320);
+    const ah = Math.max(84, Math.round((srcH / srcW) * aw));
+    const tf = KeyframeEngine.getTransformAtFrame(videoLayer, refFrame);
+    const dispW = srcW * (Number(tf?.scaleX) || 1);
+    const dispH = srcH * (Number(tf?.scaleY) || 1);
+    const flipX = videoLayer.flipX ? -1 : 1;
+    const flipY = videoLayer.flipY ? -1 : 1;
+    const cx = Number(tf?.x) || 0;
+    const cy = Number(tf?.y) || 0;
+    const projScaleX = (dispW * flipX) / aw;
+    const projScaleY = (dispH * flipY) / ah;
+    const projOffsetX = cx - (dispW * flipX) * 0.5;
+    const projOffsetY = cy - (dispH * flipY) * 0.5;
+    return {
+      aw,
+      ah,
+      srcW,
+      srcH,
+      fps,
+      projWidth: project.width || 1080,
+      projHeight: project.height || 1920,
+      analysisScale: aw / Math.max(1, project.width || 1080),
+      projScaleX,
+      projOffsetX,
+      projScaleY,
+      projOffsetY
+    };
+  }
+
+  _computeSourceSecAtFrame(videoLayer, frame, fps, mediaItem) {
+    if (this.renderer?._computeVideoTargetTime) {
+      return Math.max(0, Number(this.renderer._computeVideoTargetTime(videoLayer, frame, fps, null, mediaItem)) || 0);
+    }
+    const localF = Math.max(0, frame - (videoLayer.startFrame || 0));
+    const baseSrc = videoLayer.mediaOffsetFrames || 0;
+    const elapsedSrc = TimelineEngine.integrateSpeedCurveSourceFrames
+      ? TimelineEngine.integrateSpeedCurveSourceFrames(videoLayer, localF)
+      : localF;
+    return Math.max(0, (baseSrc + elapsedSrc) / Math.max(1, fps));
+  }
+
+  _buildSampleSpecs(videoLayer, project, mediaItem, anchorFrame, maxSamples = 140) {
+    const fps = Math.max(1, project.fps || 30);
+    const startF = Math.max(0, Math.round(videoLayer.startFrame || 0));
+    const endF = Math.max(startF + 1, Math.round(videoLayer.endFrame || startF + 1));
+    const span = endF - startF;
+    const step = Math.max(1, Math.ceil(span / maxSamples));
+    const frameSet = new Set();
+    for (let f = startF; f <= endF; f += step) frameSet.add(f);
+    frameSet.add(endF);
+    const clampedAnchor = clamp(Math.round(anchorFrame ?? startF), startF, endF);
+    frameSet.add(clampedAnchor);
+    const sorted = Array.from(frameSet).sort((a, b) => a - b);
+    return {
+      startF,
+      endF,
+      step,
+      anchorFrame: clampedAnchor,
+      sampleSpecs: sorted.map((f) => ({
+        frame: f,
+        srcSec: this._computeSourceSecAtFrame(videoLayer, f, fps, mediaItem)
+      }))
+    };
+  }
+
+  /**
+   * Detects strong feature points (X markers) on a single video frame at proxy resolution.
+   * Uses native OpenCV goodFeaturesToTrack when running in Android APK, with JS fallback.
+   */
+  async detectFrameFeatures({ project, videoLayer, mediaMap, frame, maxPoints = 28 }) {
+    if (!project || !videoLayer || videoLayer.type !== 'video') {
+      throw new Error('Pilih layer video terlebih dahulu.');
+    }
+    const mediaItem = mediaMap?.get(videoLayer.mediaId);
+    const fNum = clamp(Math.round(frame ?? videoLayer.startFrame ?? 0), Math.round(videoLayer.startFrame || 0), Math.round(videoLayer.endFrame || 0));
+    const meta = this._buildNativeProjectionParams(project, videoLayer, mediaItem, fNum, 240);
+    const srcSec = this._computeSourceSecAtFrame(videoLayer, fNum, meta.fps, mediaItem);
+
+    const bridge = globalThis.window?.AndroidBridge;
+    const jobs = this._ensureNativeJobMap();
+    if (bridge?.startNativeDetectFeatures && jobs && mediaItem?.fileName) {
+      const jobId = `det_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const nativeRes = await new Promise((resolve) => {
+        jobs.set(jobId, {
+          onComplete: (payload) => {
+            jobs.delete(jobId);
+            resolve(payload || null);
+          },
+          onError: () => {
+            jobs.delete(jobId);
+            resolve(null);
+          }
+        });
+        const ok = bridge.startNativeDetectFeatures(JSON.stringify({
+          jobId,
+          mediaId: mediaItem.id || '',
+          fileName: mediaItem.fileName || '',
+          proxyFileName: (mediaItem.proxyStatus === 'ready' && mediaItem.proxyFileName) ? mediaItem.proxyFileName : '',
+          frame: fNum,
+          srcSec,
+          maxPoints,
+          ...meta
+        }));
+        if (!ok) {
+          jobs.delete(jobId);
+          resolve(null);
+        }
+      });
+      if (nativeRes && Array.isArray(nativeRes.points) && nativeRes.points.length > 0) {
+        return {
+          frame: fNum,
+          engine: nativeRes.engine || 'opencv',
+          usedProxy: Boolean(nativeRes.usedProxy),
+          points: nativeRes.points
+        };
+      }
+    }
+
+    // JS fallback using current video frame gradient peaks
+    const canvas = document.createElement('canvas');
+    canvas.width = meta.aw;
+    canvas.height = meta.ah;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const vid = this.renderer?.getVideoElement?.(mediaItem, mediaItem?.proxyStatus === 'ready' ? mediaItem.proxyUrl : null);
+    if (!vid) {
+      return { frame: fNum, engine: 'js', usedProxy: false, points: [] };
+    }
+    ctx.drawImage(vid, 0, 0, meta.aw, meta.ah);
+    const gray = extractGrayscale(ctx.getImageData(0, 0, meta.aw, meta.ah).data, meta.aw, meta.ah);
+    const margin = Math.max(8, Math.round(Math.min(meta.aw, meta.ah) * 0.08));
+    const scored = [];
+    for (let y = margin; y < meta.ah - margin; y += 4) {
+      for (let x = margin; x < meta.aw - margin; x += 4) {
+        const gx = gray[y * meta.aw + (x + 1)] - gray[y * meta.aw + (x - 1)];
+        const gy = gray[(y + 1) * meta.aw + x] - gray[(y - 1) * meta.aw + x];
+        const s = Math.min(gx * gx, gy * gy) + 0.1 * (gx * gx + gy * gy);
+        if (s > 120) scored.push({ x, y, s });
+      }
+    }
+    scored.sort((a, b) => b.s - a.s);
+    const minD = Math.max(10, Math.min(meta.aw, meta.ah) * 0.09);
+    const kept = [];
+    for (const c of scored) {
+      if (kept.length >= maxPoints) break;
+      if (kept.some((k) => Math.hypot(k.x - c.x, k.y - c.y) < minD)) continue;
+      kept.push(c);
+    }
+    return {
+      frame: fNum,
+      engine: 'js',
+      usedProxy: Boolean(mediaItem?.proxyStatus === 'ready'),
+      points: kept.map((c, idx) => ({
+        id: `cand_${fNum}_${idx + 1}`,
+        label: `X${idx + 1}`,
+        x: Number((c.x * meta.projScaleX + meta.projOffsetX).toFixed(1)),
+        y: Number((c.y * meta.projScaleY + meta.projOffsetY).toFixed(1)),
+        score: Number(((kept.length - idx) / Math.max(1, kept.length)).toFixed(2)),
+        colorHex: '#A3FF12'
+      }))
+    };
+  }
+
+  /**
+   * Tracks multiple user-selected X feature points simultaneously forward, backward, or both
+   * using OpenCV Pyramidal LK with forward-backward consistency check.
+   */
+  async trackMultiPoints({
+    project,
+    videoLayer,
+    mediaMap,
+    anchorFrame,
+    seeds = [],
+    direction = 'both',
+    onProgress
+  }) {
+    if (!project || !videoLayer || videoLayer.type !== 'video') {
+      throw new Error('Pilih layer video terlebih dahulu.');
+    }
+    if (!Array.isArray(seeds) || seeds.length === 0) {
+      throw new Error('Pilih minimal 1 titik X untuk dilacak.');
+    }
+    this.cancelled = false;
+    const mediaItem = mediaMap?.get(videoLayer.mediaId);
+    const specInfo = this._buildSampleSpecs(videoLayer, project, mediaItem, anchorFrame, 150);
+    const meta = this._buildNativeProjectionParams(project, videoLayer, mediaItem, specInfo.anchorFrame, 240);
+
+    const bridge = globalThis.window?.AndroidBridge;
+    const jobs = this._ensureNativeJobMap();
+    if (!bridge?.startNativeMultiPointTrackAnalysis || !jobs || !mediaItem?.fileName) {
+      throw new Error('OpenCV multi-point tracker membutuhkan native Android runtime.');
+    }
+
+    const jobId = `mpt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    this._activeNativeJobId = jobId;
+
+    const payload = await new Promise((resolve, reject) => {
+      jobs.set(jobId, {
+        onProgress: (ev) => {
+          if (onProgress && ev) onProgress(ev);
+        },
+        onComplete: (data) => {
+          jobs.delete(jobId);
+          if (this._activeNativeJobId === jobId) this._activeNativeJobId = null;
+          resolve(data);
+        },
+        onError: (err) => {
+          jobs.delete(jobId);
+          if (this._activeNativeJobId === jobId) this._activeNativeJobId = null;
+          reject(new Error(String(err || 'Multi-point tracking gagal')));
+        }
+      });
+      const ok = bridge.startNativeMultiPointTrackAnalysis(JSON.stringify({
+        jobId,
+        mediaId: mediaItem.id || '',
+        fileName: mediaItem.fileName || '',
+        proxyFileName: (mediaItem.proxyStatus === 'ready' && mediaItem.proxyFileName) ? mediaItem.proxyFileName : '',
+        anchorFrame: specInfo.anchorFrame,
+        direction,
+        seeds: seeds.map((s, idx) => ({
+          id: s.id || `x_${Date.now()}_${idx + 1}`,
+          label: s.label || `X${idx + 1}`,
+          x: Number(s.x) || 0,
+          y: Number(s.y) || 0,
+          colorHex: s.colorHex || '#A3FF12'
+        })),
+        sampleSpecs: specInfo.sampleSpecs,
+        ...meta
+      }));
+      if (!ok) {
+        jobs.delete(jobId);
+        if (this._activeNativeJobId === jobId) this._activeNativeJobId = null;
+        reject(new Error('Gagal memulai job native multi-point tracker'));
+      }
+    });
+
+    const rawTracks = Array.isArray(payload?.tracks) ? payload.tracks : [];
+    const formatted = rawTracks
+      .filter((t) => Array.isArray(t.points) && t.points.length >= 1)
+      .map((t, idx) => {
+        const pts = [...t.points].sort((a, b) => a.frame - b.frame);
+        const avgConf = pts.reduce((acc, p) => acc + (Number(p.score) || 0.8), 0) / Math.max(1, pts.length);
+        return {
+          id: t.id || `mx_${idx + 1}`,
+          label: t.label || `X${idx + 1}`,
+          colorHex: t.colorHex || '#A3FF12',
+          exitedEdge: Boolean(t.exitedEdge),
+          surfaceHint: 'front',
+          startFrame: pts[0].frame,
+          endFrame: pts[pts.length - 1].frame,
+          avgConfidence: Number(avgConf.toFixed(2)),
+          points: pts
+        };
+      });
+
+    const sceneData = {
+      sourceLayerId: videoLayer.id,
+      anchorFrame: specInfo.anchorFrame,
+      startFrame: specInfo.startF,
+      endFrame: specInfo.endF,
+      sampleStep: specInfo.step,
+      direction,
+      engine: payload?.engine || 'opencv',
+      usedProxyAnalysis: Boolean(payload?.usedProxy),
+      avgConfidence: formatted.length
+        ? Number((formatted.reduce((a, t) => a + t.avgConfidence, 0) / formatted.length).toFixed(2))
+        : 0,
+      tracks: formatted
+    };
+    videoLayer.sceneTrackData = sceneData;
+    return sceneData;
+  }
+
+  /**
+   * Planar 4-corner perspective surface tracker powered by OpenCV findHomography (RANSAC).
+   * Stores cached result in `videoLayer.planarTrackData` so playback never re-analyzes.
+   */
+  async trackPlanarSurface({
+    project,
+    videoLayer,
+    mediaMap,
+    anchorFrame,
+    corners,
+    direction = 'both',
+    onProgress
+  }) {
+    if (!project || !videoLayer || videoLayer.type !== 'video') {
+      throw new Error('Pilih layer video terlebih dahulu.');
+    }
+    if (!Array.isArray(corners) || corners.length !== 4) {
+      throw new Error('Planar tracking membutuhkan 4 sudut (TL, TR, BR, BL).');
+    }
+    this.cancelled = false;
+    const mediaItem = mediaMap?.get(videoLayer.mediaId);
+    const specInfo = this._buildSampleSpecs(videoLayer, project, mediaItem, anchorFrame, 150);
+    const meta = this._buildNativeProjectionParams(project, videoLayer, mediaItem, specInfo.anchorFrame, 240);
+
+    const bridge = globalThis.window?.AndroidBridge;
+    const jobs = this._ensureNativeJobMap();
+    if (!bridge?.startNativePlanarTrackAnalysis || !jobs || !mediaItem?.fileName) {
+      throw new Error('OpenCV planar tracker membutuhkan native Android runtime.');
+    }
+
+    const jobId = `pln_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    this._activeNativeJobId = jobId;
+
+    const payload = await new Promise((resolve, reject) => {
+      jobs.set(jobId, {
+        onProgress: (ev) => {
+          if (onProgress && ev) onProgress(ev);
+        },
+        onComplete: (data) => {
+          jobs.delete(jobId);
+          if (this._activeNativeJobId === jobId) this._activeNativeJobId = null;
+          resolve(data);
+        },
+        onError: (err) => {
+          jobs.delete(jobId);
+          if (this._activeNativeJobId === jobId) this._activeNativeJobId = null;
+          reject(new Error(String(err || 'Planar tracking gagal')));
+        }
+      });
+      const ok = bridge.startNativePlanarTrackAnalysis(JSON.stringify({
+        jobId,
+        mediaId: mediaItem.id || '',
+        fileName: mediaItem.fileName || '',
+        proxyFileName: (mediaItem.proxyStatus === 'ready' && mediaItem.proxyFileName) ? mediaItem.proxyFileName : '',
+        anchorFrame: specInfo.anchorFrame,
+        direction,
+        corners: corners.map((c) => ({ x: Number(c.x) || 0, y: Number(c.y) || 0 })),
+        sampleSpecs: specInfo.sampleSpecs,
+        ...meta
+      }));
+      if (!ok) {
+        jobs.delete(jobId);
+        if (this._activeNativeJobId === jobId) this._activeNativeJobId = null;
+        reject(new Error('Gagal memulai job native planar tracker'));
+      }
+    });
+
+    const frames = Array.isArray(payload?.frames)
+      ? [...payload.frames].sort((a, b) => a.frame - b.frame)
+      : [];
+    if (!frames.length) {
+      throw new Error('Tidak ada frame planar yang berhasil dilacak.');
+    }
+    const avgScore = frames.reduce((a, f) => a + (Number(f.score) || 0), 0) / frames.length;
+    const planarData = {
+      sourceLayerId: videoLayer.id,
+      anchorFrame: specInfo.anchorFrame,
+      startFrame: frames[0].frame,
+      endFrame: frames[frames.length - 1].frame,
+      direction,
+      engine: payload?.engine || 'opencv',
+      usedProxyAnalysis: Boolean(payload?.usedProxy),
+      avgConfidence: Number(avgScore.toFixed(2)),
+      frames
+    };
+    videoLayer.planarTrackData = planarData;
+    return planarData;
+  }
+
+  /**
+   * Pins any Text, Sticker, or Image layer to a cached planar surface track.
+   * Rendering uses exact 4x4 projective homography in both Native GLES preview & export.
+   */
+  static applyPlanarTrackToLayer(targetLayer, srcLayer, planarData, options = {}) {
+    if (!targetLayer || !srcLayer || !planarData?.frames?.length) return false;
+    const startFrame = Number(planarData.startFrame ?? srcLayer.startFrame ?? 0);
+    const endFrame = Number(planarData.endFrame ?? srcLayer.endFrame ?? startFrame + 60);
+    targetLayer.planarPin = {
+      sourceLayerId: srcLayer.id,
+      startFrame,
+      endFrame,
+      inset: clamp(Number(options.inset ?? 0), -0.35, 0.35)
+    };
+    if (options.autoTrim !== false) {
+      targetLayer.startFrame = Math.max(0, startFrame);
+      targetLayer.endFrame = Math.max(targetLayer.startFrame + 1, endFrame);
+    }
+    return true;
+  }
 }
+
+/**
+ * Interpolates 4 planar corners [TL, TR, BR, BL] in project space for any playback frame
+ * directly from cached `planarTrackData` (O(log N), zero re-analysis).
+ */
+export function getPlanarCornersAtFrame(planarData, frame) {
+  const list = planarData?.frames;
+  if (!Array.isArray(list) || list.length === 0) return null;
+  if (frame <= list[0].frame) return list[0].corners || null;
+  const last = list[list.length - 1];
+  if (frame >= last.frame) return last.corners || null;
+
+  let lo = 0;
+  let hi = list.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid].frame <= frame) lo = mid;
+    else hi = mid;
+  }
+  const a = list[lo];
+  const b = list[hi];
+  if (!Array.isArray(a.corners) || !Array.isArray(b.corners) || a.corners.length !== 4 || b.corners.length !== 4) {
+    return a.corners || b.corners || null;
+  }
+  const span = Math.max(1e-5, b.frame - a.frame);
+  const t = clamp((frame - a.frame) / span, 0, 1);
+  return [0, 1, 2, 3].map((i) => ({
+    x: a.corners[i].x + (b.corners[i].x - a.corners[i].x) * t,
+    y: a.corners[i].y + (b.corners[i].y - a.corners[i].y) * t
+  }));
+}
+
+/**
+ * Solves an 8-DOF 2D projective homography mapping the GL unit quad
+ * [TL=(-0.5,+0.5), TR=(+0.5,+0.5), BR=(+0.5,-0.5), BL=(-0.5,-0.5)]
+ * to destination 4 corners in GL world space (x, -y), and embeds it into a
+ * column-major 4x4 projective matrix for hardware perspective-correct rendering
+ * across NativeGpuPreviewView, DirectGlExportEngine, and WebGL preview.
+ */
+export function computePlanarHomographyMat4(cornersProj, { flipX = false, flipY = false, inset = 0 } = {}) {
+  if (!Array.isArray(cornersProj) || cornersProj.length !== 4) return null;
+  const hx = 0.5 * (1 - clamp(inset, -0.35, 0.35)) * (flipX ? -1 : 1);
+  const hy = 0.5 * (1 - clamp(inset, -0.35, 0.35)) * (flipY ? -1 : 1);
+  const src = [
+    [-hx, +hy], // TL
+    [+hx, +hy], // TR
+    [+hx, -hy], // BR
+    [-hx, -hy]  // BL
+  ];
+  const dst = cornersProj.map((c) => [Number(c.x) || 0, -(Number(c.y) || 0)]);
+
+  // Build 8x9 augmented linear system A * h = b (h22 = 1)
+  const M = Array.from({ length: 8 }, () => new Float64Array(9));
+  for (let i = 0; i < 4; i++) {
+    const [sx, sy] = src[i];
+    const [dx, dy] = dst[i];
+    const r0 = i * 2;
+    const r1 = r0 + 1;
+    M[r0][0] = sx; M[r0][1] = sy; M[r0][2] = 1;
+    M[r0][6] = -dx * sx; M[r0][7] = -dx * sy; M[r0][8] = dx;
+
+    M[r1][3] = sx; M[r1][4] = sy; M[r1][5] = 1;
+    M[r1][6] = -dy * sx; M[r1][7] = -dy * sy; M[r1][8] = dy;
+  }
+
+  // Gaussian elimination with partial pivoting
+  for (let col = 0; col < 8; col++) {
+    let pivotRow = col;
+    let maxAbs = Math.abs(M[col][col]);
+    for (let r = col + 1; r < 8; r++) {
+      const v = Math.abs(M[r][col]);
+      if (v > maxAbs) {
+        maxAbs = v;
+        pivotRow = r;
+      }
+    }
+    if (maxAbs < 1e-10) return null;
+    if (pivotRow !== col) {
+      const tmp = M[col];
+      M[col] = M[pivotRow];
+      M[pivotRow] = tmp;
+    }
+    const piv = M[col][col];
+    for (let c = col; c < 9; c++) M[col][c] /= piv;
+    for (let r = 0; r < 8; r++) {
+      if (r === col) continue;
+      const f = M[r][col];
+      if (Math.abs(f) < 1e-12) continue;
+      for (let c = col; c < 9; c++) M[r][c] -= f * M[col][c];
+    }
+  }
+
+  const h00 = M[0][8], h01 = M[1][8], h02 = M[2][8];
+  const h10 = M[3][8], h11 = M[4][8], h12 = M[5][8];
+  const h20 = M[6][8], h21 = M[7][8], h22 = 1.0;
+
+  // Reject NaN or flipped/negative w at any corner
+  for (let i = 0; i < 4; i++) {
+    const w = h20 * src[i][0] + h21 * src[i][1] + h22;
+    if (!Number.isFinite(w) || Math.abs(w) < 1e-4) return null;
+  }
+
+  // Embed 3x3 homography in column-major 4x4 projective matrix
+  return new Float32Array([
+    h00, h10, 0, h20,
+    h01, h11, 0, h21,
+    0,   0,   1, 0,
+    h02, h12, 0, h22
+  ]);
+}
+

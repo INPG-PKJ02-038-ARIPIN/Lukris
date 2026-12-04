@@ -13,7 +13,19 @@ import { decodeAnimatedGif } from '../utils/gifDecoder.js';
 import { Mat4 } from '../utils/mat4.js';
 import { resolveSurfaceOrientation } from './trackerEngine.js';
 
-const NOOP_TRANSITION_STATE = { dx: 0, dy: 0, rotDelta: 0, scaleMul: 1, alphaMul: 1, wipeType: 0, wipeProgress: 1 };
+const NOOP_TRANSITION_STATE = {
+  dx: 0,
+  dy: 0,
+  rotDelta: 0,
+  scaleMul: 1,
+  alphaMul: 1,
+  brightDelta: 0,
+  blurDelta: 0,
+  wipeType: 0,
+  wipeProgress: 1,
+  inJunctionTransition: false,
+  isJunctionTop: false
+};
 const NOOP_VFX_ARRAY = Object.freeze([]);
 const MIN_UNBOUNDED_ZOOM = 1e-6;
 const MASK_PRESET_BY_ID = new Map(MASK_PRESETS.map((m) => [m.id, m]));
@@ -128,6 +140,122 @@ export function resolvePlaybackMediaSource(mediaItem, useProxy = false) {
   };
 }
 
+export function collectActiveTransitionJunctions(project, frame) {
+  const layers = project?.layers;
+  if (!Array.isArray(layers) || layers.length < 2) {
+    return { activeById: null, pairs: [] };
+  }
+  const f = Number(frame);
+  const hasExplicitTracks = Array.isArray(project.tracks) && project.tracks.length > 0;
+  const byTrack = new Map();
+  for (let i = 0; i < layers.length; i++) {
+    const l = layers[i];
+    if (
+      !l ||
+      !l.visible ||
+      l.type === 'audio' ||
+      l.type === 'group' ||
+      l.type === 'camera' ||
+      l.type === 'adjustment' ||
+      l.type === 'environment'
+    ) {
+      continue;
+    }
+    const isMedia = l.type === 'video' || l.type === 'image';
+    const tk = l.trackRole === 'main'
+      ? '__main__'
+      : (hasExplicitTracks && l.trackId ? l.trackId : (isMedia ? '__media__' : `__${l.type}`));
+    let bucket = byTrack.get(tk);
+    if (!bucket) {
+      bucket = [];
+      byTrack.set(tk, bucket);
+    }
+    bucket.push({ layer: l, index: i });
+  }
+
+  let activeById = null;
+  const pairs = [];
+  for (const bucket of byTrack.values()) {
+    if (bucket.length < 2) continue;
+    for (let a = 0; a < bucket.length; a++) {
+      const leftEntry = bucket[a];
+      const left = leftEntry.layer;
+      const lStart = Number(left.startFrame) || 0;
+      const lEnd = Number(left.endFrame) || 0;
+      let bestRightEntry = null;
+      let bestGap = Infinity;
+      for (let b = 0; b < bucket.length; b++) {
+        if (b === a) continue;
+        const rightEntry = bucket[b];
+        const right = rightEntry.layer;
+        const rStart = Number(right.startFrame) || 0;
+        const rEnd = Number(right.endFrame) || 0;
+        const gap = rStart - lEnd;
+        if (gap >= -15 && gap <= 2 && rStart >= lStart + 6 && rEnd > lEnd) {
+          const absGap = Math.abs(gap);
+          if (absGap < bestGap) {
+            bestGap = absGap;
+            bestRightEntry = rightEntry;
+          }
+        }
+      }
+      if (!bestRightEntry) continue;
+      const right = bestRightEntry.layer;
+      const outType = left.transitions?.outType || 'none';
+      const inType = right.transitions?.inType || 'none';
+      const activeType = outType !== 'none' ? outType : inType;
+      if (!activeType || activeType === 'none') continue;
+
+      const rStart = Number(right.startFrame) || 0;
+      const seamFrame = Math.round((lEnd + rStart) / 2);
+      const rawOut = Math.max(2, Number(left.transitions?.outFrames) || 12);
+      const rawIn = Math.max(2, Number(right.transitions?.inFrames) || 12);
+      const outDur = outType !== 'none' ? rawOut : Math.max(2, Math.floor(rawIn * 0.5));
+      const inDur = inType !== 'none' ? rawIn : Math.max(2, Math.floor(rawOut * 0.5));
+      const transStart = Math.max(Number(left.startFrame) || 0, seamFrame - outDur);
+      const transEnd = Math.min(Number(right.endFrame) || seamFrame, seamFrame + inDur);
+      if (transEnd <= transStart) continue;
+      if (f < transStart || f > transEnd) continue;
+
+      const p = Math.max(0, Math.min(1, (f - transStart) / Math.max(1, transEnd - transStart)));
+      const eased = p < 0.5 ? (4 * p * p * p) : (1 - Math.pow(-2 * p + 2, 3) / 2);
+      if (!activeById) activeById = new Map();
+      activeById.set(left.id, {
+        role: 'left',
+        type: activeType,
+        seamFrame,
+        transStart,
+        transEnd,
+        progress: p,
+        eased,
+        partnerId: right.id,
+        leftIndex: leftEntry.index,
+        rightIndex: bestRightEntry.index
+      });
+      activeById.set(right.id, {
+        role: 'right',
+        type: activeType,
+        seamFrame,
+        transStart,
+        transEnd,
+        progress: p,
+        eased,
+        partnerId: left.id,
+        leftIndex: leftEntry.index,
+        rightIndex: bestRightEntry.index
+      });
+      pairs.push({
+        leftIndex: leftEntry.index,
+        rightIndex: bestRightEntry.index,
+        leftId: left.id,
+        rightId: right.id
+      });
+    }
+  }
+
+  return { activeById, pairs };
+}
+
 export function computeVisibleLayerPlan(project, frame, opts = {}) {
   const layers = project?.layers;
   if (!Array.isArray(layers) || layers.length === 0) {
@@ -137,7 +265,8 @@ export function computeVisibleLayerPlan(project, frame, opts = {}) {
       culledCount: 0,
       hasParentedLayer: false,
       topMediaLayer: null,
-      layersById: null
+      layersById: null,
+      junctionInfo: { activeById: null, pairs: [] }
     };
   }
   const mediaMap = opts.mediaMap || null;
@@ -151,6 +280,9 @@ export function computeVisibleLayerPlan(project, frame, opts = {}) {
   const resolveTr = typeof opts.computeTransitionState === 'function'
     ? opts.computeTransitionState
     : () => NOOP_TRANSITION_STATE;
+
+  const junctionInfo = collectActiveTransitionJunctions(project, frame);
+  const activeJunctionMap = junctionInfo.activeById;
 
   const pw = Math.max(1, Number(project.width) || 1280);
   const ph = Math.max(1, Number(project.height) || 720);
@@ -176,12 +308,13 @@ export function computeVisibleLayerPlan(project, frame, opts = {}) {
     if (!layer || !layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera') {
       continue;
     }
-    if (frame < layer.startFrame || frame > layer.endFrame) continue;
+    const inJunction = Boolean(activeJunctionMap?.has(layer.id));
+    if (!inJunction && (frame < layer.startFrame || frame > layer.endFrame)) continue;
 
     if (layer.parentId) {
       hasParentedLayer = true;
       const parent = ensureLayersMap().get(layer.parentId);
-      if (parent && (!parent.visible || frame < parent.startFrame || frame > parent.endFrame)) {
+      if (parent && (!parent.visible || (!activeJunctionMap?.has(parent.id) && (frame < parent.startFrame || frame > parent.endFrame)))) {
         continue;
       }
     }
@@ -198,6 +331,7 @@ export function computeVisibleLayerPlan(project, frame, opts = {}) {
     // Mathematically lossless full-viewport opaque occlusion culling (flat 2D non-parented media only)
     if (
       isFlat2D &&
+      !inJunction &&
       !isOffloaded &&
       !layer.parentId &&
       (layer.blendMode || 'normal') === 'normal'
@@ -216,10 +350,11 @@ export function computeVisibleLayerPlan(project, frame, opts = {}) {
 
         if (maskType === 'none' && !hasCrop && !hasChromaOrAutoBg && !hasMotionBlur) {
           const tf = resolveTf(layer, frame, allowPending);
-          const trState = resolveTr(layer, frame, pw, ph);
+          const trState = resolveTr(layer, frame, pw, ph, project);
           if (
             tf &&
             tf.opacity >= 0.999 &&
+            !trState?.inJunctionTransition &&
             (trState?.alphaMul ?? 1) >= 0.999 &&
             (trState?.wipeType || 0) === 0 &&
             Math.abs(tf.z || 0) <= 0.5 &&
@@ -262,13 +397,25 @@ export function computeVisibleLayerPlan(project, frame, opts = {}) {
     }
   }
 
+  for (let pIdx = 0; pIdx < junctionInfo.pairs.length; pIdx++) {
+    const { leftIndex, rightIndex } = junctionInfo.pairs[pIdx];
+    const posL = visibleIndices.indexOf(leftIndex);
+    const posR = visibleIndices.indexOf(rightIndex);
+    if (posL !== -1 && posR !== -1 && posL < posR) {
+      // visibleIndices is top-to-bottom: keep incoming rightIndex above outgoing leftIndex
+      visibleIndices.splice(posR, 1);
+      visibleIndices.splice(posL, 0, rightIndex);
+    }
+  }
+
   return {
     visibleIndices,
     occludedByTop,
     culledCount,
     hasParentedLayer,
     topMediaLayer,
-    layersById
+    layersById,
+    junctionInfo
   };
 }
 
@@ -320,6 +467,7 @@ export class RendererEngine {
     this._overlayWasDirty = true;
     this._lastCanvasArStr = '';
     this._previewLayoutDirty = true;
+    this._viewportRectNeedsSync = true;
     this._cachedStageW = 0;
     this._cachedStageH = 0;
     this._stageResizeObserver = null;
@@ -528,6 +676,7 @@ export class RendererEngine {
         dataUrl = this._encodeCanvasDataUrl(c);
       }
     } catch {}
+    if (!dataUrl) return;
     textureUploads.push({ texKey, token: tokStr, dataUrl });
   }
 
@@ -963,9 +1112,10 @@ export class RendererEngine {
           allowPending,
           skipOffloaded: false,
           resolveEffectiveTransform: (l, f, ap) => this.resolveEffectiveTransform(l, f, ap),
-          computeTransitionState: (l, f, w, h) => this.computeTransitionState(l, f, w, h)
+          computeTransitionState: (l, f, w, h, p) => this.computeTransitionState(l, f, w, h, p)
         })
       : null;
+    const activeJunctionMap = framePlan?.junctionInfo?.activeById || collectActiveTransitionJunctions(project, frame).activeById;
 
     let layersById = framePlan?.layersById || null;
     const ensureLayersById = () => {
@@ -988,13 +1138,17 @@ export class RendererEngine {
 
     const buildSerializedLayer = (layer, subFrame, masterAlpha, viewMat, projMat, allowMotionSubPasses) => {
       if (!layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera') return null;
-      if (subFrame < layer.startFrame || subFrame > layer.endFrame) return null;
+      const layerJuncMap = Math.abs(subFrame - frame) < 0.01
+        ? activeJunctionMap
+        : collectActiveTransitionJunctions(project, subFrame).activeById;
+      const inJunction = Boolean(layerJuncMap?.has(layer.id));
+      if (!inJunction && (subFrame < layer.startFrame || subFrame > layer.endFrame)) return null;
 
       let parentTf = null;
       if (layer.parentId) {
         const parent = ensureLayersById().get(layer.parentId);
         if (parent) {
-          if (!parent.visible || subFrame < parent.startFrame || subFrame > parent.endFrame) return null;
+          if (!parent.visible || (!layerJuncMap?.has(parent.id) && (subFrame < parent.startFrame || subFrame > parent.endFrame))) return null;
           parentTf = this.resolveEffectiveTransform(parent, subFrame, allowPending);
         }
       }
@@ -1024,7 +1178,7 @@ export class RendererEngine {
           ? this.resolveEffectiveTransform(ensureLayersById().get(layer.parentId), poseFrame, allowPending)
           : parentTf;
         const tf = this.resolveEffectiveTransform(layer, poseFrame, allowPending);
-        const trState = this.computeTransitionState(layer, poseFrame, project.width, project.height);
+        const trState = this.computeTransitionState(layer, poseFrame, project.width, project.height, project);
         let alpha = (isAdjustment ? 1.0 : masterAlpha * lsAlpha) * Math.max(0, Math.min(1, tf.opacity)) * trState.alphaMul;
         if (pTf) alpha *= Math.max(0, Math.min(1, pTf.opacity));
         if (!Number.isFinite(alpha)) alpha = 1;
@@ -1217,7 +1371,7 @@ export class RendererEngine {
       const wyGl = -(mainPose.tf.y + mainPose.trState.dy + (mainPose.pTf ? mainPose.pTf.y : 0));
       const wz = (mainPose.tf.z || 0) + (mainPose.pTf ? (mainPose.pTf.z || 0) : 0);
       const eyeZ = viewMat[2] * wx + viewMat[6] * wyGl + viewMat[10] * wz + viewMat[14];
-      const hasSoftCutout = chromaOn || isAutoBg || maskShaderType > 0 || (layer.type === 'text') || (layer.type === 'environment') || (layer.type === 'image' && !_isKnownOpaqueMediaLayer(layer, mediaItem));
+      const hasSoftCutout = chromaOn || isAutoBg || maskShaderType > 0 || (mainPose.trState.wipeType > 0) || Boolean(mainPose.trState.isJunctionTop) || (layer.type === 'text') || (layer.type === 'environment') || (layer.type === 'image' && !_isKnownOpaqueMediaLayer(layer, mediaItem));
       const depthBucket = isAdjustment
         ? 0
         : (((layer.blendMode || 'normal') === 'normal' && mainPose.alpha >= 0.98 && !hasSoftCutout && !(subPasses && subPasses.length > 1) && !(envParticles && envParticles.length > 0)) ? 1 : 2);
@@ -1392,7 +1546,7 @@ export class RendererEngine {
             if (e._depthBucket === 1) opaques.push(e);
             else sortedCutouts.push(e);
           }
-          sortedCutouts.sort((a, b) => (a._eyeZ - b._eyeZ) || (a._origIdx - b._origIdx));
+          sortedCutouts.sort((a, b) => (Math.abs(a._eyeZ - b._eyeZ) > 0.25 ? (a._eyeZ - b._eyeZ) : 0) || (a._origIdx - b._origIdx));
           for (const e of opaques) reordered.push(e);
           for (const e of sortedCutouts) reordered.push(e);
         }
@@ -1553,7 +1707,7 @@ export class RendererEngine {
           ensureLayersById().get(orig.parentId)?.keyframes &&
           Object.values(ensureLayersById().get(orig.parentId).keyframes).some((arr) => Array.isArray(arr) && arr.length > 0)
         );
-        if (hasKf || hasTr || hasStab || hasParentKf) {
+        if (hasKf || hasTr || hasStab || hasParentKf || activeJunctionMap?.has(orig.id)) {
           staticEligible = false;
           break;
         }
@@ -1641,6 +1795,7 @@ export class RendererEngine {
     if (fps !== snap.fps || project.width !== snap.width || project.height !== snap.height) return null;
     if ((project.backgroundMode || 'color') !== snap.bgMode) return null;
     if (frame >= snap.nextPrewarmTriggerFrame) return null;
+    if (collectActiveTransitionJunctions(project, frame).pairs.length > 0) return null;
 
     const proxyDec = this.evaluateProjectProxy
       ? this.evaluateProjectProxy(project, frame, false)
@@ -1776,7 +1931,7 @@ export class RendererEngine {
           allowPending: true,
           skipOffloaded: false,
           resolveEffectiveTransform: (l, f, ap) => this.resolveEffectiveTransform(l, f, ap),
-          computeTransitionState: (l, f, w, h) => this.computeTransitionState(l, f, w, h)
+          computeTransitionState: (l, f, w, h, p) => this.computeTransitionState(l, f, w, h, p)
         });
         const list = [];
         const vis = plan.visibleIndices || [];
@@ -1785,24 +1940,36 @@ export class RendererEngine {
         }
         return { list, occludedByTop: Boolean(plan.occludedByTop), topMediaLayer: plan.topMediaLayer || null };
       }
-      const list = [];
+      const juncAtF = collectActiveTransitionJunctions(project, frame);
+      const activeJuncMap = juncAtF.activeById;
+      const visIdxList = [];
       let topMediaLayer = null;
-      for (let i = project.layers.length - 1; i >= 0; i--) {
-        const layer = project.layers[i];
-        if (!layer || !layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera') continue;
-        if (frame < layer.startFrame || frame > layer.endFrame) continue;
-        if (layer.parentId) {
-          const p = layersById.get(layer.parentId);
-          if (p && (!p.visible || frame < p.startFrame || frame > p.endFrame)) continue;
-        }
-        list.push(layer);
-      }
       for (let i = 0; i < project.layers.length; i++) {
         const layer = project.layers[i];
-        if (layer && layer.visible && (layer.type === 'video' || layer.type === 'image') && frame >= layer.startFrame && frame <= layer.endFrame) {
-          topMediaLayer = layer;
-          break;
+        if (!layer || !layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera') continue;
+        const inJ = Boolean(activeJuncMap?.has(layer.id));
+        if (!inJ && (frame < layer.startFrame || frame > layer.endFrame)) continue;
+        if (layer.parentId) {
+          const p = layersById.get(layer.parentId);
+          if (p && (!p.visible || (!activeJuncMap?.has(p.id) && (frame < p.startFrame || frame > p.endFrame)))) continue;
         }
+        if (!topMediaLayer && (layer.type === 'video' || layer.type === 'image')) {
+          topMediaLayer = layer;
+        }
+        visIdxList.push(i);
+      }
+      for (let pIdx = 0; pIdx < juncAtF.pairs.length; pIdx++) {
+        const { leftIndex, rightIndex } = juncAtF.pairs[pIdx];
+        const posL = visIdxList.indexOf(leftIndex);
+        const posR = visIdxList.indexOf(rightIndex);
+        if (posL !== -1 && posR !== -1 && posL < posR) {
+          visIdxList.splice(posR, 1);
+          visIdxList.splice(posL, 0, rightIndex);
+        }
+      }
+      const list = [];
+      for (let vi = visIdxList.length - 1; vi >= 0; vi--) {
+        list.push(project.layers[visIdxList[vi]]);
       }
       return { list, occludedByTop: false, topMediaLayer };
     };
@@ -1989,7 +2156,7 @@ export class RendererEngine {
             ? this.resolveEffectiveTransform(layersById.get(layer.parentId), f, true)
             : null;
           const tf = this.resolveEffectiveTransform(layer, f, true);
-          const trState = this.computeTransitionState(layer, f, project.width, project.height);
+          const trState = this.computeTransitionState(layer, f, project.width, project.height, project);
           let alpha = Math.max(0, Math.min(1, tf.opacity)) * trState.alphaMul;
           if (!isAdjustment && pTf) alpha *= Math.max(0, Math.min(1, pTf.opacity));
           if (!Number.isFinite(alpha)) alpha = 1;
@@ -3642,6 +3809,7 @@ export class RendererEngine {
       if (this.canvas.style.width !== cssW) this.canvas.style.width = cssW;
       if (this.canvas.style.height !== cssH) this.canvas.style.height = cssH;
       this._previewLayoutDirty = false;
+      this._viewportRectNeedsSync = true;
     } else {
       const rect = this.canvas.getBoundingClientRect();
       w = Math.max(100, Math.round(rect.width || 360));
@@ -3983,8 +4151,9 @@ export class RendererEngine {
   }
 
   _computeVideoTargetTime(layer, frame, fps, vid, mediaItem) {
+    const fClamped = Math.max(layer.startFrame, Math.min(layer.endFrame, frame));
     const baseSec = (layer.mediaOffsetFrames || 0) / fps;
-    const elapsedSec = TimelineEngine.integrateSpeedCurveSourceFrames(layer, frame - layer.startFrame) / fps;
+    const elapsedSec = TimelineEngine.integrateSpeedCurveSourceFrames(layer, fClamped - layer.startFrame) / fps;
     const spanSec = TimelineEngine.integrateSpeedCurveSourceFrames(layer, Math.max(1, layer.endFrame - layer.startFrame)) / fps;
     const knownDur = vid?.duration && isFinite(vid.duration) && vid.duration > 0
       ? vid.duration
@@ -4064,13 +4233,13 @@ export class RendererEngine {
         skipOffloaded: Boolean(this.offloadedLayerIds?.size),
         offloadedLayerIds: this.offloadedLayerIds,
         resolveEffectiveTransform: this.resolveEffectiveTransform ? (l, f, ap) => this.resolveEffectiveTransform(l, f, ap) : undefined,
-        computeTransitionState: this.computeTransitionState ? (l, f, w, h) => this.computeTransitionState(l, f, w, h) : undefined
+        computeTransitionState: this.computeTransitionState ? (l, f, w, h, p) => this.computeTransitionState(l, f, w, h, p || project) : undefined
       });
       for (let vi = 0; vi < visPlan.visibleIndices.length; vi++) {
         const layer = project.layers[visPlan.visibleIndices[vi]];
         if (layer.type !== 'video' || !layer.visible || !layer.mediaId) continue;
         if (this.offloadedLayerIds?.has(layer.id)) continue;
-        if (frame < layer.startFrame || frame > layer.endFrame) continue;
+        if (!visPlan.junctionInfo?.activeById?.has(layer.id) && (frame < layer.startFrame || frame > layer.endFrame)) continue;
         const mediaItem = mediaMap?.get?.(layer.mediaId);
         if (!mediaItem) continue;
         if (!activeMediaIds.has(mediaItem.id) && activeMediaIds.size >= maxConcurrentDecoders) continue;
@@ -4277,7 +4446,7 @@ export class RendererEngine {
       skipOffloaded: !awaitSeek && Boolean(this.offloadedLayerIds?.size),
       offloadedLayerIds: this.offloadedLayerIds,
       resolveEffectiveTransform: this.resolveEffectiveTransform ? (l, f, ap) => this.resolveEffectiveTransform(l, f, ap) : undefined,
-      computeTransitionState: this.computeTransitionState ? (l, f, w, h) => this.computeTransitionState(l, f, w, h) : undefined
+      computeTransitionState: this.computeTransitionState ? (l, f, w, h, p) => this.computeTransitionState(l, f, w, h, p || project) : undefined
     });
 
     for (let vi = 0; vi < visPlan.visibleIndices.length; vi++) {
@@ -4285,7 +4454,7 @@ export class RendererEngine {
       if (layer.type !== 'video' || !layer.visible || !layer.mediaId) continue;
       if (targetLayerId && layer.id !== targetLayerId) continue;
       if (!awaitSeek && this.offloadedLayerIds?.has(layer.id)) continue;
-      if (frame < layer.startFrame || frame > layer.endFrame) continue;
+      if (!visPlan.junctionInfo?.activeById?.has(layer.id) && (frame < layer.startFrame || frame > layer.endFrame)) continue;
       const mediaItem = mediaMap?.get?.(layer.mediaId);
       if (!mediaItem) continue;
       const mediaSrc = this.resolveMediaSource
@@ -6215,7 +6384,7 @@ export class RendererEngine {
     };
   }
 
-  computeTransitionState(layer, frame, projectWidth, projectHeight) {
+  computeTransitionState(layer, frame, projectWidth, projectHeight, project = null) {
     const out = {
       alphaMul: 1,
       dx: 0,
@@ -6225,8 +6394,125 @@ export class RendererEngine {
       brightDelta: 0,
       blurDelta: 0,
       wipeType: 0,
-      wipeProgress: 1
+      wipeProgress: 1,
+      inJunctionTransition: false,
+      isJunctionTop: false
     };
+    const activeProject = project || this._activeProjectRef || null;
+    const juncInfo = activeProject ? collectActiveTransitionJunctions(activeProject, frame).activeById?.get(layer.id) : null;
+    if (juncInfo) {
+      out.inJunctionTransition = true;
+      const isOutgoing = juncInfo.role === 'left';
+      out.isJunctionTop = !isOutgoing;
+      const p = juncInfo.progress;
+      const e = juncInfo.eased;
+      switch (juncInfo.type) {
+        case 'crossfade':
+          out.alphaMul = isOutgoing ? 1 : e;
+          break;
+        case 'fadeBlack':
+          if (isOutgoing) {
+            out.alphaMul = p < 0.5 ? Math.max(0, 1 - p * 2) : 0;
+            out.brightDelta -= p < 0.5 ? (p * 2) * 0.85 : 0.85;
+          } else {
+            out.alphaMul = p >= 0.5 ? Math.min(1, (p - 0.5) * 2) : 0;
+            out.brightDelta -= p >= 0.5 ? (1 - (p - 0.5) * 2) * 0.85 : 0.85;
+          }
+          break;
+        case 'mixBlur':
+          if (isOutgoing) {
+            out.alphaMul = 1;
+            out.blurDelta += e * 5.0;
+          } else {
+            out.alphaMul = e;
+            out.blurDelta += (1 - e) * 5.0;
+          }
+          break;
+        case 'flashWhite':
+          if (isOutgoing) {
+            out.alphaMul = p < 0.5 ? 1 : 0;
+            out.brightDelta += (p < 0.5 ? Math.pow(p * 2, 1.5) : 1) * 1.65;
+          } else {
+            out.alphaMul = p >= 0.5 ? 1 : 0;
+            out.brightDelta += (p >= 0.5 ? Math.pow(1 - (p - 0.5) * 2, 1.5) : 1) * 1.65;
+          }
+          break;
+        case 'glitchCut': {
+          const env = 1 - Math.abs(p * 2 - 1);
+          out.scaleMul *= 1 + env * 0.14;
+          out.dx += Math.sin(p * 38) * env * projectWidth * 0.055;
+          out.dy += Math.cos(p * 29) * env * projectHeight * 0.03;
+          out.brightDelta += env * 0.25;
+          out.alphaMul = isOutgoing ? 1 : (p >= 0.48 ? Math.min(1, (p - 0.48) * 12) : 0);
+          break;
+        }
+        case 'wipeRight':
+          out.wipeType = isOutgoing ? 0 : 1;
+          out.wipeProgress = isOutgoing ? 1 : e;
+          break;
+        case 'wipeLeft':
+          out.wipeType = isOutgoing ? 0 : 2;
+          out.wipeProgress = isOutgoing ? 1 : e;
+          break;
+        case 'wipeUp':
+          out.wipeType = isOutgoing ? 0 : 3;
+          out.wipeProgress = isOutgoing ? 1 : e;
+          break;
+        case 'wipeDown':
+          out.wipeType = isOutgoing ? 0 : 4;
+          out.wipeProgress = isOutgoing ? 1 : e;
+          break;
+        case 'circleIris':
+          out.wipeType = isOutgoing ? 0 : 5;
+          out.wipeProgress = isOutgoing ? 1 : e;
+          break;
+        case 'slideLeft':
+          out.dx += isOutgoing ? -e * projectWidth : (1 - e) * projectWidth;
+          break;
+        case 'slideRight':
+          out.dx += isOutgoing ? e * projectWidth : -(1 - e) * projectWidth;
+          break;
+        case 'slideUp':
+          out.dy += isOutgoing ? -e * projectHeight : (1 - e) * projectHeight;
+          break;
+        case 'slideDown':
+          out.dy += isOutgoing ? e * projectHeight : -(1 - e) * projectHeight;
+          break;
+        case 'zoomIn':
+          if (isOutgoing) {
+            out.scaleMul *= 1 + e * 0.65;
+            out.alphaMul = 1;
+          } else {
+            out.scaleMul *= 0.28 + 0.72 * e;
+            out.alphaMul = Math.min(1, e * 1.35);
+          }
+          break;
+        case 'zoomOut':
+          if (isOutgoing) {
+            out.scaleMul *= 1;
+            out.alphaMul = 1;
+          } else {
+            out.scaleMul *= 1.85 - 0.85 * e;
+            out.alphaMul = e;
+          }
+          break;
+        case 'spinIn':
+          if (isOutgoing) {
+            out.rotDelta -= e * 90;
+            out.scaleMul *= 1 + e * 0.5;
+            out.alphaMul = 1;
+          } else {
+            out.rotDelta += (1 - e) * 180;
+            out.scaleMul *= 0.42 + 0.58 * e;
+            out.alphaMul = e;
+          }
+          break;
+        default:
+          out.alphaMul = isOutgoing ? 1 : e;
+          break;
+      }
+    }
+
     const tr = layer.transitions;
     if (!tr) return out;
     const len = Math.max(1, layer.endFrame - layer.startFrame);
@@ -6306,7 +6592,9 @@ export class RendererEngine {
       }
     };
 
-    if (tr.inType && tr.inType !== 'none') {
+    const skipInForJunction = juncInfo && juncInfo.role === 'right';
+    const skipOutForJunction = juncInfo && juncInfo.role === 'left';
+    if (!skipInForJunction && tr.inType && tr.inType !== 'none') {
       const inDur = Math.max(1, Math.min(len * 0.5, Number(tr.inFrames) || 15));
       if (frame < layer.startFrame + inDur) {
         const raw = Math.max(0, Math.min(1, (frame - layer.startFrame) / inDur));
@@ -6314,7 +6602,7 @@ export class RendererEngine {
         apply(tr.inType, eased, raw, false);
       }
     }
-    if (tr.outType && tr.outType !== 'none') {
+    if (!skipOutForJunction && tr.outType && tr.outType !== 'none') {
       const outDur = Math.max(1, Math.min(len * 0.5, Number(tr.outFrames) || 15));
       if (frame > layer.endFrame - outDur) {
         const raw = Math.max(0, Math.min(1, (layer.endFrame - frame) / outDur));
@@ -6427,8 +6715,8 @@ export class RendererEngine {
     }
 
     if (hasTr) {
-      const trA = this.computeTransitionState(layer, fA, projectWidth, projectHeight);
-      const trB = this.computeTransitionState(layer, fB, projectWidth, projectHeight);
+      const trA = this.computeTransitionState(layer, fA, projectWidth, projectHeight, this._activeProjectRef);
+      const trB = this.computeTransitionState(layer, fB, projectWidth, projectHeight, this._activeProjectRef);
       if (
         Math.abs(trB.dx - trA.dx) > 0.35 ||
         Math.abs(trB.dy - trA.dy) > 0.35 ||
@@ -6531,7 +6819,7 @@ export class RendererEngine {
           skipOffloaded: Boolean(allowPending && this.offloadedLayerIds?.size),
           offloadedLayerIds: this.offloadedLayerIds,
           resolveEffectiveTransform: (l, f, ap) => this.resolveEffectiveTransform(l, f, ap),
-          computeTransitionState: (l, f, pw, ph) => this.computeTransitionState(l, f, pw, ph)
+          computeTransitionState: (l, f, pw, ph, p) => this.computeTransitionState(l, f, pw, ph, p)
         })
       : null;
 
@@ -6573,6 +6861,9 @@ export class RendererEngine {
     for (let s = samples - 1; s >= 0; s--) {
       const subFrame = samples === 1 ? frame : frame - (s / samples) * 0.65;
       const masterAlpha = samples === 1 ? 1.0 : (s === 0 ? 0.85 : 0.22);
+      const subJuncMap = samples === 1 && framePlan?.junctionInfo
+        ? framePlan.junctionInfo.activeById
+        : collectActiveTransitionJunctions(project, subFrame).activeById;
 
       Mat4.copyInto(projMat, baseProjMat);
       Mat4.identityInto(viewMat);
@@ -6612,7 +6903,7 @@ export class RendererEngine {
               if (item.opaque) opaques.push(item);
               else cutouts.push(item);
             }
-            cutouts.sort((a, b) => (a.eyeZ - b.eyeZ) || (a.origOrder - b.origOrder));
+            cutouts.sort((a, b) => (Math.abs(a.eyeZ - b.eyeZ) > 0.25 ? (a.eyeZ - b.eyeZ) : 0) || (a.origOrder - b.origOrder));
             for (let si = 0; si < opaques.length; si++) orderedLayers.push(opaques[si].layer);
             for (let si = 0; si < cutouts.length; si++) orderedLayers.push(cutouts[si].layer);
           }
@@ -6623,14 +6914,14 @@ export class RendererEngine {
           const cand = (framePlan) ? project.layers[framePlan.visibleIndices[idx]] : project.layers[idx];
           if (!cand || !cand.visible || cand.type === 'audio' || cand.type === 'group' || cand.type === 'camera') continue;
           if (allowPending && this.offloadedLayerIds.has(cand.id)) continue;
-          if (subFrame < cand.startFrame || subFrame > cand.endFrame) continue;
+          if (!subJuncMap?.has(cand.id) && (subFrame < cand.startFrame || subFrame > cand.endFrame)) continue;
           if (cand.type === 'adjustment') {
             flushSeg();
             orderedLayers.push(cand);
             continue;
           }
           const tfC = this.resolveEffectiveTransform(cand, subFrame, allowPending);
-          const trC = this.computeTransitionState(cand, subFrame, project.width, project.height);
+          const trC = this.computeTransitionState(cand, subFrame, project.width, project.height, project);
           const pTfC = (cand.parentId && getLayersById().get(cand.parentId))
             ? this.resolveEffectiveTransform(getLayersById().get(cand.parentId), subFrame, allowPending)
             : null;
@@ -6642,6 +6933,7 @@ export class RendererEngine {
           const chromaC = fxC.removeBgMode !== 'auto' && fxC.removeBgMode !== 'none' && (fxC.removeBgMode === 'chroma' || Boolean(fxC.chromaEnabled));
           const mediaC = mediaMap?.get?.(cand.mediaId);
           const hasSoftCutoutC = chromaC || fxC.removeBgMode === 'auto' || Boolean(maskSpecC?.shaderType) ||
+            (trC.wipeType > 0) || Boolean(trC.isJunctionTop) ||
             cand.type === 'text' || cand.type === 'environment' ||
             (cand.type === 'image' && !_isKnownOpaqueMediaLayer(cand, mediaC));
           const isOpaqueC = (cand.blendMode || 'normal') === 'normal' && alphaC >= 0.98 && !hasSoftCutoutC;
@@ -6660,13 +6952,13 @@ export class RendererEngine {
           : ((samples === 1 && framePlan) ? project.layers[framePlan.visibleIndices[idx]] : project.layers[idx]);
         if (!layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera') continue;
         if (allowPending && this.offloadedLayerIds.has(layer.id)) continue;
-        if (subFrame < layer.startFrame || subFrame > layer.endFrame) continue;
+        if (!subJuncMap?.has(layer.id) && (subFrame < layer.startFrame || subFrame > layer.endFrame)) continue;
 
         let parentTf = null;
         if (layer.parentId) {
           const parent = getLayersById().get(layer.parentId);
           if (parent) {
-            if (!parent.visible || subFrame < parent.startFrame || subFrame > parent.endFrame) continue;
+            if (!parent.visible || (!subJuncMap?.has(parent.id) && (subFrame < parent.startFrame || subFrame > parent.endFrame))) continue;
             parentTf = this.resolveEffectiveTransform(parent, subFrame, allowPending);
           }
         }
@@ -6706,7 +6998,7 @@ export class RendererEngine {
             const sprite = this.getEnvironmentSpriteCanvas(ep);
             if (!sprite) continue;
             const tf = this.resolveEffectiveTransform(layer, effFrame, allowPending);
-            const trState = this.computeTransitionState(layer, effFrame, project.width, project.height);
+            const trState = this.computeTransitionState(layer, effFrame, project.width, project.height, project);
             const lsAlpha = layerSamples > 1 ? mbWeights[ls] : 1.0;
             let baseAlpha = masterAlpha * lsAlpha * Math.max(0, Math.min(1, tf.opacity)) * trState.alphaMul;
             if (layerParentTf) baseAlpha *= Math.max(0, Math.min(1, layerParentTf.opacity));
@@ -6772,7 +7064,7 @@ export class RendererEngine {
           if (!isAdjustment && !drawable) continue;
 
           const tf = this.resolveEffectiveTransform(layer, effFrame, allowPending);
-          const trState = this.computeTransitionState(layer, effFrame, project.width, project.height);
+          const trState = this.computeTransitionState(layer, effFrame, project.width, project.height, project);
           const lsAlpha = layerSamples > 1 ? mbWeights[ls] : 1.0;
           let alpha = (isAdjustment ? 1.0 : masterAlpha * lsAlpha) * Math.max(0, Math.min(1, tf.opacity)) * trState.alphaMul;
           if (layerParentTf) alpha *= Math.max(0, Math.min(1, layerParentTf.opacity));
@@ -7161,9 +7453,10 @@ export class RendererEngine {
       skipOffloaded: Boolean(allowPending && this.offloadedLayerIds?.size),
       offloadedLayerIds: this.offloadedLayerIds,
       resolveEffectiveTransform: (l, f, ap) => this.resolveEffectiveTransform(l, f, ap),
-      computeTransitionState: (l, f, pw, ph) => this.computeTransitionState(l, f, pw, ph)
+      computeTransitionState: (l, f, pw, ph, p) => this.computeTransitionState(l, f, pw, ph, p || project)
     });
     let layersById = framePlan2d.layersById;
+    const junc2dMap = framePlan2d.junctionInfo?.activeById || null;
     const getLayersById2d = () => {
       if (!layersById) {
         layersById = new Map();
@@ -7178,20 +7471,20 @@ export class RendererEngine {
       const layer = project.layers[vis2d[vi]];
       if (!layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera') continue;
       if (allowPending && this.offloadedLayerIds.has(layer.id)) continue;
-      if (frame < layer.startFrame || frame > layer.endFrame) continue;
+      if (!junc2dMap?.has(layer.id) && (frame < layer.startFrame || frame > layer.endFrame)) continue;
 
       let parentTf = null;
       if (layer.parentId) {
         const parent = getLayersById2d().get(layer.parentId);
         if (parent) {
-          if (!parent.visible || frame < parent.startFrame || frame > parent.endFrame) continue;
+          if (!parent.visible || (!junc2dMap?.has(parent.id) && (frame < parent.startFrame || frame > parent.endFrame))) continue;
           parentTf = this.resolveEffectiveTransform(parent, frame, allowPending);
         }
       }
 
       if (layer.type === 'adjustment') {
         const tf = this.resolveEffectiveTransform(layer, frame, allowPending);
-        const trState = this.computeTransitionState(layer, frame, project.width, project.height);
+        const trState = this.computeTransitionState(layer, frame, project.width, project.height, project);
         let alpha = Math.max(0, Math.min(1, tf.opacity)) * trState.alphaMul;
         if (parentTf) alpha *= Math.max(0, Math.min(1, parentTf.opacity));
         if (alpha <= 0.002) continue;
@@ -7315,7 +7608,7 @@ export class RendererEngine {
           const sprite = this.getEnvironmentSpriteCanvas(ep);
           if (!sprite) continue;
           const tf = this.resolveEffectiveTransform(layer, effFrame, allowPending);
-          const trState = this.computeTransitionState(layer, effFrame, project.width, project.height);
+          const trState = this.computeTransitionState(layer, effFrame, project.width, project.height, project);
           const lsAlpha = layerSamples > 1 ? mbWeights[ls] : 1.0;
           let baseAlpha = lsAlpha * Math.max(0, Math.min(1, tf.opacity)) * trState.alphaMul;
           if (layerParentTf) baseAlpha *= Math.max(0, Math.min(1, layerParentTf.opacity));
@@ -7364,7 +7657,7 @@ export class RendererEngine {
         const drawable = this.resolveProcessedDrawable(layer, effFrame, project.fps || 30, mediaMap, !allowPending);
         if (!drawable || !drawable.el) continue;
         const tf = this.resolveEffectiveTransform(layer, effFrame, allowPending);
-        const trState = this.computeTransitionState(layer, effFrame, project.width, project.height);
+        const trState = this.computeTransitionState(layer, effFrame, project.width, project.height, project);
         const lsAlpha = layerSamples > 1 ? mbWeights[ls] : 1.0;
         let alpha = lsAlpha * Math.max(0, Math.min(1, tf.opacity)) * trState.alphaMul;
         if (layerParentTf) alpha *= Math.max(0, Math.min(1, layerParentTf.opacity));
@@ -7832,40 +8125,15 @@ export class RendererEngine {
       }
     }
 
-    // Major coarse grid octave (skip exact world origin axes—drawn permanently below)
+    // Major coarse grid octave across entire floor (neutral lines without red/blue axes)
     for (let i = -halfCells; i <= halfCells; i++) {
       const gx = centerX + i * stepCoarse;
       const gz = centerZ + i * stepCoarse;
       const edgeFade = Math.max(0.20, 1 - (Math.abs(i) / (halfCells + 1)) * 0.65);
       const alpha = (0.22 * edgeFade).toFixed(3);
-      if (Math.abs(gx) > 1) {
-        drawGridLine(gx, minZ, gx, maxZ, `rgba(148, 163, 184, ${alpha})`, 1);
-      }
-      if (Math.abs(gz) > 1) {
-        drawGridLine(minX, gz, maxX, gz, `rgba(148, 163, 184, ${alpha})`, 1);
-      }
+      drawGridLine(gx, minZ, gx, maxZ, `rgba(148, 163, 184, ${alpha})`, 1);
+      drawGridLine(minX, gz, maxX, gz, `rgba(148, 163, 184, ${alpha})`, 1);
     }
-
-    // Fixed world-anchored Red X-axis (Z = 0) & Blue Z-axis (X = 0) on the 3D floor (clip-exact 4D segments)
-    const WORLD_AXIS_EXTENT = 60000;
-    const drawWorldFloorAxis = (isXAxis) => {
-      const active = axisLock === (isXAxis ? 'x' : 'z');
-      const color = isXAxis
-        ? (active ? 'rgba(255, 92, 92, 0.98)' : 'rgba(255, 82, 82, 0.88)')
-        : (active ? 'rgba(96, 165, 250, 0.98)' : 'rgba(79, 139, 255, 0.88)');
-      const seg = isXAxis
-        ? this.projectClippedSegment(pvMat, -WORLD_AXIS_EXTENT, floorY, 0, WORLD_AXIS_EXTENT, floorY, 0, ow, oh, segEpsW)
-        : this.projectClippedSegment(pvMat, 0, floorY, -WORLD_AXIS_EXTENT, 0, floorY, WORLD_AXIS_EXTENT, ow, oh, segEpsW);
-      if (!seg) return;
-      octx.strokeStyle = color;
-      octx.lineWidth = active ? 2.6 : 1.9;
-      octx.beginPath();
-      octx.moveTo(seg.x0, seg.y0);
-      octx.lineTo(seg.x1, seg.y1);
-      octx.stroke();
-    };
-    drawWorldFloorAxis(true);  // Red X-axis
-    drawWorldFloorAxis(false); // Blue Z-axis
 
     const pFloorAnchor = this.projectMatPoint(pvMat, 0, floorY, 0, ow, oh);
     if (pFloorAnchor && pFloorAnchor.w >= segEpsW) {

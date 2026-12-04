@@ -10,7 +10,7 @@
         var raw = localStorage.getItem('lukris_settings_v1');
         var parsed = raw ? JSON.parse(raw) : null;
         var mode = localStorage.getItem('mf_theme_mode') || (parsed && parsed.appearance && parsed.appearance.theme) || 'dark';
-        var palette = localStorage.getItem('mf_theme_palette') || (parsed && parsed.appearance && parsed.appearance.accentColor) || 'sunlit_iron';
+        var palette = localStorage.getItem('mf_theme_palette') || (parsed && parsed.appearance && parsed.appearance.accentColor) || 'lime';
         document.documentElement.setAttribute('data-bs-theme', mode === 'light' ? 'light' : 'dark');
         if (mode === 'light') document.documentElement.classList.add('lk-theme-light');
         if (palette) document.documentElement.setAttribute('data-lk-accent', String(palette).trim().toLowerCase());

@@ -15,7 +15,7 @@
         var raw = localStorage.getItem('lukris_settings_v1');
         var parsed = raw ? JSON.parse(raw) : null;
         var mode = localStorage.getItem('mf_theme_mode') || (parsed && parsed.appearance && parsed.appearance.theme) || 'dark';
-        var palette = localStorage.getItem('mf_theme_palette') || (parsed && parsed.appearance && parsed.appearance.accentColor) || 'sunlit_iron';
+        var palette = localStorage.getItem('mf_theme_palette') || (parsed && parsed.appearance && parsed.appearance.accentColor) || 'lime';
         document.documentElement.setAttribute('data-bs-theme', mode === 'light' ? 'light' : 'dark');
         if (mode === 'light') document.documentElement.classList.add('mf-theme-light');
         if (palette) document.documentElement.setAttribute('data-lk-accent', String(palette).trim().toLowerCase());
@@ -1111,10 +1111,10 @@
               <div class="pt-2 pb-1">
                 <div class="d-flex align-items-center justify-content-between mb-2">
                   <span class="small fw-semibold"><i class="bi bi-palette-fill me-2 text-info"></i>Warna Tema Studio</span>
-                  <span id="lblProjectAccentName" class="badge bg-info-subtle text-info">Forged Iron</span>
+                  <span id="lblProjectAccentName" class="badge bg-info-subtle text-info">Neon Lime</span>
                 </div>
                 <div id="themePaletteGrid" class="mf-theme-palette-grid" role="radiogroup" aria-label="Warna Tema Studio">
-                  <button type="button" class="mf-theme-swatch-card" data-theme-palette-opt="lime" aria-label="Tema Neon Lime">
+                  <button type="button" class="mf-theme-swatch-card active" data-theme-palette-opt="lime" aria-label="Tema Neon Lime">
                     <span class="mf-theme-swatch-chip" style="background:#10141d;"><span class="mf-theme-swatch-dot" style="background:#a3ff12;box-shadow:0 0 6px #a3ff12;"></span></span>
                     <span class="mf-theme-swatch-meta"><span class="mf-theme-swatch-name">Neon Lime</span><span class="mf-theme-swatch-sub">Electric Green</span></span>
                   </button>
@@ -1146,12 +1146,12 @@
                     <span class="mf-theme-swatch-chip" style="background:#09130f;"><span class="mf-theme-swatch-dot" style="background:#10b981;box-shadow:0 0 6px #10b981;"></span></span>
                     <span class="mf-theme-swatch-meta"><span class="mf-theme-swatch-name">Emerald Black</span><span class="mf-theme-swatch-sub">Pitch Emerald</span></span>
                   </button>
-                  <button type="button" class="mf-theme-swatch-card active" data-theme-palette-opt="sunlit_iron" aria-label="Tema Forged Iron">
+                  <button type="button" class="mf-theme-swatch-card" data-theme-palette-opt="sunlit_iron" aria-label="Tema Forged Iron">
                     <span class="mf-theme-swatch-chip" style="background:linear-gradient(135deg,#2e323c 0%,#121317 56%,#564732 100%);border-color:rgba(229,193,125,0.45);"><span class="mf-theme-swatch-dot" style="background:linear-gradient(135deg,#fff0cc 0%,#e5c17d 52%,#9a7438 100%);box-shadow:0 0 6px rgba(229,193,125,0.85);"></span></span>
                     <span class="mf-theme-swatch-meta"><span class="mf-theme-swatch-name">Forged Iron</span><span class="mf-theme-swatch-sub">Sunlit Steel</span></span>
                   </button>
                 </div>
-                <input type="hidden" id="selProjectThemePalette" value="sunlit_iron" />
+                <input type="hidden" id="selProjectThemePalette" value="lime" />
               </div>
             </div>
           </div>

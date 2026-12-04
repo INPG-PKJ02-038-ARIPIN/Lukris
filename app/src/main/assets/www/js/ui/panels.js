@@ -1920,6 +1920,7 @@ export class PanelsUI {
           layerId: canApplyToLayer ? layer.id : null
         });
       }
+      let lastLiveTlRefreshMs = 0;
       if (canApplyToLayer && activeTabPresetId) {
         const prevCurve = KeyframeEngine.getPresetCategoryCurve(layer, this.activeAnimTab, prop);
         if (live) {
@@ -1927,8 +1928,15 @@ export class PanelsUI {
           if (prevCurve) {
             KeyframeEngine.setPresetCategoryCurve(layer, this.activeAnimTab, prevCurve.easing, prevCurve.bezier);
           }
+          this.app.renderer?.invalidateNativeStaticScene?.();
+          this.app.renderer?.invalidateNativeBakedChunk?.();
+          if (this.app) this.app._lastNativeSceneJsonSent = '';
           this.app.renderPreview();
-          this.app.refreshTimelineOnly();
+          const nowMs = performance.now();
+          if (nowMs - lastLiveTlRefreshMs > 90) {
+            lastLiveTlRefreshMs = nowMs;
+            this.app.refreshTimelineOnly();
+          }
         } else {
           this.app.mutateProject(() => {
             KeyframeEngine.applyPreset(layer, activeTabPresetId, this.app.project.width, this.app.project.height, clamped);
@@ -1959,6 +1967,7 @@ export class PanelsUI {
       const clamped = applyTabDuration(Number(e.target.value), { live: sliderUndoPushed });
       if (sliderUndoPushed) {
         sliderUndoPushed = false;
+        this.app.refreshTimelineOnly();
         this.app.scheduleAutosave();
         this.renderKeyframesPanel();
       } else if (canApplyToLayer && activeTabPresetId) {
@@ -5922,47 +5931,74 @@ export class PanelsUI {
       return `<div class="text-center text-secondary py-4 small">Crop, Masking &amp; PIP apply to visual layers (Video, Image, Text, Shape).</div>`;
     }
     const mask = this.ensureLayerMask(layer);
-    const tr = this.ensureLayerTransitions(layer);
     const crop = this.ensureLayerCrop(layer);
-    const curTrId = this.activeTransSide === 'in' ? tr.inType : tr.outType;
-    const curTrFrames = this.activeTransSide === 'in' ? (tr.inFrames || 15) : (tr.outFrames || 15);
     const isMediaLayer = (layer.type === 'video' || layer.type === 'image') && Boolean(this.app?.canUseTransitions?.());
+    const layerJunctions = isMediaLayer
+      ? TimelineEngine.findTransitionJunctions(this.app.project).filter((j) => j.leftId === layer.id || j.rightId === layer.id)
+      : [];
+    const activeLayerJunc = layerJunctions.find((j) => j.id === this._maskActiveJunctionId)
+      || layerJunctions.find((j) => j.leftId === layer.id)
+      || layerJunctions[0]
+      || null;
+    if (activeLayerJunc) this._maskActiveJunctionId = activeLayerJunc.id;
+    const curTrId = activeLayerJunc ? (activeLayerJunc.type || 'none') : 'none';
+    const curTrFrames = activeLayerJunc ? (activeLayerJunc.durationFrames || 15) : 15;
 
     return `
       ${isMediaLayer ? `
         <div class="p-2 rounded bg-dark border border-secondary-subtle mb-2">
           <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
-            <div class="btn-group btn-group-sm mf-hscroll-tabs" data-scroll-key="mask_tr_sides">
-              <button type="button" class="btn ${this.activeTransSide === 'in' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-tr-side="in">In</button>
-              <button type="button" class="btn ${this.activeTransSide === 'out' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-tr-side="out">Out</button>
-            </div>
+            <span class="small fw-semibold text-info">
+              <i class="bi bi-intersect me-1"></i>Transisi Antar Klip
+            </span>
             <div class="d-flex align-items-center gap-1 flex-shrink-0">
-              <button id="btnOpenFullTransitions" type="button" class="btn btn-xs btn-outline-info py-1 px-2"><i class="bi bi-intersect me-1"></i>Antar Klip</button>
-              <span class="small text-secondary">F</span>
-              <input id="trCurFrames" type="number" min="2" max="120" class="form-control form-control-sm" style="width:56px;" value="${curTrFrames}" />
+              <button id="btnOpenFullTransitions" type="button" class="btn btn-xs btn-outline-info py-1 px-2"><i class="bi bi-intersect me-1"></i>Panel Penuh</button>
+              ${activeLayerJunc ? `
+                <span class="small text-secondary">F</span>
+                <input id="trCurFrames" type="number" min="4" max="120" class="form-control form-control-sm" style="width:56px;" value="${curTrFrames}" />
+              ` : ''}
             </div>
           </div>
-          <div class="mf-tile-grid">
-            ${TRANSITION_PRESETS.map((tp) => `
-              <div role="button" tabindex="0" class="mf-preview-tile has-add-btn ${(curTrId || 'none') === tp.id ? 'active' : ''}" data-tr-preview="${tp.id}" aria-label="Preview ${tp.label}">
-                <div class="mf-tile-stage">
-                  <div class="mf-tr-stage ${tp.animClass || 'mf-tr-none'}">
-                    <div class="mf-tr-clip-a">A</div>
-                    <div class="mf-tr-clip-b">B</div>
-                    <div class="mf-tr-flash-ov"></div>
-                  </div>
-                  ${this._renderTileOverlaysHtml('transition', tp.id, {
-                    isPro: tp.isPro,
-                    bottomBadgeHtml: tp.badge ? `<span class="mf-tile-badge">${this.esc(tp.badge)}</span>` : ''
-                  })}
-                  <button type="button" class="mf-tile-add-btn" data-tr-pick="${tp.id}" title="Apply ${tp.label}" aria-label="Apply ${tp.label}">
-                    <i class="bi bi-plus-lg"></i>
-                  </button>
-                </div>
-                ${this._renderCardMetaHtml(tp.categoryLabel || 'Transition', tp.label)}
+          ${activeLayerJunc ? `
+            ${layerJunctions.length > 1 ? `
+              <select id="selMaskTransJunction" class="form-select form-select-sm mb-2">
+                ${layerJunctions.map((j) => `
+                  <option value="${j.id}" ${j.id === activeLayerJunc.id ? 'selected' : ''}>
+                    ${this.esc(j.left.name)} ⇄ ${this.esc(j.right.name)} (@F${j.seamFrame})
+                  </option>
+                `).join('')}
+              </select>
+            ` : `
+              <div class="small text-secondary mb-2" style="font-size:0.68rem;">
+                Sambungan: <strong class="text-light">${this.esc(activeLayerJunc.left.name)} ⇄ ${this.esc(activeLayerJunc.right.name)}</strong> (Out &amp; In sekaligus)
               </div>
-            `).join('')}
-          </div>
+            `}
+            <div class="mf-tile-grid">
+              ${TRANSITION_PRESETS.map((tp) => `
+                <div role="button" tabindex="0" class="mf-preview-tile has-add-btn ${(curTrId || 'none') === tp.id ? 'active' : ''}" data-tr-preview="${tp.id}" aria-label="Preview ${tp.label}">
+                  <div class="mf-tile-stage">
+                    <div class="mf-tr-stage ${tp.animClass || 'mf-tr-none'}">
+                      <div class="mf-tr-clip-a">A</div>
+                      <div class="mf-tr-clip-b">B</div>
+                      <div class="mf-tr-flash-ov"></div>
+                    </div>
+                    ${this._renderTileOverlaysHtml('transition', tp.id, {
+                      isPro: tp.isPro,
+                      bottomBadgeHtml: tp.badge ? `<span class="mf-tile-badge">${this.esc(tp.badge)}</span>` : ''
+                    })}
+                    <button type="button" class="mf-tile-add-btn" data-tr-pick="${tp.id}" title="Apply ${tp.label}" aria-label="Apply ${tp.label}">
+                      <i class="bi bi-plus-lg"></i>
+                    </button>
+                  </div>
+                  ${this._renderCardMetaHtml(tp.categoryLabel || 'Transition', tp.label)}
+                </div>
+              `).join('')}
+            </div>
+          ` : `
+            <div class="small text-secondary py-2" style="font-size:0.72rem;">
+              Susun atau rapatkan 2 klip Video/Gambar berurutan di timeline untuk menambahkan transisi antar klip (In &amp; Out sekaligus).
+            </div>
+          `}
         </div>
       ` : ''}
 
@@ -6094,66 +6130,83 @@ export class PanelsUI {
   bindMaskTransTabEvents(body, layer) {
     if (layer.type === 'audio' || layer.type === 'group') return;
     const mask = this.ensureLayerMask(layer);
-    const tr = this.ensureLayerTransitions(layer);
     const crop = this.ensureLayerCrop(layer);
+    const layerJunctions = (layer.type === 'video' || layer.type === 'image')
+      ? TimelineEngine.findTransitionJunctions(this.app.project).filter((j) => j.leftId === layer.id || j.rightId === layer.id)
+      : [];
+    const activeLayerJunc = layerJunctions.find((j) => j.id === this._maskActiveJunctionId)
+      || layerJunctions.find((j) => j.leftId === layer.id)
+      || layerJunctions[0]
+      || null;
 
-    body.querySelectorAll('[data-tr-side]').forEach((btn) => {
-      btn.onclick = () => {
-        this.app.stopTemplateLivePreview();
-        this.activeTransSide = btn.dataset.trSide;
-        this.renderMaskPanel({ force: true });
-      };
+    body.querySelector('#selMaskTransJunction')?.addEventListener('change', (e) => {
+      this.app.stopTemplateLivePreview();
+      this._maskActiveJunctionId = e.target.value;
+      this.renderMaskPanel({ force: true });
     });
-    this.bindTemplatePreviewTiles(body, '[data-tr-preview]', (tile, isPreviewing) => {
-      if (tile.dataset.suppressClickOnce === '1') {
-        delete tile.dataset.suppressClickOnce;
-        tile.classList.remove('is-previewing');
-        return;
-      }
-      if (!isPreviewing) {
-        this.app.stopTemplateLivePreview();
-        return;
-      }
-      const typeId = tile.dataset.trPreview;
-      const durF = Math.max(2, Number(body.querySelector('#trCurFrames')?.value) || 15);
-      this.app.startTemplateLivePreview({
-        kind: 'transition',
-        typeId,
-        durationFrames: durF,
-        target: { mode: this.activeTransSide, layerId: layer.id }
-      });
-    });
-    this.bindTransitionDragToSeam(body, 'data-tr-preview');
 
-    body.querySelectorAll('[data-tr-pick]').forEach((btn) => {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        this.app.stopTemplateLivePreview({ skipRender: true });
-        const val = btn.dataset.trPick;
-        const durF = Math.max(2, Number(body.querySelector('#trCurFrames')?.value) || 15);
-        this.app.mutateProject(() => {
-          if (this.activeTransSide === 'in') {
-            tr.inType = val;
-            tr.inFrames = durF;
-          } else {
-            tr.outType = val;
-            tr.outFrames = durF;
-          }
+    if (activeLayerJunc) {
+      this.bindTemplatePreviewTiles(body, '[data-tr-preview]', (tile, isPreviewing) => {
+        if (tile.dataset.suppressClickOnce === '1') {
+          delete tile.dataset.suppressClickOnce;
+          tile.classList.remove('is-previewing');
+          return;
+        }
+        if (!isPreviewing) {
+          this.app.stopTemplateLivePreview();
+          return;
+        }
+        const typeId = tile.dataset.trPreview;
+        const durF = Math.max(4, Number(body.querySelector('#trCurFrames')?.value) || activeLayerJunc.durationFrames || 15);
+        this.app.startTemplateLivePreview({
+          kind: 'transition',
+          typeId,
+          durationFrames: durF,
+          target: { mode: 'junction', leftId: activeLayerJunc.leftId, rightId: activeLayerJunc.rightId, layerId: activeLayerJunc.leftId }
         });
-        const label = btn.closest('.mf-preview-tile')?.querySelector('.mf-tile-label')?.textContent || val;
-        this.app.showToast(val === 'none' ? 'Transisi dihapus' : `Transisi "${label}" diterapkan`);
-      };
-    });
+      });
+      this.bindTransitionDragToSeam(body, 'data-tr-preview');
+
+      body.querySelectorAll('[data-tr-pick]').forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          this.app.stopTemplateLivePreview({ skipRender: true });
+          const val = btn.dataset.trPick;
+          const durF = Math.max(4, Number(body.querySelector('#trCurFrames')?.value) || activeLayerJunc.durationFrames || 15);
+          this.app.mutateProject(() => {
+            TimelineEngine.applyTransitionBetweenClips(this.app.project, activeLayerJunc.leftId, activeLayerJunc.rightId, val, durF);
+          }, { preserveTemplatePreview: val !== 'none' });
+          if (val && val !== 'none') {
+            this.app.startTemplateLivePreview({
+              kind: 'transition',
+              typeId: val,
+              durationFrames: durF,
+              target: { mode: 'junction', leftId: activeLayerJunc.leftId, rightId: activeLayerJunc.rightId, layerId: activeLayerJunc.leftId }
+            });
+          }
+          const label = btn.closest('.mf-preview-tile')?.querySelector('.mf-tile-label')?.textContent || val;
+          this.app.showToast(val === 'none' ? 'Transisi dihapus' : `Transisi "${label}" diterapkan`);
+        };
+      });
+
+      body.querySelector('#trCurFrames')?.addEventListener('change', (e) => {
+        const val = Math.max(4, Math.min(120, Number(e.target.value) || 15));
+        const curType = activeLayerJunc.type && activeLayerJunc.type !== 'none' ? activeLayerJunc.type : 'none';
+        if (curType === 'none') return;
+        this.app.mutateProject(() => {
+          TimelineEngine.applyTransitionBetweenClips(this.app.project, activeLayerJunc.leftId, activeLayerJunc.rightId, curType, val);
+        });
+      });
+    }
+
     body.querySelector('#btnOpenFullTransitions')?.addEventListener('click', () => {
       this.app.stopTemplateLivePreview();
       this.app.hideOpenSheets();
-      this.app.openTransitionsSheet({ layerId: layer.id });
-    });
-    body.querySelector('#trCurFrames')?.addEventListener('change', (e) => {
-      const val = Math.max(2, Number(e.target.value) || 15);
-      this.app.mutateProject(() => {
-        if (this.activeTransSide === 'in') tr.inFrames = val;
-        else tr.outFrames = val;
+      this.app.openTransitionsSheet({
+        mode: 'junction',
+        leftId: activeLayerJunc?.leftId || null,
+        rightId: activeLayerJunc?.rightId || null,
+        layerId: layer.id
       });
     });
 
@@ -7323,47 +7376,49 @@ export class PanelsUI {
       (j.right?.type === 'video' || j.right?.type === 'image')
     );
     const junctions = mediaJunctions.length > 0 ? mediaJunctions : allJunctions;
-    const mediaLayers = project.layers.filter((l) => l.type === 'video' || l.type === 'image');
-    const visualLayers = mediaLayers.length > 0
-      ? mediaLayers
-      : project.layers.filter((l) => l.type !== 'audio' && l.type !== 'group');
 
-    let tgt = this.transitionTarget || { mode: 'junction', leftId: null, rightId: null, layerId: null };
+    let tgt = { mode: 'junction', leftId: null, rightId: null, layerId: null, ...(this.transitionTarget || {}) };
+    tgt.mode = 'junction';
     let activeJunction = null;
 
     if (tgt.leftId && tgt.rightId) {
       activeJunction = junctions.find((j) => j.leftId === tgt.leftId && j.rightId === tgt.rightId) || null;
     }
-    if (!activeJunction && junctions.length > 0 && tgt.mode === 'junction') {
+    if (!activeJunction && junctions.length > 0) {
       const selId = tgt.layerId || this.app.selectedLayerId;
       activeJunction = junctions.find((j) => j.leftId === selId || j.rightId === selId)
         || [...junctions].sort((a, b) => Math.abs(a.seamFrame - this.app.currentFrame) - Math.abs(b.seamFrame - this.app.currentFrame))[0];
     }
 
-    if (tgt.mode === 'junction' && !activeJunction) {
-      tgt = { ...tgt, mode: 'in' };
-    }
-    if (activeJunction && tgt.mode === 'junction') {
+    if (activeJunction) {
       tgt.leftId = activeJunction.leftId;
       tgt.rightId = activeJunction.rightId;
+      tgt.layerId = activeJunction.leftId;
+    } else {
+      tgt.leftId = null;
+      tgt.rightId = null;
     }
-
-    const activeLayer = visualLayers.find((l) => l.id === (tgt.layerId || this.app.selectedLayerId))
-      || visualLayers[0]
-      || null;
-    if (activeLayer && !tgt.layerId) tgt.layerId = activeLayer.id;
     this.transitionTarget = tgt;
 
-    let currentType = 'none';
-    let currentFrames = Math.round(fps * 0.8);
-    if (tgt.mode === 'junction' && activeJunction) {
-      currentType = activeJunction.type || 'none';
-      currentFrames = activeJunction.durationFrames || Math.round(fps * 0.8);
-    } else if (activeLayer) {
-      const tr = this.ensureLayerTransitions(activeLayer);
-      currentType = tgt.mode === 'out' ? (tr.outType || 'none') : (tr.inType || 'none');
-      currentFrames = tgt.mode === 'out' ? (tr.outFrames || 15) : (tr.inFrames || 15);
+    if (!activeJunction) {
+      this.setBodyHtmlPreservingScroll(body, `
+        <div class="p-3 rounded bg-dark border border-secondary-subtle text-center">
+          <div class="mb-2"><i class="bi bi-intersect text-info fs-3"></i></div>
+          <div class="small fw-semibold text-light mb-1">Transisi Antar Klip (In &amp; Out Sekaligus)</div>
+          <div class="small text-secondary mb-2" style="font-size:0.74rem;">
+            Transisi selalu menggabungkan akhir Klip A (Out) dan awal Klip B (In) secara bersamaan.
+            Susun atau rapatkan 2 klip Video/Gambar berurutan di timeline tanpa celah untuk memakai Transisi.
+          </div>
+          <div class="small text-info-emphasis" style="font-size:0.7rem;">
+            Untuk animasi gerak satu klip saja (In / Out / Combo), gunakan menu <strong>Animation</strong>.
+          </div>
+        </div>
+      `);
+      return;
     }
+
+    const currentType = activeJunction.type || 'none';
+    const currentFrames = activeJunction.durationFrames || Math.round(fps * 0.8);
     const currentSec = Math.max(0.2, Math.min(2.0, Number((currentFrames / fps).toFixed(1))));
 
     const transCats = [
@@ -7379,33 +7434,20 @@ export class PanelsUI {
 
     this.setBodyHtmlPreservingScroll(body, `
       <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
-        <div class="btn-group btn-group-sm mf-hscroll-tabs" data-scroll-key="tr_mode_tabs">
-          <button type="button" class="btn ${tgt.mode === 'junction' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-tr-mode="junction" ${junctions.length === 0 ? 'disabled' : ''}>
-            <i class="bi bi-intersect me-1"></i>Antar Klip (${junctions.length})
-          </button>
-          <button type="button" class="btn ${tgt.mode === 'in' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-tr-mode="in" ${!activeLayer ? 'disabled' : ''}>Masuk Klip</button>
-          <button type="button" class="btn ${tgt.mode === 'out' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-tr-mode="out" ${!activeLayer ? 'disabled' : ''}>Keluar Klip</button>
-        </div>
-
-        ${tgt.mode === 'junction' && activeJunction ? `
-          <select id="selTransJunction" class="form-select form-select-sm flex-grow-1 min-w-0" style="max-width:100%;">
-            ${junctions.map((j) => `
-              <option value="${j.id}" ${j.id === activeJunction.id ? 'selected' : ''}>
-                ${this.esc(j.left.name)} ⇄ ${this.esc(j.right.name)} (@F${j.seamFrame})
-              </option>
-            `).join('')}
-          </select>
-        ` : activeLayer ? `
-          <span class="badge bg-secondary-subtle text-light text-truncate" style="max-width:190px;">${this.esc(activeLayer.name)}</span>
-        ` : ''}
+        <span class="badge text-bg-info text-dark fw-semibold py-1 px-2">
+          <i class="bi bi-intersect me-1"></i>Antar Klip (${junctions.length})
+        </span>
+        <select id="selTransJunction" class="form-select form-select-sm flex-grow-1 min-w-0" style="max-width:100%;">
+          ${junctions.map((j) => `
+            <option value="${j.id}" ${j.id === activeJunction.id ? 'selected' : ''}>
+              ${this.esc(j.left.name)} ⇄ ${this.esc(j.right.name)} (@F${j.seamFrame})
+            </option>
+          `).join('')}
+        </select>
       </div>
 
       <div class="small text-secondary mb-2" style="font-size:0.7rem;">
-        <i class="bi bi-intersect text-info me-1"></i>${
-          junctions.length === 0
-            ? '<strong>Transisi perpindahan Video/Gambar</strong> — potong klip atau susun 2 item Video/Gambar berurutan untuk transisi antar klip, atau gunakan Masuk/Keluar Klip di atas.'
-            : '<strong>Transisi perpindahan</strong> antar item Video/Gambar (klip A → klip B). Untuk gerak satu item atau teks gunakan <strong>Animation</strong>.'
-        }
+        <i class="bi bi-intersect text-info me-1"></i><strong>Transisi menggabungkan Out Klip A → In Klip B sekaligus.</strong> Tap kartu untuk <strong>preview</strong>, tekan <strong class="text-info">+</strong> atau geser ke titik potong timeline.
       </div>
 
       <div class="mf-cat-scroll mb-2" data-scroll-key="tr_cats">
@@ -7417,8 +7459,14 @@ export class PanelsUI {
       <div class="mf-tile-grid mb-2">
         ${visiblePresets.length === 0
           ? `<div class="text-secondary small py-3" style="grid-column:1 / -1;text-align:center;">Belum ada transisi favorit.</div>`
-          : visiblePresets.map((tp) => `
-          <div role="button" tabindex="0" class="mf-preview-tile has-add-btn ${currentType === tp.id ? 'active' : ''}" data-tr-sheet-preview="${tp.id}" aria-label="Preview ${tp.label}">
+          : visiblePresets.map((tp) => {
+            const isTplTrPreviewing = Boolean(
+              this.app?._templatePreview?.active &&
+              this.app._templatePreview.spec?.kind === 'transition' &&
+              this.app._templatePreview.spec?.typeId === tp.id
+            );
+            return `
+          <div role="button" tabindex="0" class="mf-preview-tile has-add-btn ${currentType === tp.id ? 'active' : ''} ${isTplTrPreviewing ? 'is-previewing' : ''}" data-tr-sheet-preview="${tp.id}" aria-label="Preview ${tp.label}">
             <div class="mf-tile-stage">
               <div class="mf-tr-stage ${tp.animClass}">
                 <div class="mf-tr-clip-a">A</div>
@@ -7435,31 +7483,21 @@ export class PanelsUI {
             </div>
             ${this._renderCardMetaHtml(tp.categoryLabel || 'Transition', tp.label)}
           </div>
-        `).join('')}
+        `; }).join('')}
       </div>
 
       <div class="p-2 rounded bg-dark border border-secondary-subtle">
         <div class="mf-slider-head mb-1">
           <label class="form-label small text-secondary mb-0" for="rngTransSheetDur">Duration: <strong id="lblTransSheetDur" class="text-info">${currentSec.toFixed(1)}s</strong> (${currentFrames}f)</label>
           <div class="mf-slider-head-right">
-            ${tgt.mode === 'junction' && activeJunction ? `
-              <button id="btnTransPreviewSeam" type="button" class="btn btn-xs btn-outline-light py-1 px-2"><i class="bi bi-play-fill me-1"></i>Preview</button>
-              <button id="btnTransApplyAll" type="button" class="btn btn-xs btn-outline-info py-1 px-2" ${junctions.length < 2 ? 'disabled' : ''}><i class="bi bi-check2-all me-1"></i>Apply to All</button>
-            ` : ''}
-            ${this._sliderInfoBtnHtml('Durasi Transisi', 'Mengatur berapa detik transisi perpindahan antar klip atau masuk/keluar klip berlangsung.')}
+            <button id="btnTransPreviewSeam" type="button" class="btn btn-xs btn-outline-light py-1 px-2"><i class="bi bi-play-fill me-1"></i>Preview</button>
+            <button id="btnTransApplyAll" type="button" class="btn btn-xs btn-outline-info py-1 px-2" ${junctions.length < 2 ? 'disabled' : ''}><i class="bi bi-check2-all me-1"></i>Apply to All</button>
+            ${this._sliderInfoBtnHtml('Durasi Transisi', 'Mengatur durasi gabungan transisi keluar Klip A dan masuk Klip B sekaligus.')}
           </div>
         </div>
         <input id="rngTransSheetDur" type="range" min="0.2" max="2.0" step="0.1" class="form-range" value="${currentSec}" />
       </div>
     `);
-
-    body.querySelectorAll('[data-tr-mode]').forEach((btn) => {
-      btn.onclick = () => {
-        this.app.stopTemplateLivePreview();
-        this.transitionTarget.mode = btn.dataset.trMode;
-        this.renderTransitionsPanel();
-      };
-    });
 
     body.querySelector('#selTransJunction')?.addEventListener('change', (e) => {
       this.app.stopTemplateLivePreview();
@@ -9287,9 +9325,21 @@ export class PanelsUI {
         let origText = tp.text || '';
         let captured = false;
         let pushedUndo = false;
+        const syncImePreviewViewport = () => {
+          this.app.syncNativePreviewViewport?.(true);
+          this.app.renderPreview?.();
+          setTimeout(() => {
+            this.app.syncNativePreviewViewport?.(true);
+            this.app.renderPreview?.();
+          }, 140);
+        };
         txtInput.addEventListener('focus', () => {
           origText = tp.text || '';
           captured = true;
+          syncImePreviewViewport();
+        });
+        txtInput.addEventListener('blur', () => {
+          syncImePreviewViewport();
         });
         txtInput.addEventListener('input', (e) => {
           if (!captured) {

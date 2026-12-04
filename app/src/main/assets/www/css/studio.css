@@ -2025,6 +2025,18 @@ html.mf-theme-light .mf-ruler-track {
   min-height: 220px;
 }
 
+@media (max-height: 560px) {
+  .mf-preview-section {
+    height: clamp(120px, 34vh, 220px);
+    min-height: 112px;
+    max-height: calc(100dvh - 140px);
+  }
+  .mf-sheet {
+    height: 50vh !important;
+    max-height: 250px;
+  }
+}
+
 .mf-export-progress {
   height: 10px;
   background: var(--mf-surface-2);

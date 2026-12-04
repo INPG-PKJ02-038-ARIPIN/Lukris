@@ -3,7 +3,7 @@
  * Single source of truth shared between Home, Editor Settings, CSS variables, and Canvas renderers.
  */
 
-export const DEFAULT_THEME_PALETTE = 'sunlit_iron';
+export const DEFAULT_THEME_PALETTE = 'lime';
 
 export const THEME_PALETTES = Object.freeze([
   {

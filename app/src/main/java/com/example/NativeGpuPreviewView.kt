@@ -232,6 +232,7 @@ class NativeGpuPreviewView(
 
     private class UploadedTexEntry(
         @Volatile var token: String,
+        @Volatile var latestRequestedToken: String = token,
         @Volatile var pendingBmp: Bitmap? = null,
         @Volatile var dirty: Boolean = false,
         var texId: Int = 0,
@@ -1288,9 +1289,11 @@ class NativeGpuPreviewView(
             layoutParams = lp
             requestLayout()
             invalidate()
+            lastRenderedSceneJson = null
         }
-        if (visibility != View.VISIBLE) {
+        if (visibility != View.VISIBLE || alpha < 0.99f) {
             visibility = View.VISIBLE
+            lastRenderedSceneJson = null
         }
         alpha = 1f
         sceneContentDirty.set(true)
@@ -1303,7 +1306,8 @@ class NativeGpuPreviewView(
         val sizePotentiallyStale = visible && parentView != null && parentView.width > 0 && parentView.height > 0 &&
             (lp == null || kotlin.math.abs(lp.width - (normW * parentView.width)) > 2f ||
              kotlin.math.abs(lp.height - (normH * parentView.height)) > 2f ||
-             visibility != View.VISIBLE)
+             visibility != View.VISIBLE ||
+             alpha < 0.99f)
         if (!sizePotentiallyStale && lastNormX == normX && lastNormY == normY && lastNormW == normW && lastNormH == normH && lastNormVisible == visible) {
             return
         }
@@ -1321,10 +1325,11 @@ class NativeGpuPreviewView(
 
     fun uploadTexture(texKey: String, token: String, dataUrlOrBase64: String) {
         if (texKey.isBlank() || dataUrlOrBase64.isBlank()) return
-        val existing = uploadedTextures[texKey]
-        if (existing != null && existing.token == token && (existing.texId != 0 || existing.pendingBmp != null)) {
+        val entry = uploadedTextures.computeIfAbsent(texKey) { UploadedTexEntry(token) }
+        if (entry.token == token && entry.latestRequestedToken == token && (entry.texId != 0 || entry.pendingBmp != null)) {
             return
         }
+        entry.latestRequestedToken = token
         val decodeAndStage = {
             try {
                 val b64 = dataUrlOrBase64.substringAfter("base64,", dataUrlOrBase64)
@@ -1340,21 +1345,42 @@ class NativeGpuPreviewView(
                             if (it !== decoded) decoded.recycle()
                         }
                     } else decoded
-                    val entry = uploadedTextures.computeIfAbsent(texKey) { UploadedTexEntry(token) }
+                    var staged = false
                     synchronized(entry) {
-                        val prevPending = entry.pendingBmp
-                        entry.token = token
-                        entry.pendingBmp = bmp
-                        entry.dirty = true
-                        if (prevPending != null && prevPending !== bmp && !prevPending.isRecycled) {
-                            try { prevPending.recycle() } catch (_: Exception) {}
+                        if (entry.latestRequestedToken != token) {
+                            if (!bmp.isRecycled) {
+                                try { bmp.recycle() } catch (_: Exception) {}
+                            }
+                        } else {
+                            val prevPending = entry.pendingBmp
+                            entry.token = token
+                            entry.pendingBmp = bmp
+                            entry.dirty = true
+                            staged = true
+                            if (prevPending != null && prevPending !== bmp && !prevPending.isRecycled) {
+                                try { prevPending.recycle() } catch (_: Exception) {}
+                            }
                         }
                     }
-                    lastRenderedSceneJson = null
-                    sceneContentDirty.set(true)
-                    requestRenderOnGlThread()
+                    if (staged) {
+                        lastRenderedSceneJson = null
+                        sceneContentDirty.set(true)
+                        requestRenderOnGlThread()
+                    }
+                } else {
+                    synchronized(entry) {
+                        if (entry.latestRequestedToken == token && entry.texId == 0 && entry.pendingBmp == null) {
+                            entry.token = ""
+                        }
+                    }
                 }
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+                synchronized(entry) {
+                    if (entry.latestRequestedToken == token && entry.texId == 0 && entry.pendingBmp == null) {
+                        entry.token = ""
+                    }
+                }
+            }
         }
         if (dataUrlOrBase64.length <= 65536) {
             decodeAndStage()
@@ -1365,7 +1391,7 @@ class NativeGpuPreviewView(
 
     fun hasTexture(texKey: String, token: String): Boolean {
         val entry = uploadedTextures[texKey] ?: return false
-        return entry.token == token && (entry.texId != 0 || entry.pendingBmp != null)
+        return entry.token == token && entry.latestRequestedToken == token && (entry.texId != 0 || entry.pendingBmp != null)
     }
 
     fun setAiProcessor(processor: NativeAiProcessor?) {
@@ -3675,7 +3701,14 @@ class NativeGpuPreviewView(
                         drawSingleLayer(layer, curSceneFbo, blendEnabled = true, overrideMvp = sub.mvp, overrideAlpha = sub.alpha, overrideTimeSec = sub.timeSec, targetW = activeW, targetH = activeH, useDepth = use3dDepth, depthWrite = false)
                     }
                 } else if (layer.alpha > 0.002f) {
-                    val isOpaque = use3dDepth && layer.blendMode == "normal" && layer.alpha >= 0.98f
+                    val isOpaque = use3dDepth &&
+                        layer.blendMode == "normal" &&
+                        layer.alpha >= 0.98f &&
+                        layer.type != "uploaded" &&
+                        !layer.aiSegOn &&
+                        layer.chromaOn <= 0.5f &&
+                        layer.maskType <= 0.5f &&
+                        layer.wipeType <= 0.5f
                     drawSingleLayer(layer, curSceneFbo, blendEnabled = true, targetW = activeW, targetH = activeH, useDepth = use3dDepth, depthWrite = isOpaque)
                 }
             }
@@ -3684,6 +3717,7 @@ class NativeGpuPreviewView(
             val layer = scene.layers[idx]
             if (layer.type == "adjustment") {
                 if (curSceneFbo == 0 || lastAdjIndex < 0) continue
+                GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
                 GLES20.glDisable(GLES20.GL_DEPTH_TEST)
                 GLES20.glDepthMask(true)
                 val srcTex = if (curSceneIdx == 0) sceneTexA else sceneTexB
@@ -3711,11 +3745,19 @@ class NativeGpuPreviewView(
                     drawSingleLayer(layer, curSceneFbo, blendEnabled = true, overrideMvp = sub.mvp, overrideAlpha = sub.alpha, overrideTimeSec = sub.timeSec, targetW = activeW, targetH = activeH, useDepth = use3dDepth, depthWrite = false)
                 }
             } else if (layer.alpha > 0.002f) {
-                val isOpaque = use3dDepth && layer.blendMode == "normal" && layer.alpha >= 0.98f
+                val isOpaque = use3dDepth &&
+                    layer.blendMode == "normal" &&
+                    layer.alpha >= 0.98f &&
+                    layer.type != "uploaded" &&
+                    !layer.aiSegOn &&
+                    layer.chromaOn <= 0.5f &&
+                    layer.maskType <= 0.5f &&
+                    layer.wipeType <= 0.5f
                 drawSingleLayer(layer, curSceneFbo, blendEnabled = true, targetW = activeW, targetH = activeH, useDepth = use3dDepth, depthWrite = isOpaque)
             }
         }
 
+        GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDepthMask(true)
         if (curSceneFbo != 0 && ensureTex2dProgram()) {
@@ -3904,7 +3946,14 @@ class NativeGpuPreviewView(
             GLES20.glEnable(GLES20.GL_DEPTH_TEST)
             GLES20.glDepthFunc(GLES20.GL_LEQUAL)
             GLES20.glDepthMask(depthWrite)
+            if (depthWrite) {
+                GLES20.glEnable(GLES20.GL_POLYGON_OFFSET_FILL)
+                GLES20.glPolygonOffset(2.0f, 4.0f)
+            } else {
+                GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
+            }
         } else {
+            GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
             GLES20.glDisable(GLES20.GL_DEPTH_TEST)
             GLES20.glDepthMask(false)
         }

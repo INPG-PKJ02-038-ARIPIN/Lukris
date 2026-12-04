@@ -1121,7 +1121,7 @@ class MotionFlowApp {
     if (!this.isNativeGpuPreviewActive || !window.AndroidBridge?.updateNativePreviewViewport) return;
     const canvasEl = this.renderer?.canvas || document.getElementById('previewCanvas');
     if (!canvasEl) return;
-    if (!force && this._lastNativeViewportSig && this.renderer && !this.renderer._previewLayoutDirty) {
+    if (!force && this._lastNativeViewportSig && this.renderer && !this.renderer._viewportRectNeedsSync) {
       return;
     }
     const vw = window.innerWidth || document.documentElement.clientWidth || 0;
@@ -1133,6 +1133,9 @@ class MotionFlowApp {
     const nw = visible ? Math.max(0, Math.min(1 - nx, rect.width / vw)) : 0;
     const nh = visible ? Math.max(0, Math.min(1 - ny, rect.height / vh)) : 0;
     const sig = `${nx.toFixed(4)}|${ny.toFixed(4)}|${nw.toFixed(4)}|${nh.toFixed(4)}|${visible ? 1 : 0}`;
+    if (this.renderer) {
+      this.renderer._viewportRectNeedsSync = false;
+    }
     if (!force && sig === this._lastNativeViewportSig) return;
     this._lastNativeViewportSig = sig;
     try {
@@ -2261,6 +2264,8 @@ class MotionFlowApp {
       const activeProject = isTpl ? this._templatePreview.previewProject : this.project;
       const activeFrame = isTpl ? this._templatePreview.previewFrame : this.currentFrame;
       const isNativePlaying = this.isPlaying && !isTpl;
+      const isNativeBakedPlay = isNativePlaying || isTpl;
+      const bakedPlayFlag = isNativePlaying ? true : Boolean(isTpl && !this._templatePreview?.isHolding);
       this.renderer.isPlaybackActive = isNativePlaying;
       const isFlat2DPreview = !this.viewport3D?.enabled &&
         !this.renderer.hasAny3DContentAtFrame(activeProject, activeFrame, true);
@@ -2290,8 +2295,8 @@ class MotionFlowApp {
       }
 
       if (
-        isNativePlaying &&
-        this.shuttleRate > 0 &&
+        isNativeBakedPlay &&
+        (isTpl || this.shuttleRate > 0) &&
         this.isNativeGpuPreviewActive &&
         this._nativeSceneOffloadActive &&
         this._nativeFullOffload &&
@@ -2300,7 +2305,7 @@ class MotionFlowApp {
       ) {
         let stepped = false;
         try {
-          stepped = Boolean(window.AndroidBridge.stepNativeBakedFrame(activeFrame, true));
+          stepped = Boolean(window.AndroidBridge.stepNativeBakedFrame(activeFrame, bakedPlayFlag));
         } catch {
           stepped = false;
         }
@@ -2314,7 +2319,7 @@ class MotionFlowApp {
         this.renderer.invalidateNativeBakedChunk?.();
       }
 
-      if (!isNativePlaying || this.shuttleRate <= 0) {
+      if (!isNativeBakedPlay || (!isTpl && this.shuttleRate <= 0)) {
         this.renderer.invalidateNativeBakedChunk?.();
       }
       if (this.isNativeGpuPreviewActive && window.AndroidBridge?.renderNativePreviewScene) {
@@ -2338,16 +2343,18 @@ class MotionFlowApp {
           true,
           { fullNative: canUploadTextures, uploadedTokens: this._nativeTexTokens }
         );
+        const uploadedNowKeys = new Set();
         if (canUploadTextures && Array.isArray(offload.textureUploads) && offload.textureUploads.length > 0) {
           for (const up of offload.textureUploads) {
             if (up?.texKey && up?.dataUrl) {
               try {
                 window.AndroidBridge.uploadNativeTexture(up.texKey, String(up.token || '1'), up.dataUrl);
                 this._nativeTexTokens.set(up.texKey, String(up.token || '1'));
+                uploadedNowKeys.add(up.texKey);
               } catch {}
             }
           }
-          if (!isNativePlaying && this._nativeTexTokens.size > 24 && window.AndroidBridge?.pruneNativeTextures) {
+          if (!isNativePlaying && !isTpl && this._nativeTexTokens.size > 24 && window.AndroidBridge?.pruneNativeTextures) {
             try {
               const keepKeys = [];
               const liveIds = new Set((activeProject?.layers || []).map((l) => l.id));
@@ -2367,6 +2374,38 @@ class MotionFlowApp {
             `tex_up_${offload.textureUploads.length}`
           );
         }
+        if (
+          canUploadTextures &&
+          !isNativePlaying &&
+          window.AndroidBridge?.hasNativeTexture &&
+          Array.isArray(offload.scenePayload?.layers)
+        ) {
+          const verifyNowMs = performance.now();
+          if (verifyNowMs - (this._lastNativeTexVerifyMs || 0) > 180) {
+            const missingKeys = [];
+            for (const nl of offload.scenePayload.layers) {
+              if (nl?.type === 'uploaded' && nl.texKey && !uploadedNowKeys.has(nl.texKey)) {
+                const tok = this._nativeTexTokens.get(nl.texKey);
+                if (tok && !window.AndroidBridge.hasNativeTexture(nl.texKey, String(tok))) {
+                  missingKeys.push(nl.texKey);
+                }
+              }
+            }
+            if (missingKeys.length > 0) {
+              this._lastNativeTexVerifyMs = verifyNowMs;
+              for (const mk of missingKeys) {
+                this._nativeTexTokens.delete(mk);
+              }
+              this._lastNativeSceneJsonSent = '';
+              if (!this._nativeTexRecoveryTimer) {
+                this._nativeTexRecoveryTimer = setTimeout(() => {
+                  this._nativeTexRecoveryTimer = null;
+                  if (!this.isPlaying) this.renderPreview();
+                }, 80);
+              }
+            }
+          }
+        }
         this._nativeSceneOffloadActive = Boolean(offload.offloadBackground && offload.scenePayload);
         this._nativeFullOffload = Boolean(offload.fullNative && this._nativeSceneOffloadActive);
         this.renderer.setNativeOffloadState(this._nativeSceneOffloadActive, offload.offloadedIds, this._nativeFullOffload);
@@ -2379,11 +2418,11 @@ class MotionFlowApp {
         if (this._nativeSceneOffloadActive) {
           const payloadStr = JSON.stringify(offload.scenePayload);
           if (isNativePlaying || isTpl || payloadStr !== this._lastNativeSceneJsonSent) {
-            this._lastNativeSceneJsonSent = isNativePlaying ? '' : payloadStr;
+            this._lastNativeSceneJsonSent = (isNativePlaying || isTpl) ? '' : payloadStr;
             window.AndroidBridge.renderNativePreviewScene(payloadStr);
             if (
-              isNativePlaying &&
-              this.shuttleRate > 0 &&
+              isNativeBakedPlay &&
+              (isTpl || this.shuttleRate > 0) &&
               this._nativeFullOffload &&
               window.AndroidBridge?.setNativeBakedPlaybackChunk &&
               !this.renderer.isNativeStaticSceneActive?.()
@@ -2395,12 +2434,15 @@ class MotionFlowApp {
                     texDimsById.set(nl.id, { texW: nl.texW, texH: nl.texH });
                   }
                 }
+                const bakedMax = isTpl
+                  ? Math.max(Math.ceil(this._templatePreview?.winEnd ?? activeFrame), Math.floor(activeFrame) + 4)
+                  : this.getPlayheadMaxFrame();
                 const baked = this.renderer.buildNativeBakedChunk?.(
                   activeProject,
                   activeFrame,
                   this.mediaMap,
                   isFlat2DPreview,
-                  { fullNative: true, maxFrame: this.getPlayheadMaxFrame(), texDimsById }
+                  { fullNative: true, maxFrame: bakedMax, texDimsById }
                 );
                 if (baked && !window.AndroidBridge.setNativeBakedPlaybackChunk(baked.headerJson, baked.packedBase64)) {
                   this.renderer.invalidateNativeBakedChunk?.();
@@ -2439,8 +2481,13 @@ class MotionFlowApp {
     if (!prev) return;
     if (prev.rafId) cancelAnimationFrame(prev.rafId);
     this._templatePreview = null;
+    this.renderer?.invalidateNativeStaticScene?.();
+    this.renderer?.invalidateNativeBakedChunk?.();
+    this._lastNativeSceneJsonSent = '';
     if (!opts.skipRender && !this.isPlaying) {
-      this.renderer.seekVideosForFrame(this.project, this.currentFrame, this.mediaMap, false).catch(() => {});
+      if (!this._nativeFullOffload) {
+        this.renderer.seekVideosForFrame(this.project, this.currentFrame, this.mediaMap, false).catch(() => {});
+      }
       this.renderPreview();
     }
   }
@@ -2547,40 +2594,30 @@ class MotionFlowApp {
       const tgt = spec.target || {};
       const typeId = spec.typeId || 'none';
       const durF = Math.max(4, Math.min(120, Number(spec.durationFrames) || 18));
-      const hasJunction = tgt.mode === 'junction' && tgt.leftId && tgt.rightId;
-      if (hasJunction) {
-        const lIdx = previewProject.layers.findIndex((l) => l.id === tgt.leftId);
-        const rIdx = previewProject.layers.findIndex((l) => l.id === tgt.rightId);
-        if (lIdx === -1 || rIdx === -1) return false;
-        const leftClone = cloneLayer(previewProject.layers[lIdx]);
-        const rightClone = cloneLayer(previewProject.layers[rIdx]);
-        previewProject.layers[lIdx] = leftClone;
-        previewProject.layers[rIdx] = rightClone;
-        TimelineEngine.applyTransitionBetweenClips(previewProject, tgt.leftId, tgt.rightId, typeId, durF);
-        const seam = Math.round((leftClone.endFrame + rightClone.startFrame) / 2);
-        const halfSpan = Math.ceil(durF * 0.7) + 4;
-        winStart = Math.max(leftClone.startFrame, seam - halfSpan);
-        winEnd = Math.min(rightClone.endFrame, seam + halfSpan);
-      } else {
-        const targetId = tgt.layerId || this.selectedLayerId;
-        const idx = previewProject.layers.findIndex((l) => l.id === targetId);
-        if (idx === -1) return false;
-        const orig = previewProject.layers[idx];
-        if (!orig || orig.type === 'audio' || orig.type === 'group') return false;
-        const cloned = cloneLayer(orig);
-        previewProject.layers[idx] = cloned;
-        if (tgt.mode === 'out') {
-          cloned.transitions.outType = typeId;
-          cloned.transitions.outFrames = durF;
-          winEnd = cloned.endFrame;
-          winStart = Math.max(cloned.startFrame, cloned.endFrame - durF - 4);
-        } else {
-          cloned.transitions.inType = typeId;
-          cloned.transitions.inFrames = durF;
-          winStart = cloned.startFrame;
-          winEnd = Math.min(cloned.endFrame, cloned.startFrame + durF + 4);
+      let leftId = tgt.leftId || null;
+      let rightId = tgt.rightId || null;
+      if (!leftId || !rightId) {
+        const juncs = TimelineEngine.findTransitionJunctions(previewProject);
+        const selId = tgt.layerId || this.selectedLayerId;
+        const matched = juncs.find((j) => j.leftId === selId || j.rightId === selId) || juncs[0] || null;
+        if (matched) {
+          leftId = matched.leftId;
+          rightId = matched.rightId;
         }
       }
+      if (!leftId || !rightId) return false;
+      const lIdx = previewProject.layers.findIndex((l) => l.id === leftId);
+      const rIdx = previewProject.layers.findIndex((l) => l.id === rightId);
+      if (lIdx === -1 || rIdx === -1) return false;
+      const leftClone = cloneLayer(previewProject.layers[lIdx]);
+      const rightClone = cloneLayer(previewProject.layers[rIdx]);
+      previewProject.layers[lIdx] = leftClone;
+      previewProject.layers[rIdx] = rightClone;
+      TimelineEngine.applyTransitionBetweenClips(previewProject, leftId, rightId, typeId, durF);
+      const seam = Math.round((leftClone.endFrame + rightClone.startFrame) / 2);
+      const halfSpan = Math.ceil(durF * 0.7) + 4;
+      winStart = Math.max(leftClone.startFrame, seam - halfSpan);
+      winEnd = Math.min(rightClone.endFrame, seam + halfSpan);
     } else {
       return false;
     }
@@ -2594,6 +2631,9 @@ class MotionFlowApp {
       spec,
       previewProject,
       previewFrame: winStart,
+      winStart,
+      winEnd,
+      isHolding: false,
       rafId: null
     };
     this._templatePreview = state;
@@ -2609,9 +2649,10 @@ class MotionFlowApp {
       try {
         const elapsedInCycle = (now - startMs) % Math.max(200, cycleMs);
         const rawStep = elapsedInCycle / frameMs;
-        const curF = Math.min(winEnd, Math.round(winStart + Math.min(span, rawStep)));
+        state.isHolding = rawStep > span;
+        const curF = Math.min(winEnd, Number((winStart + Math.min(span, rawStep)).toFixed(2)));
         state.previewFrame = curF;
-        if (Math.abs(curF - lastSeekFrame) >= 2) {
+        if (!this._nativeFullOffload && Math.abs(curF - lastSeekFrame) >= 2) {
           lastSeekFrame = curF;
           this.renderer.seekVideosForFrame(previewProject, curF, this.mediaMap, false).catch(() => {});
         }
@@ -2625,7 +2666,9 @@ class MotionFlowApp {
     };
 
     try {
-      this.renderer.seekVideosForFrame(previewProject, winStart, this.mediaMap, false).catch(() => {});
+      if (!this._nativeFullOffload) {
+        this.renderer.seekVideosForFrame(previewProject, winStart, this.mediaMap, false).catch(() => {});
+      }
       this.renderPreview();
     } catch (err) {
       console.warn('Template preview initial render recovery:', err);
@@ -3369,6 +3412,9 @@ class MotionFlowApp {
       this.mutateProject(applyFn);
     } else {
       applyFn();
+      this.renderer?.invalidateNativeStaticScene?.();
+      this.renderer?.invalidateNativeBakedChunk?.();
+      this._lastNativeSceneJsonSent = '';
       this._scheduleLiveAutoRecTimelineRefresh();
       this.renderPreview();
     }
@@ -5087,33 +5133,41 @@ class MotionFlowApp {
   }
 
   applyTransitionFromSheet(typeId, durationFrames, target) {
-    const tgt = target || this.panels.transitionTarget || {};
-    const hasJunction = tgt.mode === 'junction' && tgt.leftId && tgt.rightId &&
-      this.project.layers.some((l) => l.id === tgt.leftId) &&
-      this.project.layers.some((l) => l.id === tgt.rightId);
-    const targetLayer = !hasJunction && tgt.layerId
-      ? this.project.layers.find((l) => l.id === tgt.layerId)
-      : null;
-    if (!hasJunction && !targetLayer) return;
+    const tgt = { ...(target || this.panels.transitionTarget || {}), mode: 'junction' };
+    let leftId = tgt.leftId && this.project.layers.some((l) => l.id === tgt.leftId) ? tgt.leftId : null;
+    let rightId = tgt.rightId && this.project.layers.some((l) => l.id === tgt.rightId) ? tgt.rightId : null;
+    if (!leftId || !rightId) {
+      const junctions = TimelineEngine.findTransitionJunctions(this.project);
+      const selId = tgt.layerId || this.selectedLayerId;
+      const found = junctions.find((j) => j.leftId === selId || j.rightId === selId) || junctions[0] || null;
+      if (found) {
+        leftId = found.leftId;
+        rightId = found.rightId;
+      }
+    }
+    if (!leftId || !rightId) {
+      this.showToast('Susun atau rapatkan 2 klip berurutan di timeline untuk Transisi');
+      return;
+    }
 
     let applied = false;
     this.mutateProject(() => {
-      if (hasJunction) {
-        applied = TimelineEngine.applyTransitionBetweenClips(this.project, tgt.leftId, tgt.rightId, typeId, durationFrames);
-      } else if (targetLayer) {
-        if (!targetLayer.transitions) targetLayer.transitions = { inType: 'none', inFrames: 15, outType: 'none', outFrames: 15 };
-        if (tgt.mode === 'out') {
-          targetLayer.transitions.outType = typeId;
-          targetLayer.transitions.outFrames = durationFrames;
-        } else {
-          targetLayer.transitions.inType = typeId;
-          targetLayer.transitions.inFrames = durationFrames;
-        }
-        applied = true;
-      }
-    });
+      applied = TimelineEngine.applyTransitionBetweenClips(this.project, leftId, rightId, typeId, durationFrames);
+    }, { preserveTemplatePreview: typeId !== 'none' });
     if (applied) {
-      this.panels.renderTransitionsPanel();
+      const resolvedTarget = { mode: 'junction', leftId, rightId, layerId: leftId };
+      this.panels.transitionTarget = resolvedTarget;
+      if (typeId && typeId !== 'none') {
+        this.startTemplateLivePreview({
+          kind: 'transition',
+          typeId,
+          durationFrames,
+          target: resolvedTarget
+        });
+      }
+      if (!this.panels?.isSheetOpen?.('sheetTransitions')) {
+        this.panels?.renderTransitionsPanel?.();
+      }
       this.showToast(typeId === 'none' ? 'Transition cleared' : `Transition "${typeId}" applied`);
     }
   }
@@ -5127,7 +5181,9 @@ class MotionFlowApp {
     });
     if (applied) {
       this.panels.transitionTarget = { mode: 'junction', leftId, rightId, layerId: leftId };
-      this.panels.renderTransitionsPanel();
+      if (!this.panels?.isSheetOpen?.('sheetTransitions')) {
+        this.panels.renderTransitionsPanel();
+      }
       this.showToast(`Applied "${typeId}" transition between clips`);
     }
   }
@@ -5142,7 +5198,9 @@ class MotionFlowApp {
     this.mutateProject(() => {
       count = TimelineEngine.applyTransitionToAllJunctions(this.project, typeId, durationFrames);
     });
-    this.panels.renderTransitionsPanel();
+    if (!this.panels?.isSheetOpen?.('sheetTransitions')) {
+      this.panels.renderTransitionsPanel();
+    }
     this.showToast(
       typeId === 'none' ? `Cleared transitions on ${count} cut seam(s)` : `Applied "${typeId}" to ${count} cut seam(s)`
     );

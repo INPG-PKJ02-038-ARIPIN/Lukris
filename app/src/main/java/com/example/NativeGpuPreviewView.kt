@@ -849,6 +849,7 @@ class NativeGpuPreviewView(
     @Volatile private var mainChoreographer: Choreographer? = null
     @Volatile private var glChoreographer: Choreographer? = null
     private val vsyncScheduled = AtomicBoolean(false)
+    @Volatile private var vsyncScheduledUptimeMs = 0L
     private val pendingGlDraw = AtomicBoolean(false)
     private val sceneContentDirty = AtomicBoolean(true)
     @Volatile private var lastGlDrawUptimeMs = 0L
@@ -1001,6 +1002,7 @@ class NativeGpuPreviewView(
         val uAlpha = GLES20.glGetUniformLocation(prog, "uAlpha")
         val uPremul = GLES20.glGetUniformLocation(prog, "uPremul")
         val uDepthDiscard = GLES20.glGetUniformLocation(prog, "uDepthDiscard")
+        val uColorTint = GLES20.glGetUniformLocation(prog, "uColorTint")
     }
 
     init {
@@ -1611,6 +1613,234 @@ class NativeGpuPreviewView(
         }
     }
 
+    fun updateParticleBatchesAndTimes(
+        playing: Boolean,
+        packedTimes: String,
+        batchHeaderJson: String,
+        packedFloatsBase64: String
+    ): Boolean {
+        if (!engineEnabled) return false
+        val scene = currentScene ?: return false
+        if (batchHeaderJson.isBlank() || packedFloatsBase64.isBlank()) return false
+        return try {
+            val headerArr = JSONArray(batchHeaderJson)
+            if (headerArr.length() == 0) return false
+            val batchSpecs = ArrayList<Triple<String, Int, Float>>(headerArr.length())
+            var totalParticles = 0
+            val layerIdsInScene = HashSet<String>(scene.layers.size)
+            for (l in scene.layers) layerIdsInScene.add(l.id)
+
+            for (i in 0 until headerArr.length()) {
+                val ho = headerArr.optJSONObject(i) ?: return false
+                val id = ho.optString("id", "")
+                val count = ho.optInt("count", -1)
+                val layerAlpha = ho.optDouble("alpha", 1.0).toFloat().coerceIn(0f, 1f)
+                if (id.isBlank() || count < 0 || !layerIdsInScene.contains(id)) return false
+                batchSpecs.add(Triple(id, count, layerAlpha))
+                totalParticles += count
+            }
+
+            val rawBytes = Base64.decode(packedFloatsBase64, Base64.DEFAULT)
+            val expectedFloats = totalParticles * NativePlaybackHelpers.PARTICLE_STRIDE
+            val floats = if (expectedFloats == 0) {
+                FloatArray(0)
+            } else {
+                NativePlaybackHelpers.decodeLittleEndianFloat32(rawBytes, expectedFloats) ?: return false
+            }
+
+            val batchesById = HashMap<String, Pair<Float, List<MotionSubPassSpec>>>(batchSpecs.size)
+            var offsetFloats = 0
+            for ((id, count, layerAlpha) in batchSpecs) {
+                val decoded = NativePlaybackHelpers.decodePackedParticlesFromFloats(floats, offsetFloats, count)
+                    ?: return false
+                val mapped = ArrayList<MotionSubPassSpec>(decoded.size)
+                for (p in decoded) {
+                    mapped.add(
+                        MotionSubPassSpec(
+                            mvp = p.mvp,
+                            alpha = p.alpha,
+                            timeMs = 0L,
+                            timeSec = 0f,
+                            hasTint = p.hasTint,
+                            tintR = p.tintR,
+                            tintG = p.tintG,
+                            tintB = p.tintB,
+                            tintA = p.tintA,
+                            uvRectX = p.uvRectX,
+                            uvRectY = p.uvRectY,
+                            uvRectW = p.uvRectW,
+                            uvRectH = p.uvRectH
+                        )
+                    )
+                }
+                batchesById[id] = Pair(layerAlpha, mapped)
+                offsetFloats += count * NativePlaybackHelpers.PARTICLE_STRIDE
+            }
+
+            val updates = NativePlaybackHelpers.parsePackedTimeUpdates(packedTimes)
+            val bgTargetMs = updates["__bg_blur__"]
+                ?: scene.bgBlurLayer?.let { bl -> updates[bl.id] }
+            val updatedBg = scene.bgBlurLayer?.let { bl ->
+                val nextMs = bgTargetMs ?: bl.timeMs
+                if (nextMs != bl.timeMs || bl.isPlaying != playing) {
+                    bl.copy(timeMs = nextMs, timeSec = nextMs / 1000f, isPlaying = playing)
+                } else bl
+            }
+            if (updatedBg != null && updatedBg.type == "video" && updatedBg.mediaId.isNotBlank()) {
+                videoSlots[updatedBg.mediaId]?.requestTarget(updatedBg.timeMs, playing, updatedBg.reversed)
+            }
+
+            val updatedLayers = ArrayList<LayerRenderSpec>(scene.layers.size)
+            for (l in scene.layers) {
+                val batch = batchesById[l.id]
+                val nextMs = updates[l.id] ?: l.timeMs
+                val nextLayer = if (batch != null) {
+                    l.copy(
+                        timeMs = nextMs,
+                        timeSec = nextMs / 1000f,
+                        isPlaying = playing,
+                        alpha = batch.first,
+                        particles = batch.second
+                    )
+                } else if (nextMs != l.timeMs || l.isPlaying != playing) {
+                    l.copy(timeMs = nextMs, timeSec = nextMs / 1000f, isPlaying = playing)
+                } else {
+                    l
+                }
+                if (nextLayer.type == "video" && nextLayer.mediaId.isNotBlank()) {
+                    videoSlots[nextLayer.mediaId]?.requestTarget(nextLayer.timeMs, playing, nextLayer.reversed)
+                }
+                updatedLayers.add(nextLayer)
+            }
+
+            currentScene = scene.copy(
+                bgBlurLayer = updatedBg,
+                isPlaying = playing,
+                layers = updatedLayers
+            )
+            lastRenderedSceneJson = null
+            sceneContentDirty.set(true)
+            requestRenderOnGlThread()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun updateParticleBatchesAndTimes(
+        playing: Boolean,
+        packedTimes: String,
+        batchHeaderJson: String,
+        packedFloatsBase64: String
+    ): Boolean {
+        if (!engineEnabled) return false
+        val scene = currentScene ?: return false
+        if (batchHeaderJson.isBlank() || packedFloatsBase64.isBlank()) return false
+        return try {
+            val headerArr = JSONArray(batchHeaderJson)
+            if (headerArr.length() == 0) return false
+            val batchSpecs = ArrayList<Triple<String, Int, Float>>(headerArr.length())
+            var totalParticles = 0
+            val layerIdsInScene = HashSet<String>(scene.layers.size)
+            for (l in scene.layers) layerIdsInScene.add(l.id)
+
+            for (i in 0 until headerArr.length()) {
+                val ho = headerArr.optJSONObject(i) ?: return false
+                val id = ho.optString("id", "")
+                val count = ho.optInt("count", -1)
+                val layerAlpha = ho.optDouble("alpha", 1.0).toFloat().coerceIn(0f, 1f)
+                if (id.isBlank() || count < 0 || !layerIdsInScene.contains(id)) return false
+                batchSpecs.add(Triple(id, count, layerAlpha))
+                totalParticles += count
+            }
+
+            val rawBytes = Base64.decode(packedFloatsBase64, Base64.DEFAULT)
+            val expectedFloats = totalParticles * NativePlaybackHelpers.PARTICLE_STRIDE
+            val floats = if (expectedFloats == 0) {
+                FloatArray(0)
+            } else {
+                NativePlaybackHelpers.decodeLittleEndianFloat32(rawBytes, expectedFloats) ?: return false
+            }
+
+            val batchesById = HashMap<String, Pair<Float, List<MotionSubPassSpec>>>(batchSpecs.size)
+            var offsetFloats = 0
+            for ((id, count, layerAlpha) in batchSpecs) {
+                val decoded = NativePlaybackHelpers.decodePackedParticlesFromFloats(floats, offsetFloats, count)
+                    ?: return false
+                val mapped = ArrayList<MotionSubPassSpec>(decoded.size)
+                for (p in decoded) {
+                    mapped.add(
+                        MotionSubPassSpec(
+                            mvp = p.mvp,
+                            alpha = p.alpha,
+                            timeMs = 0L,
+                            timeSec = 0f,
+                            hasTint = p.hasTint,
+                            tintR = p.tintR,
+                            tintG = p.tintG,
+                            tintB = p.tintB,
+                            tintA = p.tintA,
+                            uvRectX = p.uvRectX,
+                            uvRectY = p.uvRectY,
+                            uvRectW = p.uvRectW,
+                            uvRectH = p.uvRectH
+                        )
+                    )
+                }
+                batchesById[id] = Pair(layerAlpha, mapped)
+                offsetFloats += count * NativePlaybackHelpers.PARTICLE_STRIDE
+            }
+
+            val updates = NativePlaybackHelpers.parsePackedTimeUpdates(packedTimes)
+            val bgTargetMs = updates["__bg_blur__"]
+                ?: scene.bgBlurLayer?.let { bl -> updates[bl.id] }
+            val updatedBg = scene.bgBlurLayer?.let { bl ->
+                val nextMs = bgTargetMs ?: bl.timeMs
+                if (nextMs != bl.timeMs || bl.isPlaying != playing) {
+                    bl.copy(timeMs = nextMs, timeSec = nextMs / 1000f, isPlaying = playing)
+                } else bl
+            }
+            if (updatedBg != null && updatedBg.type == "video" && updatedBg.mediaId.isNotBlank()) {
+                videoSlots[updatedBg.mediaId]?.requestTarget(updatedBg.timeMs, playing, updatedBg.reversed)
+            }
+
+            val updatedLayers = ArrayList<LayerRenderSpec>(scene.layers.size)
+            for (l in scene.layers) {
+                val batch = batchesById[l.id]
+                val nextMs = updates[l.id] ?: l.timeMs
+                val nextLayer = if (batch != null) {
+                    l.copy(
+                        timeMs = nextMs,
+                        timeSec = nextMs / 1000f,
+                        isPlaying = playing,
+                        alpha = batch.first,
+                        particles = batch.second
+                    )
+                } else if (nextMs != l.timeMs || l.isPlaying != playing) {
+                    l.copy(timeMs = nextMs, timeSec = nextMs / 1000f, isPlaying = playing)
+                } else {
+                    l
+                }
+                if (nextLayer.type == "video" && nextLayer.mediaId.isNotBlank()) {
+                    videoSlots[nextLayer.mediaId]?.requestTarget(nextLayer.timeMs, playing, nextLayer.reversed)
+                }
+                updatedLayers.add(nextLayer)
+            }
+
+            currentScene = scene.copy(
+                bgBlurLayer = updatedBg,
+                isPlaying = playing,
+                layers = updatedLayers
+            )
+            lastRenderedSceneJson = null
+            sceneContentDirty.set(true)
+            requestRenderOnGlThread()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun setBakedPlaybackChunk(headerJson: String, packedBase64: String): Boolean {
         if (!engineEnabled || headerJson.isBlank() || packedBase64.isBlank()) {
             bakedChunk = null
@@ -2075,7 +2305,7 @@ class NativeGpuPreviewView(
                             tintR = if (hasPartTint) pTintArr!!.optDouble(0, 1.0).toFloat() else 1f,
                             tintG = if (hasPartTint) pTintArr!!.optDouble(1, 1.0).toFloat() else 1f,
                             tintB = if (hasPartTint) pTintArr!!.optDouble(2, 1.0).toFloat() else 1f,
-                            tintA = if (hasPartTint) 0.90f else 0f,
+                            tintA = if (hasPartTint) pTintArr!!.optDouble(3, 0.90).toFloat() else 0f,
                             uvRectX = if (hasPartUv) pUvArr!!.optDouble(0, 0.0).toFloat() else 0f,
                             uvRectY = if (hasPartUv) pUvArr!!.optDouble(1, 0.0).toFloat() else 0f,
                             uvRectW = if (hasPartUv) pUvArr!!.optDouble(2, 1.0).toFloat() else 1f,
@@ -2513,10 +2743,17 @@ class NativeGpuPreviewView(
             if (currentScene?.isPlaying == true && previewQuality == "low" && !(preferGpu && isThermalSafeForGpuBoost())) {
                 val nowUptime = SystemClock.uptimeMillis()
                 if (nowUptime - lastGlDrawUptimeMs < 32L) {
-                    if (pendingGlDraw.get() && vsyncScheduled.compareAndSet(false, true)) {
-                        activeCh?.postFrameCallback(this)
+                    if (pendingGlDraw.get() && activeCh != null && vsyncScheduled.compareAndSet(false, true)) {
+                        vsyncScheduledUptimeMs = nowUptime
+                        try {
+                            activeCh.postFrameCallback(this)
+                            return
+                        } catch (_: Exception) {
+                            vsyncScheduled.set(false)
+                        }
+                    } else if (activeCh != null) {
+                        return
                     }
-                    return
                 }
             }
             if (pendingGlDraw.getAndSet(false)) {
@@ -2533,10 +2770,15 @@ class NativeGpuPreviewView(
 
     private fun requestRenderOnGlThread() {
         val h = renderHandler ?: return
+        val nowUptime = SystemClock.uptimeMillis()
+        if (vsyncScheduled.get() && (nowUptime - vsyncScheduledUptimeMs) > 65L) {
+            vsyncScheduled.set(false)
+        }
         val glCh = glChoreographer
         if (glCh != null && surfaceReady && engineEnabled) {
             pendingGlDraw.set(true)
             if (vsyncScheduled.compareAndSet(false, true)) {
+                vsyncScheduledUptimeMs = nowUptime
                 if (Looper.myLooper() == renderThread?.looper) {
                     try {
                         glCh.postFrameCallback(vsyncFrameCallback)
@@ -2553,6 +2795,11 @@ class NativeGpuPreviewView(
                                 vsyncScheduled.set(false)
                                 if (pendingGlDraw.getAndSet(false)) drawGlFrame()
                             }
+                        } else {
+                            vsyncScheduled.set(false)
+                            if (surfaceReady && engineEnabled && pendingGlDraw.getAndSet(false)) {
+                                drawGlFrame()
+                            }
                         }
                     }
                     return
@@ -2565,6 +2812,7 @@ class NativeGpuPreviewView(
         if (ch != null && surfaceReady && engineEnabled) {
             pendingGlDraw.set(true)
             if (vsyncScheduled.compareAndSet(false, true)) {
+                vsyncScheduledUptimeMs = nowUptime
                 try {
                     ch.postFrameCallback(vsyncFrameCallback)
                     return
@@ -2575,6 +2823,8 @@ class NativeGpuPreviewView(
                 return
             }
         }
+        vsyncScheduled.set(false)
+        pendingGlDraw.set(false)
         h.removeCallbacks(renderRunnable)
         h.post(renderRunnable)
     }
@@ -3405,8 +3655,12 @@ class NativeGpuPreviewView(
             uniform float uAlpha;
             uniform float uPremul;
             uniform float uDepthDiscard;
+            uniform vec4 uColorTint;
             void main() {
                 vec4 c = texture2D(uTex, $sampleExpr);
+                if (uColorTint.a > 0.005) {
+                    c.rgb = mix(c.rgb, clamp(c.rgb * uColorTint.rgb * 1.15 + uColorTint.rgb * 0.25, 0.0, 1.0), uColorTint.a);
+                }
                 float outAlpha = c.a * uAlpha;
                 if (uDepthDiscard > 0.5 && outAlpha < 0.04) {
                     discard;
@@ -3979,6 +4233,7 @@ class NativeGpuPreviewView(
                 GLES20.glUniformMatrix4fv(fastU.uMvp, 1, false, overrideMvp ?: layer.mvp, 0)
                 GLES20.glUniformMatrix4fv(fastU.uTexMatrix, 1, false, activeMat, 0)
                 if (fastU.uUvRect >= 0) GLES20.glUniform4f(fastU.uUvRect, 0f, 0f, 1f, 1f)
+                if (fastU.uColorTint >= 0) GLES20.glUniform4f(fastU.uColorTint, 1f, 1f, 1f, 0f)
                 GLES20.glUniform1f(fastU.uAlpha, overrideAlpha ?: layer.alpha)
                 GLES20.glUniform1f(fastU.uPremul, premul)
                 if (fastU.uDepthDiscard >= 0) GLES20.glUniform1f(fastU.uDepthDiscard, if (useDepth) 1f else 0f)
@@ -4016,8 +4271,6 @@ class NativeGpuPreviewView(
     ) {
         val vbuf = quadVertexBuf ?: return
         val srcTexId = getOrUploadUploadedTexture(layer.texKey) ?: return
-        if (!ensureTex2dProgram()) return
-        val u = tex2dUniforms ?: return
         var firstIdx = -1
         for (i in particles.indices) {
             if (particles[i].alpha > 0.002f) {
@@ -4038,6 +4291,43 @@ class NativeGpuPreviewView(
         }
         GLES20.glEnable(GLES20.GL_BLEND)
         val premul = applyBlendMode(layer.blendMode)
+        if (layer.isPlainPass() && ensureTex2dFastProgram() && tex2dFastProgram != 0 && tex2dFastUniforms != null) {
+            val fu = tex2dFastUniforms!!
+            GLES20.glUseProgram(tex2dFastProgram)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTexId)
+            GLES20.glUniform1i(fu.uTex, 0)
+            vbuf.position(0)
+            GLES20.glEnableVertexAttribArray(fu.aPos)
+            GLES20.glVertexAttribPointer(fu.aPos, 2, GLES20.GL_FLOAT, false, 16, vbuf)
+            GLES20.glUniformMatrix4fv(fu.uTexMatrix, 1, false, identityMat, 0)
+            GLES20.glUniform1f(fu.uPremul, premul)
+            if (fu.uDepthDiscard >= 0) GLES20.glUniform1f(fu.uDepthDiscard, if (useDepth) 1f else 0f)
+            for (i in firstIdx until particles.size) {
+                val p = particles[i]
+                if (p.alpha <= 0.002f) continue
+                if (fu.uColorTint >= 0) {
+                    if (p.hasTint) {
+                        GLES20.glUniform4f(fu.uColorTint, p.tintR, p.tintG, p.tintB, p.tintA)
+                    } else if (layer.tintOn) {
+                        GLES20.glUniform4f(fu.uColorTint, layer.tintR, layer.tintG, layer.tintB, layer.tintA)
+                    } else {
+                        GLES20.glUniform4f(fu.uColorTint, 1f, 1f, 1f, 0f)
+                    }
+                }
+                if (fu.uUvRect >= 0) {
+                    GLES20.glUniform4f(fu.uUvRect, p.uvRectX, p.uvRectY, p.uvRectW, p.uvRectH)
+                }
+                GLES20.glUniformMatrix4fv(fu.uMvp, 1, false, p.mvp, 0)
+                GLES20.glUniform1f(fu.uAlpha, p.alpha)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            }
+            if (fu.uUvRect >= 0) GLES20.glUniform4f(fu.uUvRect, 0f, 0f, 1f, 1f)
+            if (fu.uColorTint >= 0) GLES20.glUniform4f(fu.uColorTint, 1f, 1f, 1f, 0f)
+            return
+        }
+        if (!ensureTex2dProgram()) return
+        val u = tex2dUniforms ?: return
         GLES20.glUseProgram(tex2dProgram)
         val first = particles[firstIdx]
         val firstTintLayer = if (first.hasTint) {

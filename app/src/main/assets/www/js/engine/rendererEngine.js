@@ -691,15 +691,16 @@ export class RendererEngine {
       : (isRandomCol ? (shape === 'cloud' ? '#CBD5E1' : '#94A3B8') : String(ep.color2 || color));
     const glow = Math.round(Math.max(0, Math.min(1, Number(ep.glow) || 0)) * 20);
     const key = overrideColorHex
-      ? `env_${shape}_tint_${color}_${glow}`
-      : (isRandomCol ? `env_${shape}_random_base_${glow}` : `env_${shape}_${color}_${color2}_${glow}`);
+      ? `env_${shape}_tint_${color}_${glow}_v2`
+      : (isRandomCol ? `env_${shape}_random_base_${glow}_v2` : `env_${shape}_${color}_${color2}_${glow}_v2`);
     if (!this._envSpriteCache) this._envSpriteCache = new Map();
     const cached = this._envSpriteCache.get(key);
     if (cached) return cached;
 
     if (typeof document === 'undefined') return null;
+    const isSnowAtlas = shape === 'snow';
     const isLargeBody = shape === 'cloud' || shape === 'moon' || shape === 'sun';
-    const sz = isLargeBody ? 128 : 64;
+    const sz = isSnowAtlas ? 256 : (isLargeBody ? 128 : 64);
     const sc = sz / 64;
     const c = document.createElement('canvas');
     c.width = sz;
@@ -749,24 +750,128 @@ export class RendererEngine {
         ctx.restore();
       }
     } else if (shape === 'snow') {
-      const g = ctx.createRadialGradient(cx, cy, 2, cx, cy, 29 * sc);
-      g.addColorStop(0, '#FFFFFF');
-      g.addColorStop(0.45, color);
-      g.addColorStop(0.78, color2);
-      g.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 29 * sc, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 2.2 * sc;
-      ctx.lineCap = 'round';
-      for (let i = 0; i < 6; i++) {
-        const a = (i * Math.PI) / 3;
+      // 256x256 padded 2x2 volumetric snow atlas (each cell 128x128 with >=14px safety margin from seams)
+      // Q0 (0,0): Faceted 6-branch dendritic ice crystal with side-barbs
+      {
+        const qx = 64, qy = 64;
+        const g0 = ctx.createRadialGradient(qx, qy, 2, qx, qy, 46);
+        g0.addColorStop(0, 'rgba(255,255,255,0.92)');
+        g0.addColorStop(0.38, color);
+        g0.addColorStop(0.76, color2);
+        g0.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = g0;
         ctx.beginPath();
-        ctx.moveTo(cx, cy);
-        ctx.lineTo(cx + Math.cos(a) * 20 * sc, cy + Math.sin(a) * 20 * sc);
-        ctx.stroke();
+        ctx.arc(qx, qy, 46, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.save();
+        ctx.translate(qx, qy);
+        ctx.lineCap = 'round';
+        for (let b = 0; b < 6; b++) {
+          ctx.save();
+          ctx.rotate((b * Math.PI) / 3);
+          ctx.strokeStyle = 'rgba(255,255,255,0.96)';
+          ctx.lineWidth = 3.2;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(0, -40);
+          ctx.stroke();
+          // Chevron side-barbs for crystalline facets
+          ctx.lineWidth = 2.0;
+          ctx.strokeStyle = 'rgba(241,245,249,0.92)';
+          const forks = [[-17, 10], [-29, 7.5]];
+          for (let f = 0; f < forks.length; f++) {
+            const [fy, fl] = forks[f];
+            ctx.beginPath();
+            ctx.moveTo(0, fy);
+            ctx.lineTo(-fl * 0.82, fy - fl * 0.62);
+            ctx.moveTo(0, fy);
+            ctx.lineTo(fl * 0.82, fy - fl * 0.62);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(0, 0, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      // Q1 (128,0): Out-of-focus foreground DoF bokeh puff
+      {
+        const qx = 192, qy = 64;
+        const g1 = ctx.createRadialGradient(qx, qy, 1, qx, qy, 49);
+        g1.addColorStop(0, 'rgba(255,255,255,0.90)');
+        g1.addColorStop(0.28, color);
+        g1.addColorStop(0.62, color2);
+        g1.addColorStop(0.86, 'rgba(226,232,240,0.16)');
+        g1.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = g1;
+        ctx.beginPath();
+        ctx.arc(qx, qy, 49, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Q2 (0,128): Soft multi-lobe frosted snow fluff cluster
+      {
+        const qx = 64, qy = 192;
+        const lobes = [
+          [0, 0, 26],
+          [-16, -10, 20],
+          [17, -8, 19],
+          [-14, 13, 18],
+          [14, 14, 21]
+        ];
+        for (let i = 0; i < lobes.length; i++) {
+          const [ox, oy, rr] = lobes[i];
+          const lx = qx + ox;
+          const ly = qy + oy;
+          const gl = ctx.createRadialGradient(lx - rr * 0.2, ly - rr * 0.25, 1, lx, ly, rr);
+          gl.addColorStop(0, '#FFFFFF');
+          gl.addColorStop(0.45, color);
+          gl.addColorStop(0.82, color2);
+          gl.addColorStop(1, 'rgba(255,255,255,0)');
+          ctx.fillStyle = gl;
+          ctx.beginPath();
+          ctx.arc(lx, ly, rr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      // Q3 (128,128): Anisotropic diamond ice sparkle glint
+      {
+        const qx = 192, qy = 192;
+        const g3 = ctx.createRadialGradient(qx, qy, 1, qx, qy, 44);
+        g3.addColorStop(0, '#FFFFFF');
+        g3.addColorStop(0.24, color);
+        g3.addColorStop(0.64, color2);
+        g3.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = g3;
+        ctx.beginPath();
+        ctx.arc(qx, qy, 44, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.save();
+        ctx.translate(qx, qy);
+        for (let arm = 0; arm < 4; arm++) {
+          ctx.save();
+          ctx.rotate((arm * Math.PI) / 2);
+          const fg = ctx.createLinearGradient(0, 0, 0, -45);
+          fg.addColorStop(0, '#FFFFFF');
+          fg.addColorStop(0.55, color);
+          fg.addColorStop(1, 'rgba(255,255,255,0)');
+          ctx.fillStyle = fg;
+          ctx.beginPath();
+          ctx.moveTo(-4.2, 0);
+          ctx.lineTo(0, -45);
+          ctx.lineTo(4.2, 0);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(0, 0, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
       }
     } else if (shape === 'cloud') {
       // Soft volumetric 3D multi-puff cloud
@@ -936,8 +1041,17 @@ export class RendererEngine {
     const isSceneView = Boolean(envViewCtx?.isSceneView) && !isFlat2DPreview;
     const refCamDist = Math.max(240, Number(envViewCtx?.camDist) || (project.height / 2) / Math.tan((45 * Math.PI) / 360));
     const minVz = isSceneView ? Math.max(8, (Number(envViewCtx?.nearPlane) || 8) * 1.1) : 24;
-    const fadeEndVz = isSceneView ? Math.max(minVz + 36, minVz * 4.5) : 180;
+    const fadeEndVz = isSceneView ? Math.max(minVz + 44, minVz * 5.0) : 200;
+    const envSpreadZ = Math.max(400, Number(ep.spreadZ) || 2600);
+    const farDistBase = Math.max(refCamDist * 1.5, envSpreadZ);
+    const farFadeStart = Math.max(fadeEndVz + 240, farDistBase * 1.25);
+    const farFadeEnd = Math.max(farFadeStart + 400, farDistBase * 2.0);
+    const smoothstep01 = (v) => {
+      const c = Math.max(0, Math.min(1, v));
+      return c * c * (3 - 2 * c);
+    };
 
+    const isSnow = ep.shape === 'snow';
     const shapeScaleX = ep.shape === 'rain' ? 0.36 : ep.shape === 'cloud' ? 1.75 : 1;
     const shapeScaleY = ep.shape === 'rain' ? 1.85 : ep.shape === 'cloud' ? 0.95 : 1;
     const out = [];
@@ -945,13 +1059,14 @@ export class RendererEngine {
     const m4 = layerView[4], m5 = layerView[5], m6 = layerView[6];
     const m8 = layerView[8], m9 = layerView[9], m10 = layerView[10];
     const m12 = layerView[12], m13 = layerView[13], m14 = layerView[14];
-    const mv = new Float32Array(16);
+    if (!this._envScratchMv) this._envScratchMv = new Float32Array(16);
+    const mv = this._envScratchMv;
     mv[10] = 1;
     mv[15] = 1;
 
     for (let i = 0; i < rawParticles.length; i++) {
       const p = rawParticles[i];
-      if (p.alpha <= 0.01) continue;
+      if (p.alpha <= 0.005) continue;
       const wx = p.x;
       const wy = -p.y;
       const wz = p.z;
@@ -959,15 +1074,23 @@ export class RendererEngine {
       const vy = m1 * wx + m5 * wy + m9 * wz + m13;
       const vz = m2 * wx + m6 * wy + m10 * wz + m14;
       let nearFade = 1;
+      let farFade = 1;
       if (!isFlat2DPreview) {
         if (vz > -minVz) continue;
         if (vz > -fadeEndVz) {
-          const tFade = Math.max(0, Math.min(1, (-vz - minVz) / Math.max(1, fadeEndVz - minVz)));
-          nearFade = isSceneView ? (0.32 + 0.68 * tFade) : tFade;
+          nearFade = smoothstep01((-vz - minVz) / Math.max(1, fadeEndVz - minVz));
+        }
+        if (-vz > farFadeStart) {
+          if (-vz >= farFadeEnd) continue;
+          farFade = 1 - smoothstep01((-vz - farFadeStart) / Math.max(1, farFadeEnd - farFadeStart));
         }
       }
-      const effAlpha = p.alpha * nearFade;
-      if (effAlpha <= 0.005) continue;
+      const cell = isSnow && Number.isFinite(p.spriteCell) ? (p.spriteCell | 0) : 0;
+      const fgSoft = (isSnow && cell === 1 && !isFlat2DPreview && -vz < refCamDist * 0.72)
+        ? (0.45 + 0.55 * smoothstep01((-vz - minVz) / Math.max(1, refCamDist * 0.72 - minVz)))
+        : 1;
+      const effAlpha = p.alpha * nearFade * farFade * fgSoft;
+      if (effAlpha <= 0.004) continue;
 
       let effSize = p.size;
       if (isSceneView) {
@@ -975,7 +1098,8 @@ export class RendererEngine {
         const distBoost = Math.max(1.18, Math.min(3.6, Math.pow(dist / refCamDist, 0.55) * 1.48));
         effSize = Math.max(p.size * distBoost, dist * 0.014);
       }
-      const pw = effSize * shapeScaleX * billboardScale;
+      const foreshortenX = (isSnow && cell !== 1) ? (0.44 + 0.56 * Math.abs(Math.cos(p.tumblePitch || 0))) : 1;
+      const pw = effSize * shapeScaleX * foreshortenX * billboardScale;
       const ph = effSize * shapeScaleY * billboardScale;
       const cosT = p.tiltAngle ? Math.cos(p.tiltAngle) : 1;
       const sinT = p.tiltAngle ? Math.sin(p.tiltAngle) : 0;
@@ -994,12 +1118,20 @@ export class RendererEngine {
       mv[13] = vy;
       mv[14] = vz;
 
+      const uvRect = isSnow ? [(cell % 2) * 0.5, Math.floor(cell / 2) * 0.5, 0.5, 0.5] : null;
+      const depthMix = (isSnow && !p.colorRgb && !isFlat2DPreview)
+        ? Math.max(0, Math.min(0.42, ((-vz - refCamDist * 0.55) / Math.max(400, envSpreadZ)) * 0.42))
+        : 0;
+      const depthTint = depthMix > 0.03 ? [0.78, 0.90, 1.0] : null;
+
       out.push({
         mvp: Mat4.multiply(projMat, mv),
         alpha: effAlpha,
         vz,
         colorRgb: p.colorRgb || null,
-        colorHex: p.colorHex || null
+        colorHex: p.colorHex || null,
+        ...(uvRect ? { uvRect } : {}),
+        ...(depthTint ? { depthTint, depthTintAlpha: depthMix } : {})
       });
     }
     // Depth sort far-to-near so translucent/non-additive spheres layer naturally
@@ -1212,7 +1344,7 @@ export class RendererEngine {
         const isRandomCol = ep.randomColors === true || ep.colorMode === 'random';
         const colorTok = isRandomCol ? 'random' : `${ep.color || ''}_${ep.color2 || ''}`;
         texKey = `${layer.id}__env`;
-        const texTok = `${ep.shape || 'sphere'}_${colorTok}_${glowTok}`;
+        const texTok = `${ep.shape || 'sphere'}_${colorTok}_${glowTok}_v2`;
         texW = sprite.width;
         texH = sprite.height;
         this._encodeDrawableForNative(texKey, sprite, texTok, uploadedTokens, textureUploads, false);
@@ -1233,7 +1365,12 @@ export class RendererEngine {
         envParticles = rawParts.map((p) => ({
           mvp: Array.from(p.mvp),
           alpha: p.alpha * pose.alpha,
-          ...(p.colorRgb ? { tint: p.colorRgb } : {})
+          ...(p.colorRgb
+            ? { tint: p.colorRgb }
+            : p.depthTint
+              ? { tint: [p.depthTint[0], p.depthTint[1], p.depthTint[2], p.depthTintAlpha || 0.3] }
+              : {}),
+          ...(p.uvRect ? { uvRect: p.uvRect } : {})
         }));
         if (envParticles.length === 0) return null;
       } else if (layer.type === 'text' || layer.type === 'shape') {
@@ -1674,6 +1811,7 @@ export class RendererEngine {
       lutUploads.length === 0
     );
     const activeLayerMeta = [];
+    let hasEnvLayer = false;
     if (staticEligible) {
       for (const nl of nativeLayers) {
         if (nl.type === 'adjustment' || nl.type === 'environment' || nl.aiSegOn || (nl.subPasses && nl.subPasses.length > 1) || (nl.vfx && nl.vfx.length > 0)) {
@@ -1685,6 +1823,12 @@ export class RendererEngine {
           staticEligible = false;
           break;
         }
+        if (nl.texKey && nl.texKey.endsWith('__charatlas')) {
+          staticEligible = false;
+          break;
+        }
+        const isEnv = orig.type === 'environment';
+        if (isEnv) hasEnvLayer = true;
         const origMedia = orig.mediaId ? mediaMap?.get?.(orig.mediaId) : null;
         if (origMedia?.isGif) {
           staticEligible = false;
@@ -1715,7 +1859,8 @@ export class RendererEngine {
           id: nl.id,
           type: nl.type,
           mediaId: nl.mediaId,
-          isProxy: Boolean(nl.isProxy)
+          isProxy: Boolean(nl.isProxy),
+          isEnv
         });
       }
     }
@@ -1732,6 +1877,7 @@ export class RendererEngine {
         bgBlurLayerId: bgLayer ? (nativeLayers.find((nl) => nl.type === 'video' && nl.mediaId === bgLayer.mediaId)?.id || '') : '',
         nextPrewarmTriggerFrame,
         proxyUse: Boolean(proxyDecision.useProxy),
+        hasEnv: hasEnvLayer,
         layerMeta: activeLayerMeta
       };
     } else if (!isDirectExport) {
@@ -1789,7 +1935,7 @@ export class RendererEngine {
 
   buildNativeTimeDelta(project, frame, mediaMap, isPlaying = true, isFlat2DPreview = true) {
     const snap = this._nativeStaticScene;
-    if (!snap || snap.projectRef !== project || !project || !Array.isArray(project.layers)) return null;
+    if (!snap || snap.hasEnv || snap.projectRef !== project || !project || !Array.isArray(project.layers)) return null;
     if ((this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') || Boolean(isFlat2DPreview) !== snap.isFlat2DPreview) return null;
     const fps = Math.max(1, project.fps || 30);
     if (fps !== snap.fps || project.width !== snap.width || project.height !== snap.height) return null;
@@ -1849,6 +1995,176 @@ export class RendererEngine {
     }
     return {
       packedTimes: pairs.join(';'),
+      isPlaying: Boolean(isPlaying)
+    };
+  }
+
+  buildNativeParticleTimeDelta(project, frame, mediaMap, isPlaying = true, isFlat2DPreview = true) {
+    const snap = this._nativeStaticScene;
+    if (!snap || !snap.hasEnv || snap.projectRef !== project || !project || !Array.isArray(project.layers)) return null;
+    if ((this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') || Boolean(isFlat2DPreview) !== snap.isFlat2DPreview) return null;
+    const fps = Math.max(1, project.fps || 30);
+    if (fps !== snap.fps || project.width !== snap.width || project.height !== snap.height) return null;
+    if ((project.backgroundMode || 'color') !== snap.bgMode) return null;
+    if (frame >= snap.nextPrewarmTriggerFrame) return null;
+    if (collectActiveTransitionJunctions(project, frame).pairs.length > 0) return null;
+
+    const proxyDec = this.evaluateProjectProxy
+      ? this.evaluateProjectProxy(project, frame, false)
+      : evaluateProxyDecision(project, frame, { proxyMode: this.proxyMode, threshold: this.proxyConcurrentThreshold, isExport: false });
+    if (Boolean(proxyDec.useProxy) !== snap.proxyUse) return null;
+
+    const layersById = new Map();
+    const activeLayers = [];
+    for (let i = 0; i < project.layers.length; i++) {
+      const l = project.layers[i];
+      layersById.set(l.id, l);
+    }
+    for (let i = project.layers.length - 1; i >= 0; i--) {
+      const l = project.layers[i];
+      if (!l.visible || l.type === 'audio' || l.type === 'group' || l.type === 'camera') continue;
+      if (frame < l.startFrame || frame > l.endFrame) continue;
+      if (l.parentId) {
+        const p = layersById.get(l.parentId);
+        if (p && (!p.visible || frame < p.startFrame || frame > p.endFrame)) continue;
+      }
+      activeLayers.push(l);
+    }
+
+    if (activeLayers.length !== snap.layerMeta.length) return null;
+
+    const fovRad = (45 * Math.PI) / 180;
+    const aspect = project.width / Math.max(1, project.height);
+    const camDist = (project.height / 2) / Math.tan(fovRad / 2);
+    const camEnabled = !isFlat2DPreview && (Boolean(project.camera?.enabled) || Boolean(this.viewport3D?.enabled));
+    const baseCam = camEnabled ? this.resolveEffectiveCamera(project, frame, isFlat2DPreview, true) : null;
+    const effZoom = Math.max(MIN_UNBOUNDED_ZOOM, baseCam?.zoom || 1);
+    const nearPlane = Math.max(12, camDist * 0.035);
+    const farPlane = Math.max(camDist * 30, (camDist * 80) / Math.min(1, effZoom), (camDist + Math.abs(baseCam?.z || 0)) * 20 + 60000, 180000);
+    let projMat = isFlat2DPreview
+      ? Mat4.ortho(-project.width / 2, project.width / 2, -project.height / 2, project.height / 2, -5000, 5000)
+      : Mat4.perspective(fovRad, aspect, nearPlane, farPlane);
+    if (!isFlat2DPreview && Math.abs(effZoom - 1) > 1e-6) {
+      projMat = new Float32Array(projMat);
+      projMat[0] *= effZoom;
+      projMat[5] *= effZoom;
+    }
+    let viewMat = Mat4.identity();
+    if (!isFlat2DPreview) viewMat = Mat4.translate(viewMat, 0, 0, -camDist);
+    if (baseCam) {
+      viewMat = Mat4.rotateZ(viewMat, (-baseCam.rotZ * Math.PI) / 180);
+      viewMat = Mat4.rotateX(viewMat, (baseCam.rotX * Math.PI) / 180);
+      viewMat = Mat4.rotateY(viewMat, (baseCam.rotY * Math.PI) / 180);
+      viewMat = Mat4.translate(viewMat, -baseCam.x, baseCam.y, -baseCam.z);
+    }
+
+    const pairs = [];
+    const envBatches = [];
+    let totalParticles = 0;
+    for (let i = 0; i < activeLayers.length; i++) {
+      const l = activeLayers[i];
+      const meta = snap.layerMeta[i];
+      if (!meta || l.id !== meta.id) return null;
+      if (l.type === 'video') {
+        const mediaItem = mediaMap?.get?.(l.mediaId);
+        if (!mediaItem || mediaItem.id !== meta.mediaId) return null;
+        const tSec = this._computeVideoTargetTime(l, frame, fps, null, mediaItem);
+        const tMs = Math.max(0, Math.round(tSec * 1000));
+        pairs.push(`${l.id}=${tMs}`);
+        if (snap.bgBlurLayerId && snap.bgBlurLayerId === l.id) {
+          pairs.push(`__bg_blur__=${tMs}`);
+        }
+      } else if (l.type === 'environment' && meta.isEnv) {
+        const parentTf = l.parentId && layersById.get(l.parentId)
+          ? this.resolveEffectiveTransform(layersById.get(l.parentId), frame, true)
+          : null;
+        const tf = this.resolveEffectiveTransform(l, frame, true);
+        const trState = this.computeTransitionState(l, frame, project.width, project.height, project);
+        let layerAlpha = Math.max(0, Math.min(1, tf.opacity)) * trState.alphaMul;
+        if (parentTf) layerAlpha *= Math.max(0, Math.min(1, parentTf.opacity));
+        if (!Number.isFinite(layerAlpha)) layerAlpha = 1;
+        const rawParts = this._buildEnvParticleMvps(
+          l,
+          frame,
+          fps,
+          project,
+          viewMat,
+          projMat,
+          isFlat2DPreview,
+          parentTf,
+          tf,
+          trState,
+          { isSceneView: false, camDist, nearPlane }
+        );
+        envBatches.push({ id: l.id, alpha: layerAlpha, parts: rawParts });
+        totalParticles += rawParts.length;
+      }
+    }
+    if (envBatches.length === 0) return null;
+
+    if (snap.bgBlurMediaId && !snap.bgBlurLayerId) {
+      const bgOwner = activeLayers.find((l) => l.type === 'video' && l.mediaId === snap.bgBlurMediaId);
+      if (bgOwner) {
+        const bgItem = mediaMap?.get?.(bgOwner.mediaId);
+        if (bgItem) {
+          const bgSec = this._computeVideoTargetTime(bgOwner, frame, fps, null, bgItem);
+          pairs.push(`__bg_blur__=${Math.max(0, Math.round(bgSec * 1000))}`);
+        }
+      }
+    }
+
+    const PARTICLE_STRIDE = 26;
+    const floats = new Float32Array(Math.max(1, totalParticles * PARTICLE_STRIDE));
+    const header = new Array(envBatches.length);
+    let cursor = 0;
+    for (let bi = 0; bi < envBatches.length; bi++) {
+      const b = envBatches[bi];
+      const parts = b.parts;
+      header[bi] = { id: b.id, count: parts.length, alpha: b.alpha };
+      for (let pi = 0; pi < parts.length; pi++) {
+        const pt = parts[pi];
+        const mvp = pt.mvp;
+        for (let k = 0; k < 16; k++) floats[cursor + k] = mvp[k];
+        floats[cursor + 16] = Math.max(0, Math.min(1, pt.alpha * b.alpha));
+        if (pt.colorRgb) {
+          floats[cursor + 17] = 1;
+          floats[cursor + 18] = pt.colorRgb[0];
+          floats[cursor + 19] = pt.colorRgb[1];
+          floats[cursor + 20] = pt.colorRgb[2];
+          floats[cursor + 21] = 0.90;
+        } else if (pt.depthTint) {
+          floats[cursor + 17] = 1;
+          floats[cursor + 18] = pt.depthTint[0];
+          floats[cursor + 19] = pt.depthTint[1];
+          floats[cursor + 20] = pt.depthTint[2];
+          floats[cursor + 21] = pt.depthTintAlpha || 0.30;
+        } else {
+          floats[cursor + 17] = 0;
+          floats[cursor + 18] = 1;
+          floats[cursor + 19] = 1;
+          floats[cursor + 20] = 1;
+          floats[cursor + 21] = 0;
+        }
+        const uv = pt.uvRect;
+        if (uv) {
+          floats[cursor + 22] = uv[0];
+          floats[cursor + 23] = uv[1];
+          floats[cursor + 24] = uv[2];
+          floats[cursor + 25] = uv[3];
+        } else {
+          floats[cursor + 22] = 0;
+          floats[cursor + 23] = 0;
+          floats[cursor + 24] = 1;
+          floats[cursor + 25] = 1;
+        }
+        cursor += PARTICLE_STRIDE;
+      }
+    }
+
+    return {
+      packedTimes: pairs.join(';'),
+      batchHeaderJson: JSON.stringify(header),
+      packedFloatsBase64: totalParticles > 0 ? this._float32ToBase64(floats) : 'AAAA',
       isPlaying: Boolean(isPlaying)
     };
   }
@@ -2680,6 +2996,7 @@ export class RendererEngine {
       attribute vec2 aUv;
       attribute vec3 aNormal;
       uniform mat4 uMvp;
+      uniform vec4 uUvRect;
       uniform vec3 uLightLocal;
       uniform float u3DShade;
       uniform float uZOffset;
@@ -2687,7 +3004,7 @@ export class RendererEngine {
       varying float vLight;
       void main() {
         gl_Position = uMvp * vec4(aPos + vec3(0.0, 0.0, uZOffset), 1.0);
-        vUv = aUv;
+        vUv = aUv * uUvRect.zw + uUvRect.xy;
         if (u3DShade > 0.5) {
           vec3 n = length(aNormal) > 0.001 ? normalize(aNormal) : vec3(0.0, 0.0, 1.0);
           vec3 l = length(uLightLocal) > 0.001 ? normalize(uLightLocal) : vec3(0.35, 0.55, 0.75);
@@ -3266,6 +3583,7 @@ export class RendererEngine {
       adjW: 0,
       adjH: 0,
       uMvp: gl.getUniformLocation(prog, 'uMvp'),
+      uUvRect: gl.getUniformLocation(prog, 'uUvRect'),
       uLightLocal: gl.getUniformLocation(prog, 'uLightLocal'),
       u3DShade: gl.getUniformLocation(prog, 'u3DShade'),
       uZOffset: gl.getUniformLocation(prog, 'uZOffset'),
@@ -6641,6 +6959,7 @@ export class RendererEngine {
     } = compositor;
     gl.uniform1f(uAlpha, 1);
     gl.uniform1f(uPremul, 0);
+    if (compositor.uUvRect) gl.uniform4f(compositor.uUvRect, 0, 0, 1, 1);
     if (uDepthDiscard) gl.uniform1f(uDepthDiscard, 0);
     if (uLightLocal) gl.uniform3f(uLightLocal, 0.42, 0.58, 0.70);
     if (u3DShade) gl.uniform1f(u3DShade, 0);
@@ -7023,7 +7342,7 @@ export class RendererEngine {
             const isRandomCol = ep.randomColors === true || ep.colorMode === 'random';
             const colorTok = isRandomCol ? 'random' : `${ep.color || ''}_${ep.color2 || ''}`;
             const envTexKey = `${layer.id}__env`;
-            const envTexTok = `${ep.shape || 'sphere'}_${colorTok}_${glowTok}`;
+            const envTexTok = `${ep.shape || 'sphere'}_${colorTok}_${glowTok}_v2`;
             this.getOrCreateTexture(compositor, envTexKey, sprite, envTexTok);
             this._resetDefaultShaderUniforms(compositor);
             this.bindCompositorQuadBuffer(compositor, compositor.posBuf);
@@ -7041,6 +7360,7 @@ export class RendererEngine {
               gl.uniform1f(uPremul, 0);
               gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
             }
+            const uUvRect = compositor.uUvRect;
             for (let pi = 0; pi < particleList.length; pi++) {
               const pt = particleList[pi];
               const pa = pt.alpha * baseAlpha;
@@ -7048,14 +7368,22 @@ export class RendererEngine {
               if (uColorTint) {
                 if (pt.colorRgb) {
                   gl.uniform4f(uColorTint, pt.colorRgb[0], pt.colorRgb[1], pt.colorRgb[2], 0.90);
+                } else if (pt.depthTint) {
+                  gl.uniform4f(uColorTint, pt.depthTint[0], pt.depthTint[1], pt.depthTint[2], pt.depthTintAlpha || 0.30);
                 } else {
                   gl.uniform4f(uColorTint, 1, 1, 1, 0);
                 }
+              }
+              if (uUvRect) {
+                const uv = pt.uvRect;
+                if (uv) gl.uniform4f(uUvRect, uv[0], uv[1], uv[2], uv[3]);
+                else gl.uniform4f(uUvRect, 0, 0, 1, 1);
               }
               gl.uniformMatrix4fv(uMvp, false, pt.mvp);
               gl.uniform1f(uAlpha, pa);
               gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
             }
+            if (uUvRect) gl.uniform4f(uUvRect, 0, 0, 1, 1);
             if (uColorTint) gl.uniform4f(uColorTint, 1, 1, 1, 0);
             continue;
           }
@@ -7648,7 +7976,15 @@ export class RendererEngine {
             ctx.translate(c.x, c.y);
             const ang = Math.atan2(rEdge.y - c.y, rEdge.x - c.x);
             if (Math.abs(ang) > 0.005) ctx.rotate(ang);
-            ctx.drawImage(pSprite, -halfW, -halfH, halfW * 2, halfH * 2);
+            if (pt.uvRect) {
+              const sx = pt.uvRect[0] * pSprite.width;
+              const sy = pt.uvRect[1] * pSprite.height;
+              const sw = pt.uvRect[2] * pSprite.width;
+              const sh = pt.uvRect[3] * pSprite.height;
+              ctx.drawImage(pSprite, sx, sy, sw, sh, -halfW, -halfH, halfW * 2, halfH * 2);
+            } else {
+              ctx.drawImage(pSprite, -halfW, -halfH, halfW * 2, halfH * 2);
+            }
             ctx.restore();
           }
           continue;

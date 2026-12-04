@@ -56,7 +56,11 @@ class DirectGlExportEngine(
         val tintR: Float = 1f,
         val tintG: Float = 1f,
         val tintB: Float = 1f,
-        val tintA: Float = 0f
+        val tintA: Float = 0f,
+        val uvRectX: Float = 0f,
+        val uvRectY: Float = 0f,
+        val uvRectW: Float = 1f,
+        val uvRectH: Float = 1f
     )
 
     private data class LayerSpec(
@@ -137,6 +141,7 @@ class DirectGlExportEngine(
         val aPos = GLES20.glGetAttribLocation(prog, "aPos")
         val aUv = GLES20.glGetAttribLocation(prog, "aUv")
         val uMvp = GLES20.glGetUniformLocation(prog, "uMvp")
+        val uUvRect = GLES20.glGetUniformLocation(prog, "uUvRect")
         val uTexMatrix = GLES20.glGetUniformLocation(prog, "uTexMatrix")
         val uTex = GLES20.glGetUniformLocation(prog, "uTex")
         val uLutTex = GLES20.glGetUniformLocation(prog, "uLutTex")
@@ -771,7 +776,7 @@ class DirectGlExportEngine(
         val firstTintLayer = if (first.hasTint) {
             l.copy(tintOn = true, tintR = first.tintR, tintG = first.tintG, tintB = first.tintB, tintA = first.tintA)
         } else l
-        drawWithUniforms(u, vbuf, GLES20.GL_TEXTURE_2D, srcTexId, identityMat, firstTintLayer, first.mvp, first.alpha, premul, l.vfxList.lastOrNull(), l.timeSec)
+        drawWithUniforms(u, vbuf, GLES20.GL_TEXTURE_2D, srcTexId, identityMat, firstTintLayer, first.mvp, first.alpha, premul, l.vfxList.lastOrNull(), l.timeSec, first.uvRectX, first.uvRectY, first.uvRectW, first.uvRectH)
         for (i in (firstIdx + 1) until particles.size) {
             val p = particles[i]
             if (p.alpha <= 0.002f) continue
@@ -782,9 +787,15 @@ class DirectGlExportEngine(
             } else {
                 GLES20.glUniform4f(u.uColorTint, 1f, 1f, 1f, 0f)
             }
+            if (u.uUvRect >= 0) {
+                GLES20.glUniform4f(u.uUvRect, p.uvRectX, p.uvRectY, p.uvRectW, p.uvRectH)
+            }
             GLES20.glUniformMatrix4fv(u.uMvp, 1, false, p.mvp, 0)
             GLES20.glUniform1f(u.uAlpha, p.alpha)
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        }
+        if (u.uUvRect >= 0) {
+            GLES20.glUniform4f(u.uUvRect, 0f, 0f, 1f, 1f)
         }
         GLES20.glUniform4f(u.uColorTint, 1f, 1f, 1f, 0f)
     }
@@ -866,6 +877,7 @@ class DirectGlExportEngine(
         GLES20.glVertexAttribPointer(u.aPos, 2, GLES20.GL_FLOAT, false, 16, vbuf)
         if (u.aUv >= 0) { vbuf.position(2); GLES20.glEnableVertexAttribArray(u.aUv); GLES20.glVertexAttribPointer(u.aUv, 2, GLES20.GL_FLOAT, false, 16, vbuf) }
         GLES20.glUniformMatrix4fv(u.uMvp, 1, false, mvp, 0)
+        if (u.uUvRect >= 0) GLES20.glUniform4f(u.uUvRect, 0f, 0f, 1f, 1f)
         GLES20.glUniformMatrix4fv(u.uTexMatrix, 1, false, texMat, 0)
         GLES20.glUniform1f(u.uBgGradOn, 0f); GLES20.glUniform1f(u.uAlpha, 1f); GLES20.glUniform1f(u.uPremul, 0f)
         GLES20.glUniform1f(u.uColorAdjOn, 0f); GLES20.glUniform1f(u.uHslOn, 0f)
@@ -884,7 +896,8 @@ class DirectGlExportEngine(
     private fun drawWithUniforms(
         u: DirectUniforms, vbuf: FloatBuffer, texTarget: Int, texId: Int, texMat: FloatArray,
         l: LayerSpec, mvpOverride: FloatArray?, alphaOverride: Float?, premul: Float,
-        vfxOverride: VfxPass?, timeSecOverride: Float?
+        vfxOverride: VfxPass?, timeSecOverride: Float?,
+        uvRectX: Float = 0f, uvRectY: Float = 0f, uvRectW: Float = 1f, uvRectH: Float = 1f
     ) {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(texTarget, texId)
@@ -896,6 +909,7 @@ class DirectGlExportEngine(
         if (u.aUv >= 0) { vbuf.position(2); GLES20.glEnableVertexAttribArray(u.aUv); GLES20.glVertexAttribPointer(u.aUv, 2, GLES20.GL_FLOAT, false, 16, vbuf) }
 
         GLES20.glUniformMatrix4fv(u.uMvp, 1, false, mvpOverride ?: l.mvp, 0)
+        if (u.uUvRect >= 0) GLES20.glUniform4f(u.uUvRect, uvRectX, uvRectY, uvRectW, uvRectH)
         GLES20.glUniformMatrix4fv(u.uTexMatrix, 1, false, texMat, 0)
         GLES20.glUniform1f(u.uBgGradOn, 0f)
         GLES20.glUniform1f(u.uAlpha, alphaOverride ?: l.alpha)
@@ -1051,6 +1065,8 @@ class DirectGlExportEngine(
                     if (ma.length() != 16) continue
                     val ta = po.optJSONArray("tint")
                     val hasPartTint = ta != null && ta.length() >= 3
+                    val uva = po.optJSONArray("uvRect")
+                    val hasUv = uva != null && uva.length() >= 4
                     add(
                         SubPass(
                             mvp = FloatArray(16) { k -> ma.optDouble(k, 0.0).toFloat() },
@@ -1061,7 +1077,11 @@ class DirectGlExportEngine(
                             tintR = if (hasPartTint) ta!!.optDouble(0, 1.0).toFloat() else 1f,
                             tintG = if (hasPartTint) ta!!.optDouble(1, 1.0).toFloat() else 1f,
                             tintB = if (hasPartTint) ta!!.optDouble(2, 1.0).toFloat() else 1f,
-                            tintA = if (hasPartTint) 0.90f else 0f
+                            tintA = if (hasPartTint) ta!!.optDouble(3, 0.90).toFloat() else 0f,
+                            uvRectX = if (hasUv) uva!!.optDouble(0, 0.0).toFloat() else 0f,
+                            uvRectY = if (hasUv) uva!!.optDouble(1, 0.0).toFloat() else 0f,
+                            uvRectW = if (hasUv) uva!!.optDouble(2, 1.0).toFloat().coerceAtLeast(0.01f) else 1f,
+                            uvRectH = if (hasUv) uva!!.optDouble(3, 1.0).toFloat().coerceAtLeast(0.01f) else 1f
                         )
                     )
                 }
@@ -1108,10 +1128,11 @@ class DirectGlExportEngine(
             attribute vec2 aPos;
             attribute vec2 aUv;
             uniform mat4 uMvp;
+            uniform vec4 uUvRect;
             varying vec2 vLayerUv;
             void main() {
                 gl_Position = uMvp * vec4(aPos, 0.0, 1.0);
-                vLayerUv = vec2(aPos.x + 0.5, 0.5 - aPos.y);
+                vLayerUv = vec2(aPos.x + 0.5, 0.5 - aPos.y) * uUvRect.zw + uUvRect.xy;
             }
         """.trimIndent()
         val extHeader = if (isOes) "#extension GL_OES_EGL_image_external : require\n" else ""

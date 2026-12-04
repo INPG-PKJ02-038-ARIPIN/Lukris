@@ -504,4 +504,38 @@ class ExampleUnitTest {
       tmpDir.deleteRecursively()
     }
   }
+
+  @Test
+  fun nativePlaybackHelpers_decodesPackedParticleBatches() {
+    val floats = FloatArray(NativePlaybackHelpers.PARTICLE_STRIDE * 2)
+    // Particle 0: identity MVP, alpha 0.75, no tint, Q1 uvRect (0.5, 0.0, 0.5, 0.5)
+    floats[0] = 1f; floats[5] = 1f; floats[10] = 1f; floats[15] = 1f
+    floats[16] = 0.75f
+    floats[17] = 0f
+    floats[22] = 0.5f; floats[23] = 0f; floats[24] = 0.5f; floats[25] = 0.5f
+
+    // Particle 1: custom tint (0.78, 0.90, 1.0, 0.35), Q3 uvRect (0.5, 0.5, 0.5, 0.5)
+    val base = NativePlaybackHelpers.PARTICLE_STRIDE
+    floats[base + 0] = 2f; floats[base + 5] = 2f; floats[base + 10] = 1f; floats[base + 15] = 1f
+    floats[base + 16] = 0.42f
+    floats[base + 17] = 1f
+    floats[base + 18] = 0.78f; floats[base + 19] = 0.90f; floats[base + 20] = 1.0f; floats[base + 21] = 0.35f
+    floats[base + 22] = 0.5f; floats[base + 23] = 0.5f; floats[base + 24] = 0.5f; floats[base + 25] = 0.5f
+
+    val decoded = NativePlaybackHelpers.decodePackedParticlesFromFloats(floats, 0, 2)
+    assertNotNull(decoded)
+    assertEquals(2, decoded!!.size)
+    assertEquals(0.75f, decoded[0].alpha, 1e-4f)
+    assertFalse(decoded[0].hasTint)
+    assertEquals(0.5f, decoded[0].uvRectX, 1e-4f)
+    assertEquals(0.5f, decoded[0].uvRectW, 1e-4f)
+
+    assertEquals(0.42f, decoded[1].alpha, 1e-4f)
+    assertTrue(decoded[1].hasTint)
+    assertEquals(0.78f, decoded[1].tintR, 1e-4f)
+    assertEquals(0.35f, decoded[1].tintA, 1e-4f)
+    assertEquals(0.5f, decoded[1].uvRectY, 1e-4f)
+
+    assertNull(NativePlaybackHelpers.decodePackedParticlesFromFloats(floats, NativePlaybackHelpers.PARTICLE_STRIDE, 2))
+  }
 }

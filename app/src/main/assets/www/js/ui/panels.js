@@ -9784,7 +9784,7 @@ export class PanelsUI {
           ${this._sliderHeadHtml({
             labelHtml: `Luas Area 3D <span id="lblEnvSpread" class="text-info">${envSpreadVal}%</span>`,
             infoTitle: 'Luas Area 3D',
-            infoText: 'Mengatur jangkauan sebaran ruang X, Y, dan kedalaman Z partikel environment.'
+            infoText: 'Mengatur jangkauan ruang X, Y, dan Z partikel secara berkesinambungan sambil menjaga kepadatan tetap seragam.'
           })}
           <input id="rngEnvSpread" type="range" class="form-range" min="30" max="300" step="5" value="${envSpreadVal}" aria-label="Luas Area 3D" />
         </div>
@@ -9792,7 +9792,7 @@ export class PanelsUI {
           ${this._sliderHeadHtml({
             labelHtml: `Kerapatan <span id="lblEnvDensity" class="text-info">${envDensityVal}%</span>`,
             infoTitle: 'Kerapatan Partikel',
-            infoText: 'Mengatur tingkat kerapatan penyebaran partikel environment secara merata di seluruh ruang 3D.'
+            infoText: 'Menambah atau mengurangi kerapatan partikel secara halus di dalam Luas Area 3D tanpa mempersempit jangkauannya.'
           })}
           <input id="rngEnvDensity" type="range" class="form-range" min="25" max="300" step="5" value="${envDensityVal}" aria-label="Kerapatan" />
         </div>

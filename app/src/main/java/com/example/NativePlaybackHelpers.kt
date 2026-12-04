@@ -236,6 +236,21 @@ object NativePlaybackHelpers {
     }
 
     const val BAKED_STRIDE = 26
+    const val PARTICLE_STRIDE = 26
+
+    data class PackedParticleSample(
+        val mvp: FloatArray,
+        val alpha: Float,
+        val hasTint: Boolean,
+        val tintR: Float,
+        val tintG: Float,
+        val tintB: Float,
+        val tintA: Float,
+        val uvRectX: Float,
+        val uvRectY: Float,
+        val uvRectW: Float,
+        val uvRectH: Float
+    )
 
     data class BakedLayerHeader(
         val id: String,
@@ -292,6 +307,45 @@ object NativePlaybackHelpers {
                 ((bytes[bi + 3].toInt() and 0xFF) shl 24)
             out[i] = Float.fromBits(bits)
             bi += 4
+        }
+        return out
+    }
+
+    /**
+     * Decodes a packed particle batch slice from IEEE 754 float32 buffer using [PARTICLE_STRIDE]:
+     * [0..15]=mvp, [16]=alpha, [17]=hasTint(>0.5), [18..21]=tintRGBA, [22..25]=uvRectXYWH.
+     */
+    fun decodePackedParticlesFromFloats(
+        floats: FloatArray,
+        offsetFloats: Int,
+        count: Int
+    ): List<PackedParticleSample>? {
+        if (count < 0 || offsetFloats < 0) return null
+        val needed = offsetFloats + count * PARTICLE_STRIDE
+        if (needed > floats.size) return null
+        val out = ArrayList<PackedParticleSample>(count)
+        for (i in 0 until count) {
+            val base = offsetFloats + i * PARTICLE_STRIDE
+            val mvp = FloatArray(16) { k -> floats[base + k] }
+            val alpha = floats[base + 16].coerceIn(0f, 1f)
+            val hasTint = floats[base + 17] > 0.5f
+            val uvW = floats[base + 24]
+            val uvH = floats[base + 25]
+            out.add(
+                PackedParticleSample(
+                    mvp = mvp,
+                    alpha = alpha,
+                    hasTint = hasTint,
+                    tintR = floats[base + 18],
+                    tintG = floats[base + 19],
+                    tintB = floats[base + 20],
+                    tintA = floats[base + 21],
+                    uvRectX = floats[base + 22],
+                    uvRectY = floats[base + 23],
+                    uvRectW = if (uvW > 0.001f) uvW else 1f,
+                    uvRectH = if (uvH > 0.001f) uvH else 1f
+                )
+            )
         }
         return out
     }

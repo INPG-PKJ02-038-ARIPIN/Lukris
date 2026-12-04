@@ -1834,6 +1834,36 @@ class MainActivity : ComponentActivity() {
         }
 
         @JavascriptInterface
+        fun updateNativeParticleFrame(
+            playing: Boolean,
+            packedTimes: String,
+            batchHeaderJson: String,
+            packedFloatsBase64: String
+        ): Boolean {
+            return nativeGpuPreview?.updateParticleBatchesAndTimes(
+                playing,
+                packedTimes,
+                batchHeaderJson,
+                packedFloatsBase64
+            ) ?: false
+        }
+
+        @JavascriptInterface
+        fun updateNativeParticleFrame(
+            playing: Boolean,
+            packedTimes: String,
+            batchHeaderJson: String,
+            packedFloatsBase64: String
+        ): Boolean {
+            return nativeGpuPreview?.updateParticleBatchesAndTimes(
+                playing,
+                packedTimes,
+                batchHeaderJson,
+                packedFloatsBase64
+            ) ?: false
+        }
+
+        @JavascriptInterface
         fun setNativeBakedPlaybackChunk(headerJson: String, packedBase64: String): Boolean {
             return nativeGpuPreview?.setBakedPlaybackChunk(headerJson, packedBase64) ?: false
         }

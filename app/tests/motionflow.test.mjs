@@ -7390,6 +7390,194 @@ test('Microsoft Word 4-button text alignment (left/center/right/justify) UI and 
   assert.equal(lastChar.x + 10, 230, 'Last glyph right edge must align flush with justifyW');
 });
 
+test('Environment 3D continuous density/spread, zero-pop smoothstep boundaries, 2x2 snow atlas, and native particle delta', () => {
+  const proj = createEmptyProject('SnowEnvQualityTest', { width: 1080, height: 1920, fps: 30, durationSec: 10 });
+  const snow = TimelineEngine.createEnvironmentLayer(proj, 'snow', 0);
+  snow.envProps.count = 60;
+  snow.envProps.density = 1.0;
+  TimelineEngine.addLayer(proj, snow);
+
+  // 1) Raising Kerapatan scales active population continuously without shrinking spatial bounds or teleporting existing particles
+  const pBase = TimelineEngine.evaluateEnvironmentParticles(snow, 0.25, 1080, 1920);
+  const snowDense = structuredClone(snow);
+  snowDense.envProps.density = 2.0;
+  const pDense = TimelineEngine.evaluateEnvironmentParticles(snowDense, 0.25, 1080, 1920);
+  assert.equal(pDense.length, pBase.length * 2, 'Raising Kerapatan 2x doubles active particle count instead of compressing box');
+  assert.equal(pDense[0].x, pBase[0].x, 'Existing particle 0 X coordinate must not teleport when density rises');
+  assert.equal(pDense[0].z, pBase[0].z, 'Existing particle 0 Z coordinate must not teleport when density rises');
+
+  // Expanding Luas Area 3D expands spatial span AND grows active particle count proportionally to maintain uniform density
+  const snowWide = structuredClone(snow);
+  snowWide.envProps.spreadX *= 2;
+  snowWide.envProps.spreadY *= 2;
+  snowWide.envProps.spreadZ *= 2;
+  const pWide = TimelineEngine.evaluateEnvironmentParticles(snowWide, 0.25, 1080, 1920);
+  assert.ok(pWide.length > pBase.length * 2, 'Expanding 3D world volume expands active particle population continuously');
+  const maxAbsXBase = Math.max(...pBase.map((pt) => Math.abs(pt.x)));
+  const maxAbsXWide = Math.max(...pWide.map((pt) => Math.abs(pt.x)));
+  assert.ok(maxAbsXWide > maxAbsXBase * 1.5, 'Spatial distribution expands across enlarged 3D area');
+
+  // 2) Zero-pop cubic smoothstep fades near-boundary particles down below legacy 0.18 floor cleanly
+  const snowEdge = structuredClone(snow);
+  snowEdge.envProps.count = 180;
+  snowEdge.envProps.speed = 240;
+  const pEdge = TimelineEngine.evaluateEnvironmentParticles(snowEdge, 1.4, 1080, 1920);
+  const edgeFadeMins = pEdge.map((pt) => pt.alpha).filter((a) => a > 0 && a < 0.16);
+  assert.ok(edgeFadeMins.length > 0, 'Wrap-boundary particles smoothly decay below legacy 0.18 floor to prevent popping');
+
+  // 3) 2x2 volumetric snow atlas & _buildEnvParticleMvps emit all 4 uvRect quadrants and foreshortening
+  const mkCtx2d = () => ({
+    clearRect() {}, save() {}, restore() {}, translate() {}, rotate() {}, scale() {},
+    beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, arc() {}, fill() {}, stroke() {},
+    fillRect() {}, strokeRect() {}, clip() {}, roundRect() {},
+    createRadialGradient: () => ({ addColorStop() {} }),
+    createLinearGradient: () => ({ addColorStop() {} })
+  });
+  const mkCanvas = (w = 256, h = 256) => ({
+    width: w,
+    height: h,
+    style: {},
+    getContext: () => mkCtx2d(),
+    getBoundingClientRect: () => ({ width: 540, height: 960 })
+  });
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.document = { createElement: () => mkCanvas(256, 256) };
+    const r = new RendererEngine(mkCanvas(540, 960), mkCanvas(540, 960));
+    const sprite = r.getEnvironmentSpriteCanvas(snow.envProps);
+    assert.ok(sprite && sprite.width === 256 && sprite.height === 256, 'Snow uses 256x256 2x2 padded atlas');
+
+    // Camera enabled (3D) + Scene View smoothstep near-plane fade
+    proj.camera.enabled = true;
+    const { viewMat, projMat, camDist, nearPlane } = r.computeCameraMatrices(proj, 10, false, true);
+    const mvps = r._buildEnvParticleMvps(
+      snow, 10, 30, proj, viewMat, projMat, false, null, snow.transform,
+      { dx: 0, dy: 0, rotDelta: 0, scaleMul: 1 },
+      { isSceneView: true, camDist, nearPlane }
+    );
+    const uvCells = new Set(mvps.map((m) => (m.uvRect ? `${m.uvRect[0]},${m.uvRect[1]}` : 'none')));
+    assert.equal(uvCells.size, 4, 'All 4 snow atlas quadrants are emitted');
+
+    // Native Scene + Hybrid Static Binary Particle Delta path after 3D -> 2D exit
+    r.setViewport3DState({ enabled: false, viewMode: 'camera', axisLock: 'free', tool: 'move', sceneCam: null });
+    proj.camera.enabled = false;
+    const uploaded = new Map([[`${snow.id}__env`, `snow_${snow.envProps.color || ''}_${snow.envProps.color2 || ''}_0_v2`]]);
+    const sceneRes = r.buildNativeGpuScene(proj, 0, new Map(), true, true, true, {
+      fullNative: true,
+      uploadedTokens: uploaded
+    });
+    assert.ok(sceneRes.fullNative && sceneRes.scenePayload.layers.length === 1);
+    assert.ok(r.isNativeStaticSceneActive() && r._nativeStaticScene?.hasEnv === true, 'Environment layer enables binary particle delta mode');
+    assert.equal(r.buildNativeTimeDelta(proj, 1, new Map(), true, true), null, 'Time-only delta is bypassed when env particle delta is needed');
+    const pDelta = r.buildNativeParticleTimeDelta(proj, 1, new Map(), true, true);
+    assert.ok(pDelta && pDelta.batchHeaderJson && pDelta.packedFloatsBase64.length > 16, 'Builds packed binary particle delta payload');
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  // 4) Native VSync deadlock guard & startup clock anchor wiring checks
+  const nativePreviewKt = fs.readFileSync('app/src/main/java/com/example/NativeGpuPreviewView.kt', 'utf8');
+  const mainKt = fs.readFileSync('app/src/main/java/com/example/MainActivity.kt', 'utf8');
+  const appJs = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
+  assert.ok(nativePreviewKt.includes('vsyncScheduledUptimeMs') && nativePreviewKt.includes('updateParticleBatchesAndTimes'));
+  assert.ok(mainKt.includes('fun updateNativeParticleFrame'));
+  assert.ok(appJs.includes('updateNativeParticleFrame') && appJs.includes('const readyMs = performance.now();'));
+});
+
+test('Environment 3D continuous density/spread, zero-pop smoothstep boundaries, 2x2 snow atlas, and native particle delta', () => {
+  const proj = createEmptyProject('SnowEnvQualityTest', { width: 1080, height: 1920, fps: 30, durationSec: 10 });
+  const snow = TimelineEngine.createEnvironmentLayer(proj, 'snow', 0);
+  snow.envProps.count = 60;
+  snow.envProps.density = 1.0;
+  TimelineEngine.addLayer(proj, snow);
+
+  // 1) Raising Kerapatan scales active population continuously without shrinking spatial bounds or teleporting existing particles
+  const pBase = TimelineEngine.evaluateEnvironmentParticles(snow, 0.25, 1080, 1920);
+  const snowDense = structuredClone(snow);
+  snowDense.envProps.density = 2.0;
+  const pDense = TimelineEngine.evaluateEnvironmentParticles(snowDense, 0.25, 1080, 1920);
+  assert.equal(pDense.length, pBase.length * 2, 'Raising Kerapatan 2x doubles active particle count instead of compressing box');
+  assert.equal(pDense[0].x, pBase[0].x, 'Existing particle 0 X coordinate must not teleport when density rises');
+  assert.equal(pDense[0].z, pBase[0].z, 'Existing particle 0 Z coordinate must not teleport when density rises');
+
+  // Expanding Luas Area 3D expands spatial span AND grows active particle count proportionally to maintain uniform density
+  const snowWide = structuredClone(snow);
+  snowWide.envProps.spreadX *= 2;
+  snowWide.envProps.spreadY *= 2;
+  snowWide.envProps.spreadZ *= 2;
+  const pWide = TimelineEngine.evaluateEnvironmentParticles(snowWide, 0.25, 1080, 1920);
+  assert.ok(pWide.length > pBase.length * 2, 'Expanding 3D world volume expands active particle population continuously');
+  const maxAbsXBase = Math.max(...pBase.map((pt) => Math.abs(pt.x)));
+  const maxAbsXWide = Math.max(...pWide.map((pt) => Math.abs(pt.x)));
+  assert.ok(maxAbsXWide > maxAbsXBase * 1.5, 'Spatial distribution expands across enlarged 3D area');
+
+  // 2) Zero-pop cubic smoothstep fades near-boundary particles down below legacy 0.18 floor cleanly
+  const snowEdge = structuredClone(snow);
+  snowEdge.envProps.count = 180;
+  snowEdge.envProps.speed = 240;
+  const pEdge = TimelineEngine.evaluateEnvironmentParticles(snowEdge, 1.4, 1080, 1920);
+  const edgeFadeMins = pEdge.map((pt) => pt.alpha).filter((a) => a > 0 && a < 0.16);
+  assert.ok(edgeFadeMins.length > 0, 'Wrap-boundary particles smoothly decay below legacy 0.18 floor to prevent popping');
+
+  // 3) 2x2 volumetric snow atlas & _buildEnvParticleMvps emit all 4 uvRect quadrants and foreshortening
+  const mkCtx2d = () => ({
+    clearRect() {}, save() {}, restore() {}, translate() {}, rotate() {}, scale() {},
+    beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, arc() {}, fill() {}, stroke() {},
+    fillRect() {}, strokeRect() {}, clip() {}, roundRect() {},
+    createRadialGradient: () => ({ addColorStop() {} }),
+    createLinearGradient: () => ({ addColorStop() {} })
+  });
+  const mkCanvas = (w = 256, h = 256) => ({
+    width: w,
+    height: h,
+    style: {},
+    getContext: () => mkCtx2d(),
+    getBoundingClientRect: () => ({ width: 540, height: 960 })
+  });
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.document = { createElement: () => mkCanvas(256, 256) };
+    const r = new RendererEngine(mkCanvas(540, 960), mkCanvas(540, 960));
+    const sprite = r.getEnvironmentSpriteCanvas(snow.envProps);
+    assert.ok(sprite && sprite.width === 256 && sprite.height === 256, 'Snow uses 256x256 2x2 padded atlas');
+
+    // Camera enabled (3D) + Scene View smoothstep near-plane fade
+    proj.camera.enabled = true;
+    const { viewMat, projMat, camDist, nearPlane } = r.computeCameraMatrices(proj, 10, false, true);
+    const mvps = r._buildEnvParticleMvps(
+      snow, 10, 30, proj, viewMat, projMat, false, null, snow.transform,
+      { dx: 0, dy: 0, rotDelta: 0, scaleMul: 1 },
+      { isSceneView: true, camDist, nearPlane }
+    );
+    const uvCells = new Set(mvps.map((m) => (m.uvRect ? `${m.uvRect[0]},${m.uvRect[1]}` : 'none')));
+    assert.equal(uvCells.size, 4, 'All 4 snow atlas quadrants are emitted');
+
+    // Native Scene + Hybrid Static Binary Particle Delta path after 3D -> 2D exit
+    r.setViewport3DState({ enabled: false, viewMode: 'camera', axisLock: 'free', tool: 'move', sceneCam: null });
+    proj.camera.enabled = false;
+    const uploaded = new Map([[`${snow.id}__env`, `snow_${snow.envProps.color || ''}_${snow.envProps.color2 || ''}_0_v2`]]);
+    const sceneRes = r.buildNativeGpuScene(proj, 0, new Map(), true, true, true, {
+      fullNative: true,
+      uploadedTokens: uploaded
+    });
+    assert.ok(sceneRes.fullNative && sceneRes.scenePayload.layers.length === 1);
+    assert.ok(r.isNativeStaticSceneActive() && r._nativeStaticScene?.hasEnv === true, 'Environment layer enables binary particle delta mode');
+    assert.equal(r.buildNativeTimeDelta(proj, 1, new Map(), true, true), null, 'Time-only delta is bypassed when env particle delta is needed');
+    const pDelta = r.buildNativeParticleTimeDelta(proj, 1, new Map(), true, true);
+    assert.ok(pDelta && pDelta.batchHeaderJson && pDelta.packedFloatsBase64.length > 16, 'Builds packed binary particle delta payload');
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  // 4) Native VSync deadlock guard & startup clock anchor wiring checks
+  const nativePreviewKt = fs.readFileSync('app/src/main/java/com/example/NativeGpuPreviewView.kt', 'utf8');
+  const mainKt = fs.readFileSync('app/src/main/java/com/example/MainActivity.kt', 'utf8');
+  const appJs = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
+  assert.ok(nativePreviewKt.includes('vsyncScheduledUptimeMs') && nativePreviewKt.includes('updateParticleBatchesAndTimes'));
+  assert.ok(mainKt.includes('fun updateNativeParticleFrame'));
+  assert.ok(appJs.includes('updateNativeParticleFrame') && appJs.includes('const readyMs = performance.now();'));
+});
+
 
 
 

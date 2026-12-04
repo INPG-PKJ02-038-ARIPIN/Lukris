@@ -560,12 +560,13 @@ export const TimelineEngine = {
     const count = Math.max(1, Math.min(220, Math.round(Number(ep.count) || 64)));
     const seed = Math.round(Number(ep.seed) || 1337);
     const shapeHint = ep.shape || 'sphere';
-    const defaultSpread = computeDefaultEnvSpread(projW, projH, shapeHint === 'sun' || shapeHint === 'moon');
+    const isCelestial = shapeHint === 'sun' || shapeHint === 'moon';
+    const isCloud = shapeHint === 'cloud';
+    const defaultSpread = computeDefaultEnvSpread(projW, projH, isCelestial);
     const spreadX = Math.max(200, Number(ep.spreadX) || defaultSpread.spreadX);
     const spreadY = Math.max(200, Number(ep.spreadY) || defaultSpread.spreadY);
     const spreadZ = Math.max(200, Number(ep.spreadZ) || defaultSpread.spreadZ);
     const density = Math.max(0.25, Math.min(3.0, Number(ep.density) || 1.0));
-    const densityScale = 1 / Math.cbrt(density);
     const sizeMin = Math.max(3, Number(ep.sizeMin) || 12);
     const sizeMax = Math.max(sizeMin, Number(ep.sizeMax) || 44);
     const az = ((Number(ep.dirAzimuth) || 0) * Math.PI) / 180;
@@ -575,12 +576,10 @@ export const TimelineEngine = {
     const wind = Number(ep.wind) || 0;
     const turb = Math.max(0, Number(ep.turbulence) || 0);
     const baseOpacity = Math.max(0.05, Math.min(1, Number(ep.opacity) ?? 0.85));
-    const shape = ep.shape || 'sphere';
+    const shape = shapeHint;
     const motionMode = ep.motionMode === 'free' ? 'free' : 'directed';
     const colorMode = ep.randomColors === true ? 'random' : (ep.colorMode === 'random' ? 'random' : 'dual');
     const colorSeed = Math.round(Number(ep.colorSeed) || seed);
-    const isCelestial = shape === 'sun' || shape === 'moon';
-    const isCloud = shape === 'cloud';
     const isContinuousCelestial = isCelestial && speed < 45 && Math.abs(gravity) < 5 && Math.abs(wind) < 5;
 
     const dirX = Math.cos(el) * Math.sin(az);
@@ -595,31 +594,50 @@ export const TimelineEngine = {
       return (x >>> 0) / 4294967296;
     };
 
-    const effSpreadX = Math.max(140, spreadX * densityScale);
-    const effSpreadY = Math.max(140, (isCloud ? spreadY * 0.55 : spreadY) * densityScale);
-    const effSpreadZ = Math.max(140, spreadZ * densityScale);
-    const yCloudOffset = isCloud ? -(spreadY * 0.12) : 0;
-
-    let nx = 1;
-    let ny = 1;
-    let nz = 1;
-    if (!isCelestial) {
-      const vol = Math.max(1, effSpreadX * effSpreadY * effSpreadZ);
-      const cellTarget = Math.cbrt(vol / count);
-      nx = Math.max(1, Math.round(effSpreadX / cellTarget));
-      ny = Math.max(1, Math.round(effSpreadY / cellTarget));
-      nz = Math.max(1, Math.round(effSpreadZ / cellTarget));
-      while (nx * ny * nz < count) {
-        if (effSpreadX / nx >= effSpreadY / ny && effSpreadX / nx >= effSpreadZ / nz) nx++;
-        else if (effSpreadY / ny >= effSpreadZ / nz) ny++;
-        else nz++;
+    const halton = (index, base) => {
+      let f = 1;
+      let r = 0;
+      let k = index;
+      while (k > 0) {
+        f /= base;
+        r += f * (k % base);
+        k = Math.floor(k / base);
       }
-    }
-    const totalCells = nx * ny * nz;
+      return r;
+    };
+
+    const smoothstep01 = (v) => {
+      const c = Math.max(0, Math.min(1, v));
+      return c * c * (3 - 2 * c);
+    };
+
+    const wrapUnit = (u) => ((((u % 1) + 1) % 1) - 0.5);
     const wrapSigned = (v, span) => ((((v + span * 0.5) % span) + span) % span) - span * 0.5;
 
-    const particles = new Array(count);
-    for (let i = 0; i < count; i++) {
+    // Keep spatial bounds governed solely by Luas Area 3D (spreadX/Y/Z); never shrink box when density rises
+    const effSpreadX = Math.max(140, spreadX);
+    const effSpreadY = Math.max(140, isCloud ? spreadY * 0.55 : spreadY);
+    const effSpreadZ = Math.max(140, spreadZ);
+    const yCloudOffset = isCloud ? -(spreadY * 0.12) : 0;
+
+    const baseEffY = Math.max(140, isCloud ? defaultSpread.spreadY * 0.55 : defaultSpread.spreadY);
+    const baseVol = Math.max(1, defaultSpread.spreadX * baseEffY * defaultSpread.spreadZ);
+    const effVol = Math.max(1, effSpreadX * effSpreadY * effSpreadZ);
+    const volRatio = effVol / baseVol;
+
+    // Continuously scale active particle count with both Kerapatan (density) and Luas Area 3D volume
+    const targetFloatCount = isCelestial
+      ? count
+      : Math.max(1, Math.min(340, count * density * Math.pow(volRatio, 0.48)));
+    const actualCount = Math.max(1, Math.ceil(targetFloatCount));
+    const tailFrac = (!isCelestial && targetFloatCount > 1)
+      ? (targetFloatCount - Math.floor(targetFloatCount))
+      : 0;
+    const tailAlpha = tailFrac > 0.0001 ? tailFrac : 1;
+
+    const haltonShift = Math.abs(seed) % 37;
+    const particles = new Array(actualCount);
+    for (let i = 0; i < actualCount; i++) {
       let pDirX = dirX;
       let pDirY = dirY;
       let pDirZ = dirZ;
@@ -634,9 +652,18 @@ export const TimelineEngine = {
       const speedScale = 0.65 + hash01(seed, i, 6) * 0.7;
       const phaseW = hash01(seed, i, 7) * Math.PI * 2;
       const freeBoost = motionMode === 'free' ? 1.35 : 1.0;
-      const curlX = Math.sin(tNow * (motionMode === 'free' ? 1.65 : 2.1) + phaseW + i * 0.37) * turb * freeBoost;
-      const curlY = Math.cos(tNow * (motionMode === 'free' ? 1.35 : 1.7) + phaseW * 1.3 + i * 0.29) * (turb * 0.45 * freeBoost);
-      const curlZ = Math.sin(tNow * (motionMode === 'free' ? 1.25 : 1.5) + phaseW * 0.8 + i * 0.53) * turb * freeBoost;
+      const curlAmp = turb * freeBoost;
+      let curlX = 0;
+      let curlY = 0;
+      let curlZ = 0;
+      if (curlAmp > 0.001) {
+        curlX = (Math.sin(tNow * (motionMode === 'free' ? 1.65 : 2.1) + phaseW + i * 0.37) * 0.72 +
+          Math.cos(tNow * 3.15 + phaseW * 1.9 + i * 0.83) * 0.28) * curlAmp;
+        curlY = (Math.cos(tNow * (motionMode === 'free' ? 1.35 : 1.7) + phaseW * 1.3 + i * 0.29) * 0.72 +
+          Math.sin(tNow * 2.45 + phaseW * 2.1 + i * 0.61) * 0.28) * (curlAmp * 0.45);
+        curlZ = (Math.sin(tNow * (motionMode === 'free' ? 1.25 : 1.5) + phaseW * 0.8 + i * 0.53) * 0.72 +
+          Math.cos(tNow * 2.75 + phaseW * 1.4 + i * 0.47) * 0.28) * curlAmp;
+      }
 
       let px;
       let py;
@@ -665,20 +692,20 @@ export const TimelineEngine = {
         px = x0 + driftX + curlX;
         py = y0 + driftY + curlY;
         pz = z0 + driftZ + curlZ;
-        const fadeIn = isContinuousCelestial ? 1 : (u < 0.08 ? (u / 0.08) : 1);
-        const fadeOut = isContinuousCelestial ? 1 : (u > 0.90 ? ((1 - u) / 0.10) : 1);
+        const fadeIn = isContinuousCelestial ? 1 : smoothstep01(u / 0.12);
+        const fadeOut = isContinuousCelestial ? 1 : (1 - smoothstep01((u - 0.85) / 0.15));
         alpha = Math.max(0, Math.min(1, baseOpacity * fadeIn * fadeOut));
       } else {
-        const cellIdx = Math.floor(((i + 0.5) * totalCells) / count) % totalCells;
-        const ix = cellIdx % nx;
-        const iy = Math.floor(cellIdx / nx) % ny;
-        const iz = Math.floor(cellIdx / (nx * ny)) % nz;
-        const jx = (hash01(seed, i, 3) - 0.5) * 0.76;
-        const jy = (hash01(seed, i, 4) - 0.5) * 0.76;
-        const jz = (hash01(seed, i, 5) - 0.5) * 0.76;
-        const x0 = (((ix + 0.5 + jx) / nx) - 0.5) * effSpreadX;
-        const y0 = (((iy + 0.5 + jy) / ny) - 0.5) * effSpreadY;
-        const z0 = (((iz + 0.5 + jz) / nz) - 0.5) * effSpreadZ;
+        // Low-discrepancy 3D Halton sampling guarantees uniform fill & zero teleport when sliders move
+        const hx = halton(i + 1 + haltonShift, 2);
+        const hy = halton(i + 1 + haltonShift, 3);
+        const hz = halton(i + 1 + haltonShift, 5);
+        const jx = (hash01(seed, i, 3) - 0.5) * 0.28;
+        const jy = (hash01(seed, i, 4) - 0.5) * 0.28;
+        const jz = (hash01(seed, i, 5) - 0.5) * 0.28;
+        const x0 = wrapUnit(hx + jx) * effSpreadX;
+        const y0 = wrapUnit(hy + jy) * effSpreadY;
+        const z0 = wrapUnit(hz + jz) * effSpreadZ;
 
         vyNow = pDirY * speed * speedScale + gravity * 0.65;
         const vzNow = pDirZ * speed * speedScale;
@@ -694,16 +721,37 @@ export const TimelineEngine = {
         py = wrappedY + yCloudOffset;
         pz = wrapSigned(rawZ, effSpreadZ);
 
+        // Zero-pop cubic Hermite fade on all active wrap axes down to exact 0.0
+        const edgeDistX = effSpreadX * 0.5 - Math.abs(px);
         const edgeDistY = effSpreadY * 0.5 - Math.abs(wrappedY);
-        const edgeMargin = Math.max(18, effSpreadY * 0.08);
-        const edgeFade = Math.abs(vyNow) > 1 ? Math.min(1, Math.max(0.18, edgeDistY / edgeMargin)) : 1;
+        const edgeDistZ = effSpreadZ * 0.5 - Math.abs(pz);
+        const marginX = Math.max(24, effSpreadX * 0.16);
+        const marginY = Math.max(24, effSpreadY * 0.16);
+        const marginZ = Math.max(24, effSpreadZ * 0.18);
+        const fadeX = (Math.abs(vxNow) > 0.5 || curlAmp > 0.5) ? smoothstep01(edgeDistX / marginX) : 1;
+        const fadeY = (Math.abs(vyNow) > 0.5 || curlAmp > 0.5) ? smoothstep01(edgeDistY / marginY) : 1;
+        const fadeZ = (Math.abs(vzNow) > 0.5 || curlAmp > 0.5) ? smoothstep01(edgeDistZ / marginZ) : 1;
+        const edgeFade = fadeX * fadeY * fadeZ;
         const twinkle = shape === 'star' ? (0.55 + 0.45 * Math.sin(tNow * 5.2 + phaseW * 2)) : 1;
-        alpha = Math.max(0, Math.min(1, baseOpacity * edgeFade * twinkle));
+        const tailMul = (i === actualCount - 1) ? tailAlpha : 1;
+        alpha = Math.max(0, Math.min(1, baseOpacity * edgeFade * twinkle * tailMul));
       }
 
       const size = sizeMin + hash01(seed, i, 8) * (sizeMax - sizeMin);
       const colorMix = hash01(seed, i, 9) > 0.45;
-      const tiltAngle = shape === 'rain' ? Math.atan2(vyNow, vxNow || 0.001) - Math.PI / 2 : 0;
+      const isSnow = shape === 'snow';
+      const variantRoll = hash01(seed, i, 15);
+      const spriteCell = isSnow
+        ? (variantRoll < 0.45 ? 0 : variantRoll < 0.70 ? 1 : variantRoll < 0.90 ? 2 : 3)
+        : 0;
+      const tumblePitch = isSnow
+        ? (hash01(seed, i, 16) * Math.PI * 2 + tNow * (0.9 + hash01(seed, i, 17) * 1.4))
+        : 0;
+      const tiltAngle = shape === 'rain'
+        ? Math.atan2(vyNow, vxNow || 0.001) - Math.PI / 2
+        : (isSnow
+            ? (hash01(seed, i, 19) * Math.PI * 2 + Math.sin(tNow * 0.8 + phaseW) * 0.45 + tNow * (hash01(seed, i, 20) - 0.5) * 1.1)
+            : 0);
       let colorHex = null;
       let colorRgb = null;
       if (colorMode === 'random') {
@@ -723,6 +771,8 @@ export const TimelineEngine = {
         size,
         alpha,
         tiltAngle,
+        spriteCell,
+        tumblePitch,
         useAltColor: colorMix,
         colorHex,
         colorRgb

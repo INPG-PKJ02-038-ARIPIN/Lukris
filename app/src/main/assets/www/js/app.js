@@ -2275,6 +2275,86 @@ class MotionFlowApp {
         this.isNativeGpuPreviewActive &&
         this._nativeSceneOffloadActive &&
         this._nativeFullOffload &&
+        this.renderer._nativeStaticScene?.hasEnv &&
+        window.AndroidBridge?.updateNativeParticleFrame
+      ) {
+        const pDelta = this.renderer.buildNativeParticleTimeDelta?.(
+          activeProject,
+          activeFrame,
+          this.mediaMap,
+          true,
+          isFlat2DPreview
+        );
+        if (pDelta) {
+          let applied = false;
+          try {
+            applied = Boolean(
+              window.AndroidBridge.updateNativeParticleFrame(
+                true,
+                pDelta.packedTimes,
+                pDelta.batchHeaderJson,
+                pDelta.packedFloatsBase64
+              )
+            );
+          } catch {
+            applied = false;
+          }
+          if (applied) {
+            if (this.renderer._overlayWasDirty) {
+              this.renderer.drawOverlay(activeProject, activeFrame, this.selectedLayerId);
+            }
+            this._lastPlaybackRenderPerfMs = performance.now();
+            return;
+          }
+          this.renderer.invalidateNativeStaticScene?.();
+        }
+      }
+
+      if (
+        isNativePlaying &&
+        this.isNativeGpuPreviewActive &&
+        this._nativeSceneOffloadActive &&
+        this._nativeFullOffload &&
+        this.renderer._nativeStaticScene?.hasEnv &&
+        window.AndroidBridge?.updateNativeParticleFrame
+      ) {
+        const pDelta = this.renderer.buildNativeParticleTimeDelta?.(
+          activeProject,
+          activeFrame,
+          this.mediaMap,
+          true,
+          isFlat2DPreview
+        );
+        if (pDelta) {
+          let applied = false;
+          try {
+            applied = Boolean(
+              window.AndroidBridge.updateNativeParticleFrame(
+                true,
+                pDelta.packedTimes,
+                pDelta.batchHeaderJson,
+                pDelta.packedFloatsBase64
+              )
+            );
+          } catch {
+            applied = false;
+          }
+          if (applied) {
+            if (this.renderer._overlayWasDirty) {
+              this.renderer.drawOverlay(activeProject, activeFrame, this.selectedLayerId);
+            }
+            this._lastPlaybackRenderPerfMs = performance.now();
+            return;
+          }
+          this.renderer.invalidateNativeStaticScene?.();
+        }
+      }
+
+      if (
+        isNativePlaying &&
+        this.isNativeGpuPreviewActive &&
+        this._nativeSceneOffloadActive &&
+        this._nativeFullOffload &&
         window.AndroidBridge?.updateNativePreviewTimes
       ) {
         const delta = this.renderer.buildNativeTimeDelta?.(
@@ -2802,6 +2882,10 @@ class MotionFlowApp {
     } else if (dir < 0 && this.currentFrame <= 0) {
       this.currentFrame = maxPlayheadFrame;
     }
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
     this.isPlaying = true;
     try { window.AndroidBridge?.setPreviewPlaybackActive?.(true); } catch {}
     const token = ++this.playToken;
@@ -2809,7 +2893,7 @@ class MotionFlowApp {
     if (playIcon) playIcon.className = 'bi bi-pause-fill';
     const fvIconPlay = document.getElementById('iconFullviewPlayPause');
     if (fvIconPlay) fvIconPlay.className = 'bi bi-pause-fill';
-    const startPerfMs = performance.now();
+    let startPerfMs = performance.now();
     this.lastTickMs = startPerfMs;
     this._playAnchorPerfMs = startPerfMs;
     this._playAnchorFrame = this.currentFrame;
@@ -2829,6 +2913,12 @@ class MotionFlowApp {
     } catch (err) {
       console.warn('Playback startup render warning:', err);
     }
+    const readyMs = performance.now();
+    startPerfMs = readyMs;
+    this.lastTickMs = readyMs;
+    this._playAnchorPerfMs = readyMs;
+    this._playAnchorFrame = this.currentFrame;
+    lastHudUpdateMs = readyMs;
 
     const projectFps = Math.max(1, Number(this.project.fps) || 30);
     const playQuality = this._loadGlobalPerfSettings().previewQuality;
@@ -3659,6 +3749,8 @@ class MotionFlowApp {
     }
     this.renderer.setViewport3DState(this.viewport3D);
     this._lastNativeSceneJsonSent = '';
+    this._lastNativeViewportSig = '';
+    this.renderer?.invalidateNativeStaticScene?.();
     this.renderer?.invalidateNativeBakedChunk?.();
     this.syncViewport3DUI();
     this.updateTransportLabels();
@@ -3707,6 +3799,8 @@ class MotionFlowApp {
     }
     this.renderer.setViewport3DState(this.viewport3D);
     this._lastNativeSceneJsonSent = '';
+    this._lastNativeViewportSig = '';
+    this.renderer?.invalidateNativeStaticScene?.();
     this.renderer?.invalidateNativeBakedChunk?.();
     this.syncViewport3DUI();
     this.panels?.renderCameraPanel();

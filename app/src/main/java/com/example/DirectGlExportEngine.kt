@@ -93,6 +93,7 @@ class DirectGlExportEngine(
         val chromaG: Float,
         val chromaB: Float,
         val chromaSim: Float,
+        val chromaInt: Float,
         val chromaSmooth: Float,
         val chromaSpill: Float,
         val outlineW: Float,
@@ -173,6 +174,7 @@ class DirectGlExportEngine(
         val uChromaOn = GLES20.glGetUniformLocation(prog, "uChromaOn")
         val uChromaKey = GLES20.glGetUniformLocation(prog, "uChromaKey")
         val uChromaSim = GLES20.glGetUniformLocation(prog, "uChromaSim")
+        val uChromaInt = GLES20.glGetUniformLocation(prog, "uChromaInt")
         val uChromaSmooth = GLES20.glGetUniformLocation(prog, "uChromaSmooth")
         val uChromaSpill = GLES20.glGetUniformLocation(prog, "uChromaSpill")
         val uOutlineW = GLES20.glGetUniformLocation(prog, "uOutlineW")
@@ -885,7 +887,7 @@ class DirectGlExportEngine(
         GLES20.glUniform1f(u.uLutOn, 0f); GLES20.glUniform1f(u.uAiMaskOn, 0f)
         GLES20.glUniform1f(u.uBlur, 0f); GLES20.glUniform1f(u.uVignette, 0f); GLES20.glUniform1f(u.uGrain, 0f)
         GLES20.glUniform2f(u.uTexel, texelX, texelY)
-        GLES20.glUniform1f(u.uChromaOn, 0f); GLES20.glUniform1f(u.uOutlineW, 0f); GLES20.glUniform1f(u.uMaskType, 0f)
+        GLES20.glUniform1f(u.uChromaOn, 0f); GLES20.glUniform1f(u.uChromaInt, 1f); GLES20.glUniform1f(u.uOutlineW, 0f); GLES20.glUniform1f(u.uMaskType, 0f)
         GLES20.glUniform4f(u.uCropRect, 0f, 0f, 0f, 0f)
         GLES20.glUniform4f(u.uStab, 0f, 0f, 0f, 1f); GLES20.glUniform2f(u.uStabWarp, 0f, 0f); GLES20.glUniform1f(u.uStabMeshOn, 0f)
         GLES20.glUniform2f(u.uWipe, 0f, 1f); GLES20.glUniform4f(u.uColorTint, 1f, 1f, 1f, 0f)
@@ -953,7 +955,7 @@ class DirectGlExportEngine(
         GLES20.glUniform2f(u.uTexel, l.texelX, l.texelY)
 
         GLES20.glUniform1f(u.uChromaOn, l.chromaOn); GLES20.glUniform3f(u.uChromaKey, l.chromaR, l.chromaG, l.chromaB)
-        GLES20.glUniform1f(u.uChromaSim, l.chromaSim); GLES20.glUniform1f(u.uChromaSmooth, l.chromaSmooth); GLES20.glUniform1f(u.uChromaSpill, l.chromaSpill)
+        GLES20.glUniform1f(u.uChromaSim, l.chromaSim); GLES20.glUniform1f(u.uChromaInt, l.chromaInt); GLES20.glUniform1f(u.uChromaSmooth, l.chromaSmooth); GLES20.glUniform1f(u.uChromaSpill, l.chromaSpill)
         GLES20.glUniform1f(u.uOutlineW, l.outlineW); GLES20.glUniform3f(u.uOutlineCol, l.outlineR, l.outlineG, l.outlineB)
         GLES20.glUniform1f(u.uMaskType, l.maskType); GLES20.glUniform4f(u.uMaskRect, l.maskOffsetX, l.maskOffsetY, l.maskScaleX, l.maskScaleY)
         GLES20.glUniform1f(u.uMaskRot, l.maskRot); GLES20.glUniform1f(u.uMaskFeather, l.maskFeather); GLES20.glUniform1f(u.uMaskInvert, l.maskInvert)
@@ -1105,7 +1107,10 @@ class DirectGlExportEngine(
             grain = lo.optDouble("grain", 0.0).toFloat(), texelX = 1f / tw, texelY = 1f / th,
             chromaOn = if (lo.optBoolean("chromaOn", false)) 1f else 0f,
             chromaR = lo.optDouble("chromaR", 0.0).toFloat(), chromaG = lo.optDouble("chromaG", 1.0).toFloat(), chromaB = lo.optDouble("chromaB", 0.0).toFloat(),
-            chromaSim = lo.optDouble("chromaSim", 0.35).toFloat(), chromaSmooth = lo.optDouble("chromaSmooth", 0.12).toFloat(), chromaSpill = lo.optDouble("chromaSpill", 0.5).toFloat(),
+            chromaSim = lo.optDouble("chromaSim", 0.35).toFloat().coerceIn(0.01f, 0.95f),
+            chromaInt = lo.optDouble("chromaInt", 1.0).toFloat().coerceIn(0f, 1f),
+            chromaSmooth = lo.optDouble("chromaSmooth", 0.12).toFloat().coerceIn(0.005f, 0.50f),
+            chromaSpill = lo.optDouble("chromaSpill", 0.5).toFloat().coerceIn(0f, 1f),
             outlineW = lo.optDouble("outlineW", 0.0).toFloat(), outlineR = outRgb?.optDouble(0, 1.0)?.toFloat() ?: 1f, outlineG = outRgb?.optDouble(1, 1.0)?.toFloat() ?: 1f, outlineB = outRgb?.optDouble(2, 1.0)?.toFloat() ?: 1f,
             maskType = lo.optDouble("maskType", 0.0).toFloat(), maskOffsetX = lo.optDouble("maskOffsetX", 0.0).toFloat(), maskOffsetY = lo.optDouble("maskOffsetY", 0.0).toFloat(),
             maskScaleX = lo.optDouble("maskScaleX", 0.85).toFloat(), maskScaleY = lo.optDouble("maskScaleY", 0.85).toFloat(),
@@ -1172,6 +1177,7 @@ class DirectGlExportEngine(
             uniform float uChromaOn;
             uniform vec3 uChromaKey;
             uniform float uChromaSim;
+            uniform float uChromaInt;
             uniform float uChromaSmooth;
             uniform float uChromaSpill;
             uniform float uOutlineW;
@@ -1267,7 +1273,8 @@ class DirectGlExportEngine(
                 float kcb = -0.168736*uChromaKey.r - 0.331264*uChromaKey.g + 0.5*uChromaKey.b;
                 float kcr = 0.5*uChromaKey.r - 0.418688*uChromaKey.g - 0.081312*uChromaKey.b;
                 float dist = length(vec2(cb - kcb, cr - kcr)) + 0.15*abs(y - ky);
-                return col.a * smoothstep(uChromaSim, uChromaSim + max(0.005, uChromaSmooth), dist);
+                float rawMatte = smoothstep(uChromaSim, uChromaSim + max(0.005, uChromaSmooth), dist);
+                return col.a * mix(1.0, rawMatte, clamp(uChromaInt, 0.0, 1.0));
             }
             void main() {
                 if (uBgGradOn > 0.5) {
@@ -1344,8 +1351,21 @@ class DirectGlExportEngine(
                     c.rgb = mix(c.rgb, max(c.rgb*0.35, nn), vi);
                 }
                 if (uChromaOn > 0.5) {
-                    c.a = evalChromaAlpha(c);
-                    if (uChromaSpill > 0.005) {
+                    float centerM = evalChromaAlpha(c);
+                    if (uChromaSmooth > 0.04 && uChromaInt > 0.01) {
+                        vec2 eOff = uTexel * (0.75 + uChromaSmooth * 4.5);
+                        float nb = (
+                            evalChromaAlpha(sampleTex(uv + vec2(eOff.x, 0.0))) +
+                            evalChromaAlpha(sampleTex(uv - vec2(eOff.x, 0.0))) +
+                            evalChromaAlpha(sampleTex(uv + vec2(0.0, eOff.y))) +
+                            evalChromaAlpha(sampleTex(uv - vec2(0.0, eOff.y)))
+                        ) * 0.25;
+                        float edgeBand = 1.0 - abs(centerM * 2.0 - 1.0);
+                        float edgeWeight = clamp(edgeBand * (0.45 + smoothstep(0.04, 0.45, uChromaSmooth) * 0.55), 0.0, 0.85);
+                        centerM = mix(centerM, min(centerM, nb * 0.65 + centerM * 0.35), edgeWeight);
+                    }
+                    c.a = centerM;
+                    if (uChromaSpill > 0.005 && uChromaInt > 0.01) {
                         float y = 0.299*c.r + 0.587*c.g + 0.114*c.b;
                         float cb = -0.168736*c.r - 0.331264*c.g + 0.5*c.b; float cr = 0.5*c.r - 0.418688*c.g - 0.081312*c.b;
                         float kcb = -0.168736*uChromaKey.r - 0.331264*uChromaKey.g + 0.5*uChromaKey.b; float kcr = 0.5*uChromaKey.r - 0.418688*uChromaKey.g - 0.081312*uChromaKey.b;
@@ -1353,7 +1373,7 @@ class DirectGlExportEngine(
                         if (km > 0.0002) {
                             float pr = (cb*kcb + cr*kcr)/km;
                             if (pr > 0.0) {
-                                float sp = uChromaSpill * clamp(1.15 - c.a, 0.12, 1.0);
+                                float sp = clamp(uChromaSpill * clamp(1.20 - c.a, 0.22, 1.0) * clamp(uChromaInt, 0.35, 1.0), 0.0, 1.15);
                                 float ncb = cb - kcb*pr*sp; float ncr = cr - kcr*pr*sp;
                                 c.rgb = clamp(vec3(y + 1.402*ncr, y - 0.344136*ncb - 0.714136*ncr, y + 1.772*ncb), 0.0, 1.0);
                             }

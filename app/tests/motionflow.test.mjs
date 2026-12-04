@@ -7786,3 +7786,87 @@ test('GSAP Beat Sync, Multi-Unit Text (word/line/wave), Multi-Stage Sequences, a
   assert.ok(appJs.includes('animateUiSheetOpen') && appJs.includes('animateUiToolbarSwap') && appJs.includes('animateUiModalShow') && appJs.includes('animateUiToast'));
 });
 
+test('GPU Native GLES Chroma Key supports Tolerance, Intensity, Edge Softness, Spill Suppression, un-keyed Eyedropper, and realtime uniform bridge', () => {
+  // 1) CPU/2D parity: Intensity blends matte (0 -> intact, 1 -> full key), Edge Softness feathers border, Spill Suppression cleans fringe
+  const cw = 6;
+  const ch = 6;
+  const makeGrid = () => {
+    const buf = new Uint8ClampedArray(cw * ch * 4);
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < cw; x++) {
+        const p = (y * cw + x) * 4;
+        if (x < 2) buf.set([0, 255, 0, 255], p);         // pure green background
+        else if (x === 2) buf.set([120, 200, 120, 255], p); // semi-opaque green fringe edge above sim=0.35
+        else buf.set([220, 45, 45, 255], p);              // foreground subject
+      }
+    }
+    return buf;
+  };
+
+  // Intensity = 0 -> preserves original background alpha completely
+  const zeroIntBuf = makeGrid();
+  applyChromaKeyToRgba(zeroIntBuf, cw, ch, [0, 255, 0], 0.35, 0.14, 0.75, 0.0);
+  assert.equal(zeroIntBuf[3], 255, 'Intensity = 0 keeps pure key pixel opaque');
+
+  // Intensity = 0.5 -> half suppression on key pixel
+  const halfIntBuf = makeGrid();
+  applyChromaKeyToRgba(halfIntBuf, cw, ch, [0, 255, 0], 0.35, 0.14, 0.75, 0.5);
+  assert.ok(halfIntBuf[3] >= 120 && halfIntBuf[3] <= 135, `Intensity = 0.5 halves matte alpha, got ${halfIntBuf[3]}`);
+
+  // Intensity = 1.0 + Edge Softness + Spill Suppression
+  const fullIntBuf = makeGrid();
+  applyChromaKeyToRgba(fullIntBuf, cw, ch, [0, 255, 0], 0.35, 0.28, 0.90, 1.0);
+  assert.equal(fullIntBuf[3], 0, 'Intensity = 1.0 removes exact key background completely');
+  const fgIdx = (2 * cw + 4) * 4;
+  assert.equal(fullIntBuf[fgIdx + 3], 255, 'Foreground subject stays fully opaque');
+  const fringeIdx = (2 * cw + 2) * 4;
+  assert.ok(fullIntBuf[fringeIdx + 3] > 0 && fullIntBuf[fringeIdx + 3] < 255, `Fringe edge has feathered partial alpha, got ${fullIntBuf[fringeIdx + 3]}`);
+  assert.ok(fullIntBuf[fringeIdx + 1] < 200, `Spill Suppression reduces fringe green channel, got ${fullIntBuf[fringeIdx + 1]}`);
+
+  // 2) TimelineEngine & buildNativeGpuScene propagate chromaIntensity cleanly
+  const proj = createEmptyProject('ChromaGlesProj', { width: 1080, height: 1920, fps: 30, durationSec: 4 });
+  const clip = TimelineEngine.createMediaLayer(proj, { id: 'vid_chroma', name: 'GS.mp4', type: 'video', width: 1080, height: 1920, durationMs: 4000 }, 0, { trackRole: 'main' });
+  assert.equal(clip.fx.chromaIntensity, 1.0);
+  clip.fx.removeBgMode = 'chroma';
+  clip.fx.chromaEnabled = true;
+  clip.fx.chromaColor = '#00D13B';
+  clip.fx.chromaSimilarity = 0.42;
+  clip.fx.chromaIntensity = 0.78;
+  clip.fx.chromaSmoothness = 0.22;
+  clip.fx.chromaSpill = 0.68;
+  TimelineEngine.addToMainTrack(proj, clip);
+
+  const makeMockCanvas = (w = 320, h = 568) => {
+    const c = { width: w, height: h, style: {}, getBoundingClientRect: () => ({ width: w, height: h }) };
+    c.getContext = (t) => (t === '2d' ? { canvas: c, save() {}, restore() {}, clearRect() {}, fillRect() {} } : null);
+    return c;
+  };
+  const renderer = new RendererEngine(makeMockCanvas(), makeMockCanvas());
+  const mediaMap = new Map([
+    ['vid_chroma', { id: 'vid_chroma', type: 'video', fileName: 'gs.mp4', width: 1080, height: 1920, durationMs: 4000 }]
+  ]);
+  const sceneRes = renderer.buildNativeGpuScene(proj, 15, mediaMap, false, true, true, { fullNative: true, uploadedTokens: new Map() });
+  const nativeLayer = sceneRes.scenePayload.layers[0];
+  assert.equal(nativeLayer.chromaOn, true);
+  assert.equal(nativeLayer.chromaSim, 0.42);
+  assert.equal(nativeLayer.chromaInt, 0.78);
+  assert.equal(nativeLayer.chromaSmooth, 0.22);
+  assert.equal(nativeLayer.chromaSpill, 0.68);
+
+  // 3) Verify Native GLES Preview, Export, AndroidBridge, WebGL Shader, and Editor UI contracts
+  const nativePreviewKt = fs.readFileSync('app/src/main/java/com/example/NativeGpuPreviewView.kt', 'utf8');
+  const exportKt = fs.readFileSync('app/src/main/java/com/example/DirectGlExportEngine.kt', 'utf8');
+  const mainActKt = fs.readFileSync('app/src/main/java/com/example/MainActivity.kt', 'utf8');
+  const rendererJs = fs.readFileSync('app/src/main/assets/www/js/engine/rendererEngine.js', 'utf8');
+  const panelsJs = fs.readFileSync('app/src/main/assets/www/js/ui/panels.js', 'utf8');
+  const appJs = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
+
+  assert.ok(nativePreviewKt.includes('uChromaInt') && nativePreviewKt.includes('fun updateChromaParams(') && nativePreviewKt.includes('sampleColorHexOnGlThread('));
+  assert.ok(exportKt.includes('uChromaInt') && exportKt.includes('chromaInt'));
+  assert.ok(mainActKt.includes('fun sampleNativePreviewLayerColor(') && mainActKt.includes('fun updateNativeChromaParams('));
+  assert.ok(rendererJs.includes('uChromaInt') && rendererJs.includes('sampleNativePreviewLayerColor'));
+  assert.ok(panelsJs.includes('buildChromaKeyCardHtml') && panelsJs.includes('fxChromaInt') && panelsJs.includes('Tolerance') && panelsJs.includes('Edge Softness') && panelsJs.includes('Spill Suppression'));
+  assert.ok(appJs.includes('pushRealtimeChromaUniforms') && appJs.includes('updateNativeChromaParams'));
+});
+
+

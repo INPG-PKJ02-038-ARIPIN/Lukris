@@ -1829,6 +1829,16 @@ class MainActivity : ComponentActivity() {
         }
 
         @JavascriptInterface
+        fun sampleNativePreviewLayerColor(normX: Float, normY: Float, layerId: String): String {
+            return nativeGpuPreview?.sampleColorHexAt(normX, normY, layerId) ?: ""
+        }
+
+        @JavascriptInterface
+        fun updateNativeChromaParams(layerId: String, chromaJson: String): Boolean {
+            return nativeGpuPreview?.updateChromaParams(layerId, chromaJson) ?: false
+        }
+
+        @JavascriptInterface
         fun updateNativePreviewTimes(playing: Boolean, packedTimes: String) {
             nativeGpuPreview?.updateLayerTimes(playing, packedTimes)
         }

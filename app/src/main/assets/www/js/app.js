@@ -7089,6 +7089,39 @@ class MotionFlowApp {
     this.panels.renderTrackerPanel({ force: true });
   }
 
+  pushRealtimeChromaUniforms(layer) {
+    if (!layer) return false;
+    const fx = this.panels?.ensureLayerFx ? this.panels.ensureLayerFx(layer) : (layer.fx || {});
+    const chromaOn = fx.removeBgMode !== 'auto' && fx.removeBgMode !== 'none' &&
+      (fx.removeBgMode === 'chroma' || Boolean(fx.chromaEnabled));
+    if (this.isNativeGpuPreviewActive && typeof window !== 'undefined' && window.AndroidBridge?.updateNativeChromaParams) {
+      const hex = String(fx.chromaColor || '#00FF00').replace('#', '').trim();
+      const fullHex = hex.length === 3 ? hex.split('').map((c) => c + c).join('') : hex;
+      const num = parseInt(fullHex, 16);
+      const r = Number.isFinite(num) ? ((num >> 16) & 255) / 255 : 0;
+      const g = Number.isFinite(num) ? ((num >> 8) & 255) / 255 : 1;
+      const b = Number.isFinite(num) ? (num & 255) / 255 : 0;
+      const payload = JSON.stringify({
+        chromaOn,
+        chromaR: r,
+        chromaG: g,
+        chromaB: b,
+        chromaSim: fx.chromaSimilarity ?? 0.35,
+        chromaInt: fx.chromaIntensity ?? 1.0,
+        chromaSmooth: fx.chromaSmoothness ?? 0.12,
+        chromaSpill: fx.chromaSpill ?? 0.5
+      });
+      try {
+        if (window.AndroidBridge.updateNativeChromaParams(layer.id, payload)) {
+          this._lastNativeSceneJsonSent = '';
+          return true;
+        }
+      } catch {}
+    }
+    this.renderPreview();
+    return false;
+  }
+
   startChromaColorPicker(layerId = null) {
     const layer = (layerId && this.project.layers.find((l) => l.id === layerId)) || this.getSelectedLayer();
     if (!layer || (layer.type !== 'video' && layer.type !== 'image')) {
@@ -7171,8 +7204,16 @@ class MotionFlowApp {
       fx.chromaColor = sample.hex;
       cp.sampledHex = sample.hex;
       this.syncChromaPickerHud();
+      if (this.pushRealtimeChromaUniforms(layer)) {
+        this.renderer.drawOverlay(this.project, this.currentFrame, this.selectedLayerId);
+      }
+      return;
     }
-    this.renderPreview();
+    if (this._nativeFullOffload) {
+      this.renderer.drawOverlay(this.project, this.currentFrame, this.selectedLayerId);
+    } else {
+      this.renderPreview();
+    }
   }
 
   pinNewTrackedTextToSceneX(srcLayer, trackId, textContent, offsetY = 0, offsetX = 0, surfaceMode = this.trackerState.surfaceMode || 'auto') {

@@ -1596,6 +1596,7 @@ export class RendererEngine {
         chromaG: keyRgb[1],
         chromaB: keyRgb[2],
         chromaSim: fx.chromaSimilarity ?? 0.35,
+        chromaInt: fx.chromaIntensity ?? 1.0,
         chromaSmooth: fx.chromaSmoothness ?? 0.12,
         chromaSpill: fx.chromaSpill ?? 0.5,
         outlineW: isAdjustment ? 0 : (Number(fx.outlineWidth) || 0),
@@ -3045,6 +3046,7 @@ export class RendererEngine {
       uniform float uChromaOn;
       uniform vec3 uChromaKey;
       uniform float uChromaSim;
+      uniform float uChromaInt;
       uniform float uChromaSmooth;
       uniform float uChromaSpill;
       uniform float uOutlineW;
@@ -3122,7 +3124,8 @@ export class RendererEngine {
         float kcb = -0.168736 * uChromaKey.r - 0.331264 * uChromaKey.g + 0.5 * uChromaKey.b;
         float kcr = 0.5 * uChromaKey.r - 0.418688 * uChromaKey.g - 0.081312 * uChromaKey.b;
         float dist = length(vec2(cb - kcb, cr - kcr)) + 0.15 * abs(y - ky);
-        return col.a * smoothstep(uChromaSim, uChromaSim + max(0.005, uChromaSmooth), dist);
+        float rawMatte = smoothstep(uChromaSim, uChromaSim + max(0.005, uChromaSmooth), dist);
+        return col.a * mix(1.0, rawMatte, clamp(uChromaInt, 0.0, 1.0));
       }
 
       void main() {
@@ -3271,8 +3274,21 @@ export class RendererEngine {
         }
 
         if (uChromaOn > 0.5) {
-          c.a = evalChromaAlpha(c);
-          if (uChromaSpill > 0.005) {
+          float centerM = evalChromaAlpha(c);
+          if (uChromaSmooth > 0.04 && uChromaInt > 0.01) {
+            vec2 eOff = uTexel * (0.75 + uChromaSmooth * 4.5);
+            float nb = (
+              evalChromaAlpha(texture2D(uTex, clamp(uv + vec2(eOff.x, 0.0), 0.0, 1.0))) +
+              evalChromaAlpha(texture2D(uTex, clamp(uv - vec2(eOff.x, 0.0), 0.0, 1.0))) +
+              evalChromaAlpha(texture2D(uTex, clamp(uv + vec2(0.0, eOff.y), 0.0, 1.0))) +
+              evalChromaAlpha(texture2D(uTex, clamp(uv - vec2(0.0, eOff.y), 0.0, 1.0)))
+            ) * 0.25;
+            float edgeBand = 1.0 - abs(centerM * 2.0 - 1.0);
+            float edgeWeight = clamp(edgeBand * (0.45 + smoothstep(0.04, 0.45, uChromaSmooth) * 0.55), 0.0, 0.85);
+            centerM = mix(centerM, min(centerM, nb * 0.65 + centerM * 0.35), edgeWeight);
+          }
+          c.a = centerM;
+          if (uChromaSpill > 0.005 && uChromaInt > 0.01) {
             float cy = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
             float ccb = -0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b;
             float ccr = 0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b;
@@ -3282,7 +3298,7 @@ export class RendererEngine {
             if (kMagSq > 0.0002) {
               float proj = (ccb * kcb + ccr * kcr) / kMagSq;
               if (proj > 0.0) {
-                float spillAmt = uChromaSpill * clamp(1.15 - c.a, 0.12, 1.0);
+                float spillAmt = clamp(uChromaSpill * clamp(1.20 - c.a, 0.22, 1.0) * clamp(uChromaInt, 0.35, 1.0), 0.0, 1.15);
                 float ncb = ccb - kcb * proj * spillAmt;
                 float ncr = ccr - kcr * proj * spillAmt;
                 c.r = clamp(cy + 1.402 * ncr, 0.0, 1.0);
@@ -3610,6 +3626,7 @@ export class RendererEngine {
       uChromaOn: gl.getUniformLocation(prog, 'uChromaOn'),
       uChromaKey: gl.getUniformLocation(prog, 'uChromaKey'),
       uChromaSim: gl.getUniformLocation(prog, 'uChromaSim'),
+      uChromaInt: gl.getUniformLocation(prog, 'uChromaInt'),
       uChromaSmooth: gl.getUniformLocation(prog, 'uChromaSmooth'),
       uChromaSpill: gl.getUniformLocation(prog, 'uChromaSpill'),
       uOutlineW: gl.getUniformLocation(prog, 'uOutlineW'),
@@ -6417,13 +6434,14 @@ export class RendererEngine {
     if (
       this.fullNativeOffload &&
       typeof window !== 'undefined' &&
-      window.AndroidBridge?.sampleNativePreviewColor
+      (window.AndroidBridge?.sampleNativePreviewLayerColor || window.AndroidBridge?.sampleNativePreviewColor)
     ) {
       try {
-        const nativeHex = window.AndroidBridge.sampleNativePreviewColor(
-          Math.max(0, Math.min(1, px / ow)),
-          Math.max(0, Math.min(1, py / oh))
-        );
+        const nx = Math.max(0, Math.min(1, px / ow));
+        const ny = Math.max(0, Math.min(1, py / oh));
+        const nativeHex = window.AndroidBridge.sampleNativePreviewLayerColor
+          ? window.AndroidBridge.sampleNativePreviewLayerColor(nx, ny, layerId || '')
+          : window.AndroidBridge.sampleNativePreviewColor(nx, ny);
         if (nativeHex && nativeHex.startsWith('#')) {
           const [r, g, b] = hexToRgb255(nativeHex);
           return { r, g, b, hex: nativeHex };
@@ -7052,6 +7070,7 @@ export class RendererEngine {
     gl.uniform1f(uVignette, 0);
     gl.uniform1f(uGrain, 0);
     gl.uniform1f(uChromaOn, 0);
+    if (compositor.uChromaInt) gl.uniform1f(compositor.uChromaInt, 1);
     gl.uniform1f(uOutlineW, 0);
     gl.uniform1f(uMaskType, 0);
     gl.uniform1f(uMaskRot, 0);
@@ -7126,7 +7145,7 @@ export class RendererEngine {
       uBright, uContrast, uSat, uTemp,
       uTint, uExposure, uHighlights, uShadows, uFade, uSharpen,
       uBlur, uVignette, uGrain, uTexel,
-      uChromaOn, uChromaKey, uChromaSim, uChromaSmooth, uChromaSpill,
+      uChromaOn, uChromaKey, uChromaSim, uChromaInt, uChromaSmooth, uChromaSpill,
       uOutlineW, uOutlineCol,
       uMaskType, uMaskRect, uMaskRot, uMaskFeather, uMaskInvert, uCropRect, uStab, uStabWarp, uVfx, uWipe, uHsl, uColorTint, zeroHsl
     } = compositor;
@@ -7627,6 +7646,7 @@ export class RendererEngine {
         gl.uniform1f(uChromaOn, chromaActive ? 1 : 0);
         gl.uniform3f(uChromaKey, keyRgb[0], keyRgb[1], keyRgb[2]);
         gl.uniform1f(uChromaSim, fx.chromaSimilarity ?? 0.35);
+        if (uChromaInt) gl.uniform1f(uChromaInt, fx.chromaIntensity ?? 1.0);
         gl.uniform1f(uChromaSmooth, fx.chromaSmoothness ?? 0.12);
         gl.uniform1f(uChromaSpill, fx.chromaSpill ?? 0.5);
         gl.uniform1f(uOutlineW, isAdjustment ? 0 : (Number(fx.outlineWidth) || 0));
@@ -8120,7 +8140,8 @@ export class RendererEngine {
               hexToRgb255(fx.chromaColor || '#00FF00'),
               fx.chromaSimilarity ?? 0.35,
               fx.chromaSmoothness ?? 0.12,
-              fx.chromaSpill ?? 0.5
+              fx.chromaSpill ?? 0.5,
+              fx.chromaIntensity ?? 1.0
             );
             cctx.putImageData(idata, 0, 0);
             baseEl = this._chroma2dCanvas;

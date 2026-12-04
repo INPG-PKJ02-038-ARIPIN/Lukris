@@ -123,6 +123,7 @@ class NativeGpuPreviewView(
         val chromaG: Float,
         val chromaB: Float,
         val chromaSim: Float,
+        val chromaInt: Float = 1f,
         val chromaSmooth: Float,
         val chromaSpill: Float,
         val outlineW: Float,
@@ -914,6 +915,11 @@ class NativeGpuPreviewView(
     private var sceneRboB = 0
     private var sceneFboW = 0
     private var sceneFboH = 0
+    private var sampleFbo = 0
+    private var sampleTex = 0
+    private val samplePixelBuf: ByteBuffer = ByteBuffer.allocateDirect(5 * 5 * 4).order(ByteOrder.nativeOrder())
+    private val samplePickMat = FloatArray(16)
+    private val sampleMvpMat = FloatArray(16)
 
     // Pre-allocated matrices & scratch buffers to eliminate per-frame GC churn
     private val identityMat = FloatArray(16).apply {
@@ -969,6 +975,7 @@ class NativeGpuPreviewView(
         val uChromaOn = GLES20.glGetUniformLocation(prog, "uChromaOn")
         val uChromaKey = GLES20.glGetUniformLocation(prog, "uChromaKey")
         val uChromaSim = GLES20.glGetUniformLocation(prog, "uChromaSim")
+        val uChromaInt = GLES20.glGetUniformLocation(prog, "uChromaInt")
         val uChromaSmooth = GLES20.glGetUniformLocation(prog, "uChromaSmooth")
         val uChromaSpill = GLES20.glGetUniformLocation(prog, "uChromaSpill")
         val uOutlineW = GLES20.glGetUniformLocation(prog, "uOutlineW")
@@ -1473,8 +1480,169 @@ class NativeGpuPreviewView(
         }
     }
 
-    fun sampleColorHexAt(normX: Float, normY: Float): String {
+    private fun ensureSampleFbo(): Boolean {
+        if (sampleFbo != 0 && sampleTex != 0) return true
+        val fboArr = IntArray(1)
+        val texArr = IntArray(1)
+        GLES20.glGenFramebuffers(1, fboArr, 0)
+        GLES20.glGenTextures(1, texArr, 0)
+        val fbo = fboArr[0]
+        val tex = texArr[0]
+        if (fbo == 0 || tex == 0) {
+            if (fbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+            if (tex != 0) GLES20.glDeleteTextures(1, intArrayOf(tex), 0)
+            return false
+        }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 5, 5, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, tex, 0)
+        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+            GLES20.glDeleteTextures(1, intArrayOf(tex), 0)
+            return false
+        }
+        sampleFbo = fbo
+        sampleTex = tex
+        return true
+    }
+
+    private fun sampleColorHexOnGlThread(normX: Float, normY: Float, targetLayerId: String): String {
+        val scene = currentScene ?: return ""
+        if (eglDisplay === EGL14.EGL_NO_DISPLAY || eglContext === EGL14.EGL_NO_CONTEXT || eglSurface === EGL14.EGL_NO_SURFACE) {
+            return ""
+        }
+        if (EGL14.eglGetCurrentContext() != eglContext || EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW) != eglSurface) {
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return ""
+        }
+        for (slot in oesPool) {
+            if (slot.boundMediaId != null && slot.framePendingUpdate.getAndSet(false)) {
+                slot.updateTexImageSafe()
+            }
+        }
+        if (!ensureSampleFbo()) return ""
+
+        val candidates = if (targetLayerId.isNotBlank()) {
+            val found = scene.layers.firstOrNull { it.id == targetLayerId && it.type != "adjustment" }
+                ?: scene.prePassLayers?.firstOrNull { it.id == targetLayerId && it.type != "adjustment" }
+            if (found != null) listOf(found) else emptyList()
+        } else {
+            scene.layers.filter { it.type == "video" || it.type == "image" }
+        }
+        if (candidates.isEmpty()) return ""
+
+        val nx = normX.coerceIn(0f, 1f)
+        val ny = normY.coerceIn(0f, 1f)
+        val ndcX = nx * 2f - 1f
+        val ndcY = 1f - ny * 2f
+        val sx = max(1, surfaceW) / 5f
+        val sy = max(1, surfaceH) / 5f
+        android.opengl.Matrix.setIdentityM(samplePickMat, 0)
+        android.opengl.Matrix.scaleM(samplePickMat, 0, sx, sy, 1f)
+        android.opengl.Matrix.translateM(samplePickMat, 0, -ndcX, -ndcY, 0f)
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, sampleFbo)
+        GLES20.glViewport(0, 0, 5, 5)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glClearColor(0f, 0f, 0f, 0f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        var drew = false
+        for (layer in candidates) {
+            android.opengl.Matrix.multiplyMM(sampleMvpMat, 0, samplePickMat, 0, layer.mvp, 0)
+            // Sample raw un-keyed pixel color (chromaOn=0, mask/outline/aiSeg bypassed)
+            val rawLayer = layer.copy(
+                alpha = 1f,
+                chromaOn = 0f,
+                chromaSpill = 0f,
+                outlineW = 0f,
+                maskType = 0f,
+                aiSegOn = false,
+                blur = 0f,
+                sharpen = 0f,
+                vignette = 0f,
+                grain = 0f
+            )
+            drawSingleLayer(
+                layer = rawLayer,
+                targetFbo = sampleFbo,
+                blendEnabled = candidates.size > 1,
+                overrideMvp = sampleMvpMat,
+                overrideAlpha = 1f,
+                targetW = 5,
+                targetH = 5,
+                useDepth = false,
+                depthWrite = false
+            )
+            drew = true
+        }
+        if (!drew) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            return ""
+        }
+
+        samplePixelBuf.rewind()
+        GLES20.glReadPixels(0, 0, 5, 5, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, samplePixelBuf)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+
+        samplePixelBuf.rewind()
+        var rSum = 0L
+        var gSum = 0L
+        var bSum = 0L
+        var count = 0
+        for (i in 0 until 25) {
+            val r = samplePixelBuf.get().toInt() and 0xFF
+            val g = samplePixelBuf.get().toInt() and 0xFF
+            val b = samplePixelBuf.get().toInt() and 0xFF
+            val a = samplePixelBuf.get().toInt() and 0xFF
+            if (a > 128) {
+                rSum += r
+                gSum += g
+                bSum += b
+                count++
+            }
+        }
+        if (count <= 0) return ""
+        return String.format(
+            "#%02X%02X%02X",
+            (rSum / count).toInt().coerceIn(0, 255),
+            (gSum / count).toInt().coerceIn(0, 255),
+            (bSum / count).toInt().coerceIn(0, 255)
+        )
+    }
+
+    fun sampleColorHexAt(normX: Float, normY: Float, targetLayerId: String = ""): String {
         if (!engineEnabled || !surfaceReady || width <= 0 || height <= 0) return ""
+        val h = renderHandler
+        if (h != null && currentScene != null) {
+            if (Looper.myLooper() == renderThread?.looper) {
+                val glHex = sampleColorHexOnGlThread(normX, normY, targetLayerId)
+                if (glHex.isNotEmpty() || targetLayerId.isNotBlank()) return glHex
+            } else {
+                val latch = CountDownLatch(1)
+                var glHex = ""
+                h.post {
+                    try {
+                        glHex = sampleColorHexOnGlThread(normX, normY, targetLayerId)
+                    } catch (_: Exception) {
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                try {
+                    latch.await(150, TimeUnit.MILLISECONDS)
+                } catch (_: Exception) {}
+                if (glHex.isNotEmpty() || targetLayerId.isNotBlank()) return glHex
+            }
+        }
         val bmp = captureBitmapSync() ?: return ""
         return try {
             val cx = (normX.coerceIn(0f, 1f) * (bmp.width - 1)).roundToInt()
@@ -1610,6 +1778,53 @@ class NativeGpuPreviewView(
         if (nonVideoChanged || !playing || (!anyVideoTargetSent && updatedLayers.isNotEmpty())) {
             sceneContentDirty.set(true)
             requestRenderOnGlThread()
+        }
+    }
+
+    fun updateChromaParams(layerId: String, chromaJson: String): Boolean {
+        if (!engineEnabled || layerId.isBlank() || chromaJson.isBlank()) return false
+        val scene = currentScene ?: return false
+        return try {
+            val co = JSONObject(chromaJson)
+            val cOn = if (co.optBoolean("chromaOn", false)) 1f else 0f
+            val cR = co.optDouble("chromaR", 0.0).toFloat().coerceIn(0f, 1f)
+            val cG = co.optDouble("chromaG", 1.0).toFloat().coerceIn(0f, 1f)
+            val cB = co.optDouble("chromaB", 0.0).toFloat().coerceIn(0f, 1f)
+            val cSim = co.optDouble("chromaSim", 0.35).toFloat().coerceIn(0.01f, 0.95f)
+            val cInt = co.optDouble("chromaInt", 1.0).toFloat().coerceIn(0f, 1f)
+            val cSmooth = co.optDouble("chromaSmooth", 0.12).toFloat().coerceIn(0.005f, 0.50f)
+            val cSpill = co.optDouble("chromaSpill", 0.5).toFloat().coerceIn(0f, 1f)
+
+            var patched = false
+            val patchList: (List<LayerRenderSpec>?) -> List<LayerRenderSpec>? = { src ->
+                src?.map { l ->
+                    if (l.id == layerId) {
+                        patched = true
+                        l.copy(
+                            chromaOn = cOn,
+                            chromaR = cR,
+                            chromaG = cG,
+                            chromaB = cB,
+                            chromaSim = cSim,
+                            chromaInt = cInt,
+                            chromaSmooth = cSmooth,
+                            chromaSpill = cSpill
+                        )
+                    } else l
+                }
+            }
+            val nextLayers = patchList(scene.layers) ?: scene.layers
+            val nextPre = patchList(scene.prePassLayers)
+            if (!patched) return false
+
+            currentScene = scene.copy(layers = nextLayers, prePassLayers = nextPre)
+            lastRenderedSceneJson = null
+            bakedChunk = null
+            sceneContentDirty.set(true)
+            requestRenderOnGlThread()
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -2246,6 +2461,7 @@ class NativeGpuPreviewView(
             chromaG = lo.optDouble("chromaG", 1.0).toFloat(),
             chromaB = lo.optDouble("chromaB", 0.0).toFloat(),
             chromaSim = lo.optDouble("chromaSim", 0.35).toFloat(),
+            chromaInt = lo.optDouble("chromaInt", 1.0).toFloat().coerceIn(0f, 1f),
             chromaSmooth = lo.optDouble("chromaSmooth", 0.12).toFloat(),
             chromaSpill = lo.optDouble("chromaSpill", 0.5).toFloat(),
             outlineW = lo.optDouble("outlineW", 0.0).toFloat(),
@@ -2893,11 +3109,11 @@ class NativeGpuPreviewView(
     }
 
     private fun releaseOffscreenTargets() {
-        val fbos = intArrayOf(fxFboA, fxFboB, sceneFboA, sceneFboB).filter { it != 0 }.toIntArray()
+        val fbos = intArrayOf(fxFboA, fxFboB, sceneFboA, sceneFboB, sampleFbo).filter { it != 0 }.toIntArray()
         if (fbos.isNotEmpty()) {
             try { GLES20.glDeleteFramebuffers(fbos.size, fbos, 0) } catch (_: Exception) {}
         }
-        val texs = intArrayOf(fxTexA, fxTexB, sceneTexA, sceneTexB).filter { it != 0 }.toIntArray()
+        val texs = intArrayOf(fxTexA, fxTexB, sceneTexA, sceneTexB, sampleTex).filter { it != 0 }.toIntArray()
         if (texs.isNotEmpty()) {
             try { GLES20.glDeleteTextures(texs.size, texs, 0) } catch (_: Exception) {}
         }
@@ -2907,6 +3123,7 @@ class NativeGpuPreviewView(
         }
         fxFboA = 0; fxFboB = 0; fxTexA = 0; fxTexB = 0; fxW = 0; fxH = 0
         sceneFboA = 0; sceneFboB = 0; sceneTexA = 0; sceneTexB = 0; sceneRboA = 0; sceneRboB = 0; sceneFboW = 0; sceneFboH = 0
+        sampleFbo = 0; sampleTex = 0
     }
 
     private fun releaseEglAndGl() {
@@ -3019,6 +3236,7 @@ class NativeGpuPreviewView(
             uniform float uChromaOn;
             uniform vec3 uChromaKey;
             uniform float uChromaSim;
+            uniform float uChromaInt;
             uniform float uChromaSmooth;
             uniform float uChromaSpill;
             uniform float uOutlineW;
@@ -3141,7 +3359,8 @@ class NativeGpuPreviewView(
                 float kcb = -0.168736 * uChromaKey.r - 0.331264 * uChromaKey.g + 0.5 * uChromaKey.b;
                 float kcr = 0.5 * uChromaKey.r - 0.418688 * uChromaKey.g - 0.081312 * uChromaKey.b;
                 float dist = length(vec2(cb - kcb, cr - kcr)) + 0.15 * abs(y - ky);
-                return col.a * smoothstep(uChromaSim, uChromaSim + max(0.005, uChromaSmooth), dist);
+                float rawMatte = smoothstep(uChromaSim, uChromaSim + max(0.005, uChromaSmooth), dist);
+                return col.a * mix(1.0, rawMatte, clamp(uChromaInt, 0.0, 1.0));
             }
 
             void main() {
@@ -3290,8 +3509,21 @@ class NativeGpuPreviewView(
                 }
 
                 if (uChromaOn > 0.5) {
-                    c.a = evalChromaAlpha(c);
-                    if (uChromaSpill > 0.005) {
+                    float centerM = evalChromaAlpha(c);
+                    if (uChromaSmooth > 0.04 && uChromaInt > 0.01) {
+                        vec2 eOff = uTexel * (0.75 + uChromaSmooth * 4.5);
+                        float nb = (
+                            evalChromaAlpha(sampleTex(uv + vec2(eOff.x, 0.0))) +
+                            evalChromaAlpha(sampleTex(uv - vec2(eOff.x, 0.0))) +
+                            evalChromaAlpha(sampleTex(uv + vec2(0.0, eOff.y))) +
+                            evalChromaAlpha(sampleTex(uv - vec2(0.0, eOff.y)))
+                        ) * 0.25;
+                        float edgeBand = 1.0 - abs(centerM * 2.0 - 1.0);
+                        float edgeWeight = clamp(edgeBand * (0.45 + smoothstep(0.04, 0.45, uChromaSmooth) * 0.55), 0.0, 0.85);
+                        centerM = mix(centerM, min(centerM, nb * 0.65 + centerM * 0.35), edgeWeight);
+                    }
+                    c.a = centerM;
+                    if (uChromaSpill > 0.005 && uChromaInt > 0.01) {
                         float y = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
                         float cb = -0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b;
                         float cr = 0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b;
@@ -3301,7 +3533,7 @@ class NativeGpuPreviewView(
                         if (kMagSq > 0.0002) {
                             float proj = (cb * kcb + cr * kcr) / kMagSq;
                             if (proj > 0.0) {
-                                float spillAmt = uChromaSpill * clamp(1.15 - c.a, 0.12, 1.0);
+                                float spillAmt = clamp(uChromaSpill * clamp(1.20 - c.a, 0.22, 1.0) * clamp(uChromaInt, 0.35, 1.0), 0.0, 1.15);
                                 float ncb = cb - kcb * proj * spillAmt;
                                 float ncr = cr - kcr * proj * spillAmt;
                                 c.r = clamp(y + 1.402 * ncr, 0.0, 1.0);
@@ -4445,6 +4677,7 @@ class NativeGpuPreviewView(
         GLES20.glUniform1f(u.uGrain, 0f)
         GLES20.glUniform2f(u.uTexel, texelX, texelY)
         GLES20.glUniform1f(u.uChromaOn, 0f)
+        GLES20.glUniform1f(u.uChromaInt, 1f)
         GLES20.glUniform1f(u.uOutlineW, 0f)
         GLES20.glUniform1f(u.uMaskType, 0f)
         GLES20.glUniform4f(u.uCropRect, 0f, 0f, 0f, 0f)
@@ -4558,6 +4791,7 @@ class NativeGpuPreviewView(
         GLES20.glUniform1f(u.uChromaOn, layer.chromaOn)
         GLES20.glUniform3f(u.uChromaKey, layer.chromaR, layer.chromaG, layer.chromaB)
         GLES20.glUniform1f(u.uChromaSim, layer.chromaSim)
+        GLES20.glUniform1f(u.uChromaInt, layer.chromaInt)
         GLES20.glUniform1f(u.uChromaSmooth, layer.chromaSmooth)
         GLES20.glUniform1f(u.uChromaSpill, layer.chromaSpill)
 

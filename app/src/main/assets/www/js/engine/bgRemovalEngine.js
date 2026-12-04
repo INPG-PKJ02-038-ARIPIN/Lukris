@@ -392,36 +392,86 @@ export function applyAlphaMaskToRgba(rgba, alphaMask, width, height, dominantBgR
 }
 
 /**
- * CPU Chroma Key + universal vector despill for Canvas 2D fallback parity.
+ * CPU Chroma Key + edge softness feathering + universal vector despill for Canvas 2D fallback parity.
  */
-export function applyChromaKeyToRgba(rgba, width, height, keyRgb, similarity = 0.35, smoothness = 0.12, despill = 0.5) {
+export function applyChromaKeyToRgba(rgba, width, height, keyRgb, similarity = 0.35, smoothness = 0.12, despill = 0.5, intensity = 1.0) {
   const len = width * height;
   const [ky, kcb, kcr] = rgbToYCbCr(keyRgb[0], keyRgb[1], keyRgb[2]);
   const sim = clamp(Number(similarity) || 0.35, 0.02, 0.95);
   const sm = Math.max(0.005, Number(smoothness) || 0.12);
   const sp = clamp(Number(despill) || 0, 0, 1);
+  const inten = clamp(intensity === undefined || intensity === null ? 1.0 : Number(intensity), 0, 1);
   const kMagSq = kcb * kcb + kcr * kcr;
+
+  const matteBuf = (sm > 0.04 && inten > 0.01 && width > 2 && height > 2) ? new Float32Array(len) : null;
+  const cbBuf = new Float32Array(len);
+  const crBuf = new Float32Array(len);
+  const yBuf = new Float32Array(len);
 
   for (let i = 0; i < len; i++) {
     const p = i * 4;
-    const r = rgba[p];
-    const g = rgba[p + 1];
-    const b = rgba[p + 2];
-    const [y, cb, cr] = rgbToYCbCr(r, g, b);
+    const [y, cb, cr] = rgbToYCbCr(rgba[p], rgba[p + 1], rgba[p + 2]);
+    yBuf[i] = y;
+    cbBuf[i] = cb;
+    crBuf[i] = cr;
     const dist = Math.hypot(cb - kcb, cr - kcr) + 0.15 * Math.abs(y - ky);
     const t = clamp((dist - sim) / sm, 0, 1);
-    const alphaMul = t * t * (3 - 2 * t);
-    rgba[p + 3] = Math.round(rgba[p + 3] * alphaMul);
+    const rawMatte = t * t * (3 - 2 * t);
+    const alphaMul = 1.0 + (rawMatte - 1.0) * inten;
+    if (matteBuf) {
+      matteBuf[i] = alphaMul;
+    } else {
+      rgba[p + 3] = Math.round(rgba[p + 3] * alphaMul);
+      if (sp > 0.005 && inten > 0.01 && alphaMul > 0.01 && alphaMul < 0.99 && kMagSq > 1e-4) {
+        const proj = (cb * kcb + cr * kcr) / kMagSq;
+        if (proj > 0) {
+          const edgeStr = clamp(sp * clamp(1.20 - alphaMul, 0.22, 1.0) * clamp(inten, 0.35, 1.0), 0, 1.15);
+          const ncb = cb - kcb * proj * edgeStr;
+          const ncr = cr - kcr * proj * edgeStr;
+          rgba[p] = clamp(Math.round((y + 1.402 * ncr) * 255), 0, 255);
+          rgba[p + 1] = clamp(Math.round((y - 0.344136 * ncb - 0.714136 * ncr) * 255), 0, 255);
+          rgba[p + 2] = clamp(Math.round((y + 1.772 * ncb) * 255), 0, 255);
+        }
+      }
+    }
+  }
 
-    if (sp > 0.005 && alphaMul > 0.01 && alphaMul < 0.99 && kMagSq > 1e-4) {
-      const proj = (cb * kcb + cr * kcr) / kMagSq;
-      if (proj > 0) {
-        const edgeStr = sp * clamp(1.15 - alphaMul, 0.15, 1.0);
-        const ncb = cb - kcb * proj * edgeStr;
-        const ncr = cr - kcr * proj * edgeStr;
-        rgba[p] = clamp(Math.round((y + 1.402 * ncr) * 255), 0, 255);
-        rgba[p + 1] = clamp(Math.round((y - 0.344136 * ncb - 0.714136 * ncr) * 255), 0, 255);
-        rgba[p + 2] = clamp(Math.round((y + 1.772 * ncb) * 255), 0, 255);
+  if (matteBuf) {
+    const radius = Math.max(1, Math.min(3, Math.round(0.75 + sm * 4.5)));
+    const smBlend = clamp((sm - 0.04) / 0.41, 0, 1) * 0.55;
+    for (let py = 0; py < height; py++) {
+      const yUp = Math.max(0, py - radius) * width;
+      const yDn = Math.min(height - 1, py + radius) * width;
+      const row = py * width;
+      for (let px = 0; px < width; px++) {
+        const idx = row + px;
+        let centerM = matteBuf[idx];
+        const nb = (
+          matteBuf[row + Math.min(width - 1, px + radius)] +
+          matteBuf[row + Math.max(0, px - radius)] +
+          matteBuf[yDn + px] +
+          matteBuf[yUp + px]
+        ) * 0.25;
+        const edgeBand = 1.0 - Math.abs(centerM * 2.0 - 1.0);
+        const w = clamp(edgeBand * (0.45 + smBlend), 0, 0.85);
+        centerM = centerM + (Math.min(centerM, nb * 0.65 + centerM * 0.35) - centerM) * w;
+
+        const p = idx * 4;
+        rgba[p + 3] = Math.round(rgba[p + 3] * centerM);
+        if (sp > 0.005 && centerM > 0.01 && centerM < 0.99 && kMagSq > 1e-4) {
+          const cb = cbBuf[idx];
+          const cr = crBuf[idx];
+          const proj = (cb * kcb + cr * kcr) / kMagSq;
+          if (proj > 0) {
+            const y = yBuf[idx];
+            const edgeStr = clamp(sp * clamp(1.20 - centerM, 0.22, 1.0) * clamp(inten, 0.35, 1.0), 0, 1.15);
+            const ncb = cb - kcb * proj * edgeStr;
+            const ncr = cr - kcr * proj * edgeStr;
+            rgba[p] = clamp(Math.round((y + 1.402 * ncr) * 255), 0, 255);
+            rgba[p + 1] = clamp(Math.round((y - 0.344136 * ncb - 0.714136 * ncr) * 255), 0, 255);
+            rgba[p + 2] = clamp(Math.round((y + 1.772 * ncb) * 255), 0, 255);
+          }
+        }
       }
     }
   }

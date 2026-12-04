@@ -2790,10 +2790,11 @@ export class PanelsUI {
         blur: 0, vignette: 0, grain: 0, outlineWidth: 0, outlineColor: '#FFFFFF',
         lutKey: 'none', lutIntensity: 1.0, lutCubeText: '',
         hsl: Array.from({ length: 8 }, () => [0, 0, 0]),
-        chromaEnabled: false, chromaColor: '#00FF00', chromaSimilarity: 0.35, chromaSmoothness: 0.12, chromaSpill: 0.5,
+        chromaEnabled: false, chromaColor: '#00FF00', chromaSimilarity: 0.35, chromaIntensity: 1.0, chromaSmoothness: 0.12, chromaSpill: 0.5,
         removeBgMode: 'none', autoBgSensitivity: 0.48, autoBgFeather: 0.35, autoBgInvert: false
       };
     }
+    if (layer.fx.chromaIntensity === undefined) layer.fx.chromaIntensity = 1.0;
     if (layer.fx.superResolution === undefined) layer.fx.superResolution = 0;
     if (!layer.fx.lutKey) layer.fx.lutKey = 'none';
     if (layer.fx.lutIntensity === undefined) layer.fx.lutIntensity = 1.0;
@@ -3051,6 +3052,190 @@ export class PanelsUI {
         obj[key] = nextVal;
       });
     });
+  }
+
+  bindChromaLiveRange(inputEl, labelEl, layer, fx, key, fmtFn) {
+    if (!inputEl) return;
+    let startVal = fx[key];
+    let captured = false;
+    const capture = () => {
+      if (!captured) {
+        startVal = fx[key];
+        captured = true;
+      }
+    };
+    inputEl.addEventListener('pointerdown', capture);
+    inputEl.addEventListener('focus', capture);
+    inputEl.addEventListener('input', (e) => {
+      capture();
+      const v = Number(e.target.value);
+      fx.removeBgMode = 'chroma';
+      fx.chromaEnabled = true;
+      fx[key] = v;
+      if (labelEl) labelEl.textContent = fmtFn(v);
+      this.app.pushRealtimeChromaUniforms?.(layer);
+    });
+    inputEl.addEventListener('change', (e) => {
+      const nextVal = Number(e.target.value);
+      fx[key] = startVal;
+      captured = false;
+      this.app.mutateProject(() => {
+        fx.removeBgMode = 'chroma';
+        fx.chromaEnabled = true;
+        fx[key] = nextVal;
+      });
+    });
+  }
+
+  buildChromaKeyCardHtml(layer, fx, { showEnableToggle = false } = {}) {
+    const isChromaOn = fx.removeBgMode === 'chroma' || (fx.removeBgMode !== 'auto' && Boolean(fx.chromaEnabled));
+    const chromaColorUpper = String(fx.chromaColor || '#00FF00').toUpperCase();
+    const chromaSwatches = ['#00D13B', '#00FF00', '#0055FF', '#00C2FF', '#0A0A0A', '#F5F5F5'];
+    const canPickColor = layer.type === 'video' || layer.type === 'image';
+    const simVal = fx.chromaSimilarity ?? 0.35;
+    const intVal = fx.chromaIntensity ?? 1.0;
+    const smVal = fx.chromaSmoothness ?? 0.12;
+    const spVal = fx.chromaSpill ?? 0.5;
+    return `
+      <div class="p-2 rounded bg-dark border border-secondary-subtle mb-2">
+        <div class="d-flex justify-content-between align-items-center gap-2 mb-2">
+          ${showEnableToggle ? `
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" id="fxChromaOn" ${isChromaOn ? 'checked' : ''} />
+              <label class="form-check-label small fw-semibold text-success" for="fxChromaOn">Chroma Key <span class="badge bg-success-subtle text-success border border-success-subtle ms-1" style="font-size:0.60rem;">GPU GLES</span></label>
+            </div>
+          ` : `
+            <span class="small fw-semibold text-success"><i class="bi bi-eyedropper me-1"></i>Chroma Key <span class="badge bg-success-subtle text-success border border-success-subtle ms-1" style="font-size:0.60rem;">GPU GLES</span></span>
+          `}
+          <button id="btnChromaReset" type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" title="Reset Chroma Key">Reset</button>
+        </div>
+        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+          <button id="btnChromaEyedropper" type="button" class="btn btn-xs btn-success text-dark fw-semibold px-2 py-1" ${canPickColor ? '' : 'disabled'}>
+            <i class="bi bi-eyedropper me-1"></i>Eyedropper
+          </button>
+          <div class="d-flex align-items-center gap-1">
+            ${chromaSwatches.map((hex) => `
+              <button type="button" class="mf-chroma-preset-dot ${chromaColorUpper === hex ? 'active' : ''}" data-chroma-preset="${hex}" style="background:${hex};" title="Use ${hex}"></button>
+            `).join('')}
+            <input id="fxChromaColor" type="color" class="form-control form-control-color form-control-sm ms-1" style="width:36px;height:26px;" value="${fx.chromaColor || '#00FF00'}" title="Key Color" />
+          </div>
+        </div>
+        <div class="row g-2">
+          <div class="col-6">
+            ${this._sliderHeadHtml({
+              labelHtml: `Tolerance (<span id="lblChromaSim">${Math.round(simVal * 100)}%</span>)`,
+              infoTitle: 'Tolerance',
+              infoText: 'Mengatur jangkauan kemiripan warna green/blue screen yang dihapus.'
+            })}
+            <input id="fxChromaSim" type="range" min="0.02" max="0.80" step="0.01" class="form-range" value="${simVal}" />
+          </div>
+          <div class="col-6">
+            ${this._sliderHeadHtml({
+              labelHtml: `Intensity (<span id="lblChromaInt">${Math.round(intVal * 100)}%</span>)`,
+              infoTitle: 'Intensity',
+              infoText: 'Mengatur kekuatan penghapusan latar belakang Chroma Key (0%–100%).'
+            })}
+            <input id="fxChromaInt" type="range" min="0" max="1" step="0.01" class="form-range" value="${intVal}" />
+          </div>
+          <div class="col-6">
+            ${this._sliderHeadHtml({
+              labelHtml: `Edge Softness (<span id="lblChromaSm">${Math.round(smVal * 100)}%</span>)`,
+              infoTitle: 'Edge Softness',
+              infoText: 'Melembutkan transisi tepi dan bayangan area yang dihapus agar tidak bergerigi.'
+            })}
+            <input id="fxChromaSm" type="range" min="0.01" max="0.45" step="0.01" class="form-range" value="${smVal}" />
+          </div>
+          <div class="col-6">
+            ${this._sliderHeadHtml({
+              labelHtml: `Spill Suppression (<span id="lblChromaSp">${Math.round(spVal * 100)}%</span>)`,
+              infoTitle: 'Spill Suppression',
+              infoText: 'Menghilangkan pantulan warna hijau/biru yang menempel pada tepi subjek.'
+            })}
+            <input id="fxChromaSp" type="range" min="0" max="1" step="0.01" class="form-range" value="${spVal}" />
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  bindChromaKeyCardEvents(body, layer, fx, { onRefresh = null } = {}) {
+    if (!body || !layer || !fx) return;
+    body.querySelector('#fxChromaOn')?.addEventListener('change', (e) => {
+      const enabled = e.target.checked;
+      this.app.mutateProject(() => {
+        fx.chromaEnabled = enabled;
+        fx.removeBgMode = enabled ? 'chroma' : 'none';
+      });
+    });
+    body.querySelector('#btnChromaEyedropper')?.addEventListener('click', () => {
+      this.app.startChromaColorPicker(layer.id);
+    });
+    const syncColorUi = (hexVal) => {
+      const upper = String(hexVal || '#00FF00').toUpperCase();
+      const colInput = body.querySelector('#fxChromaColor');
+      if (colInput && colInput.value.toUpperCase() !== upper) colInput.value = hexVal;
+      body.querySelectorAll('[data-chroma-preset]').forEach((d) => {
+        d.classList.toggle('active', String(d.dataset.chromaPreset || '').toUpperCase() === upper);
+      });
+    };
+    body.querySelectorAll('[data-chroma-preset]').forEach((dot) => {
+      dot.onclick = () => {
+        const picked = dot.dataset.chromaPreset || '#00FF00';
+        this.app.mutateProject(() => {
+          fx.removeBgMode = 'chroma';
+          fx.chromaEnabled = true;
+          fx.chromaColor = picked;
+        });
+        syncColorUi(picked);
+        onRefresh?.();
+      };
+    });
+    const colorInput = body.querySelector('#fxChromaColor');
+    if (colorInput) {
+      let startCol = fx.chromaColor || '#00FF00';
+      let colCaptured = false;
+      const capCol = () => {
+        if (!colCaptured) {
+          startCol = fx.chromaColor || '#00FF00';
+          colCaptured = true;
+        }
+      };
+      colorInput.addEventListener('pointerdown', capCol);
+      colorInput.addEventListener('input', (e) => {
+        capCol();
+        fx.removeBgMode = 'chroma';
+        fx.chromaEnabled = true;
+        fx.chromaColor = e.target.value;
+        syncColorUi(e.target.value);
+        this.app.pushRealtimeChromaUniforms?.(layer);
+      });
+      colorInput.addEventListener('change', (e) => {
+        const nextCol = e.target.value;
+        fx.chromaColor = startCol;
+        colCaptured = false;
+        this.app.mutateProject(() => {
+          fx.removeBgMode = 'chroma';
+          fx.chromaEnabled = true;
+          fx.chromaColor = nextCol;
+        });
+        syncColorUi(nextCol);
+        onRefresh?.();
+      });
+    }
+    body.querySelector('#btnChromaReset')?.addEventListener('click', () => {
+      this.app.mutateProject(() => {
+        fx.chromaColor = '#00FF00';
+        fx.chromaSimilarity = 0.35;
+        fx.chromaIntensity = 1.0;
+        fx.chromaSmoothness = 0.12;
+        fx.chromaSpill = 0.5;
+      });
+      onRefresh?.();
+    });
+    this.bindChromaLiveRange(body.querySelector('#fxChromaSim'), body.querySelector('#lblChromaSim'), layer, fx, 'chromaSimilarity', (v) => `${Math.round(v * 100)}%`);
+    this.bindChromaLiveRange(body.querySelector('#fxChromaInt'), body.querySelector('#lblChromaInt'), layer, fx, 'chromaIntensity', (v) => `${Math.round(v * 100)}%`);
+    this.bindChromaLiveRange(body.querySelector('#fxChromaSm'), body.querySelector('#lblChromaSm'), layer, fx, 'chromaSmoothness', (v) => `${Math.round(v * 100)}%`);
+    this.bindChromaLiveRange(body.querySelector('#fxChromaSp'), body.querySelector('#lblChromaSp'), layer, fx, 'chromaSpill', (v) => `${Math.round(v * 100)}%`);
   }
 
   bindTemplatePreviewTiles(rootEl, tileSelector, onToggleCallback = null) {
@@ -4702,45 +4887,9 @@ export class PanelsUI {
               <label class="form-check-label small" for="fxAutoBgInvert">Invert Foreground / Background</label>
             </div>
           ` : removeBgMode === 'chroma' ? `
-            <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
-              <button id="btnChromaEyedropper" type="button" class="btn btn-xs btn-success text-dark fw-semibold px-2 py-1" ${layer.type === 'video' || layer.type === 'image' ? '' : 'disabled'}>
-                <i class="bi bi-eyedropper me-1"></i>Pick Color on Video
-              </button>
-              <div class="d-flex align-items-center gap-1">
-                ${chromaSwatches.map((hex) => `
-                  <button type="button" class="mf-chroma-preset-dot ${chromaColorUpper === hex ? 'active' : ''}" data-chroma-preset="${hex}" style="background:${hex};" title="Use ${hex}"></button>
-                `).join('')}
-                <input id="fxChromaColor" type="color" class="form-control form-control-color form-control-sm ms-1" style="width:36px;height:26px;" value="${fx.chromaColor || '#00FF00'}" title="Custom Key Color" />
-              </div>
-            </div>
-            <div class="row g-2">
-              <div class="col-4">
-                ${this._sliderHeadHtml({
-                  labelHtml: `Intensity (<span id="lblChromaSim">${Math.round((fx.chromaSimilarity ?? 0.35) * 100)}%</span>)`,
-                  infoTitle: 'Chroma Intensity',
-                  infoText: 'Mengatur jangkauan kemiripan warna green/blue screen yang dihapus.'
-                })}
-                <input id="fxChromaSim" type="range" min="0.03" max="0.80" step="0.01" class="form-range" value="${fx.chromaSimilarity ?? 0.35}" />
-              </div>
-              <div class="col-4">
-                ${this._sliderHeadHtml({
-                  labelHtml: `Shadow (<span id="lblChromaSm">${Math.round((fx.chromaSmoothness ?? 0.12) * 100)}%</span>)`,
-                  infoTitle: 'Chroma Shadow Smooth',
-                  infoText: 'Melembutkan transisi tepi dan bayangan area yang dihapus oleh Chroma Key.'
-                })}
-                <input id="fxChromaSm" type="range" min="0.01" max="0.40" step="0.01" class="form-range" value="${fx.chromaSmoothness ?? 0.12}" />
-              </div>
-              <div class="col-4">
-                ${this._sliderHeadHtml({
-                  labelHtml: `Despill (<span id="lblChromaSp">${Math.round((fx.chromaSpill ?? 0.5) * 100)}%</span>)`,
-                  infoTitle: 'Color Despill',
-                  infoText: 'Mengurangi pantulan warna hijau/biru yang menempel pada tepi subjek.'
-                })}
-                <input id="fxChromaSp" type="range" min="0" max="1" step="0.02" class="form-range" value="${fx.chromaSpill ?? 0.5}" />
-              </div>
-            </div>
+            ${this.buildChromaKeyCardHtml(layer, fx, { showEnableToggle: false })}
           ` : `
-            <div class="text-secondary" style="font-size:0.70rem;">Choose <b>Auto</b> to isolate subjects automatically, or <b>Color Picker</b> to remove any picked background color like CapCut.</div>
+            <div class="text-secondary" style="font-size:0.70rem;">Choose <b>Auto</b> to isolate subjects automatically, or <b>Color Picker</b> to remove any picked background color with GPU GLES Chroma Key.</div>
           `}
         </div>
         <div class="p-2 rounded bg-dark border border-secondary-subtle">
@@ -5048,7 +5197,7 @@ export class PanelsUI {
           blur: 0, sharpen: 0, superResolution: 0, grain: 0, outlineWidth: 0, outlineColor: '#FFFFFF',
           lutKey: 'none', lutIntensity: 1.0, lutCubeText: '',
           hsl: Array.from({ length: 8 }, () => [0, 0, 0]),
-          chromaEnabled: false, chromaColor: '#00FF00', chromaSimilarity: 0.35, chromaSmoothness: 0.12, chromaSpill: 0.5,
+          chromaEnabled: false, chromaColor: '#00FF00', chromaSimilarity: 0.35, chromaIntensity: 1.0, chromaSmoothness: 0.12, chromaSpill: 0.5,
           removeBgMode: 'none', autoBgSensitivity: 0.48, autoBgFeather: 0.35, autoBgInvert: false
         });
         layer.blendMode = 'normal';
@@ -5141,31 +5290,11 @@ export class PanelsUI {
     });
     this.bindLiveRange(body.querySelector('#fxAutoBgSens'), body.querySelector('#lblAutoBgSens'), fx, 'autoBgSensitivity', (v) => `${Math.round(v * 100)}%`);
     this.bindLiveRange(body.querySelector('#fxAutoBgFeather'), body.querySelector('#lblAutoBgFeather'), fx, 'autoBgFeather', (v) => `${Math.round(v * 100)}%`);
-
-    body.querySelector('#btnChromaEyedropper')?.addEventListener('click', () => {
-      this.app.startChromaColorPicker(layer.id);
-    });
-    body.querySelectorAll('[data-chroma-preset]').forEach((dot) => {
-      dot.onclick = () => {
-        this.app.mutateProject(() => {
-          fx.removeBgMode = 'chroma';
-          fx.chromaEnabled = true;
-          fx.chromaColor = dot.dataset.chromaPreset;
-        });
-        this.renderAdjustPanel({ force: true });
-      };
-    });
-    body.querySelector('#fxChromaColor')?.addEventListener('change', (e) => {
-      this.app.mutateProject(() => {
-        fx.removeBgMode = 'chroma';
-        fx.chromaEnabled = true;
-        fx.chromaColor = e.target.value;
-      });
-      this.renderAdjustPanel({ force: true });
-    });
-    this.bindLiveRange(body.querySelector('#fxChromaSim'), body.querySelector('#lblChromaSim'), fx, 'chromaSimilarity', (v) => `${Math.round(v * 100)}%`);
-    this.bindLiveRange(body.querySelector('#fxChromaSm'), body.querySelector('#lblChromaSm'), fx, 'chromaSmoothness', (v) => `${Math.round(v * 100)}%`);
-    this.bindLiveRange(body.querySelector('#fxChromaSp'), body.querySelector('#lblChromaSp'), fx, 'chromaSpill', (v) => `${Math.round(v * 100)}%`);
+    if (removeBgMode === 'auto') {
+      this.bindLiveRange(body.querySelector('#fxChromaSp'), body.querySelector('#lblChromaSp'), fx, 'chromaSpill', (v) => `${Math.round(v * 100)}%`);
+    } else if (removeBgMode === 'chroma') {
+      this.bindChromaKeyCardEvents(body, layer, fx, { onRefresh: () => this.renderAdjustPanel({ force: true }) });
+    }
     this.bindLayerMotionBlurEvents(body, layer);
   }
 
@@ -5503,41 +5632,7 @@ export class PanelsUI {
         })() : ''}
         ${this.renderLutControlsHtml(target, isVirtual)}
       ` : activeSub === 'chroma' ? `
-        <div class="p-2 rounded bg-dark border border-secondary-subtle mb-2">
-          <div class="d-flex justify-content-between align-items-center mb-2">
-            <div class="form-check form-switch mb-0">
-              <input class="form-check-input" type="checkbox" id="fxChromaOn" ${fx.chromaEnabled ? 'checked' : ''} />
-              <label class="form-check-label small fw-semibold text-success" for="fxChromaOn">Chroma Key (Green / Blue Screen)</label>
-            </div>
-            <input id="fxChromaColor" type="color" class="form-control form-control-color form-control-sm" style="width:46px;" value="${fx.chromaColor || '#00FF00'}" title="Key Color" />
-          </div>
-          <div class="row g-2">
-            <div class="col-4">
-              ${this._sliderHeadHtml({
-                labelHtml: `Sim (<span id="lblChromaSim">${(fx.chromaSimilarity ?? 0.35).toFixed(2)}</span>)`,
-                infoTitle: 'Chroma Similarity',
-                infoText: 'Mengatur jangkauan kemiripan warna green/blue screen yang dihapus.'
-              })}
-              <input id="fxChromaSim" type="range" min="0.05" max="0.75" step="0.01" class="form-range" value="${fx.chromaSimilarity ?? 0.35}" />
-            </div>
-            <div class="col-4">
-              ${this._sliderHeadHtml({
-                labelHtml: `Smooth (<span id="lblChromaSm">${(fx.chromaSmoothness ?? 0.12).toFixed(2)}</span>)`,
-                infoTitle: 'Chroma Smoothness',
-                infoText: 'Melembutkan transisi tepi dan bayangan area yang dihapus oleh Chroma Key.'
-              })}
-              <input id="fxChromaSm" type="range" min="0.01" max="0.35" step="0.01" class="form-range" value="${fx.chromaSmoothness ?? 0.12}" />
-            </div>
-            <div class="col-4">
-              ${this._sliderHeadHtml({
-                labelHtml: `Despill (<span id="lblChromaSp">${Math.round((fx.chromaSpill ?? 0.5) * 100)}%</span>)`,
-                infoTitle: 'Color Despill',
-                infoText: 'Mengurangi pantulan warna hijau/biru yang menempel pada tepi subjek.'
-              })}
-              <input id="fxChromaSp" type="range" min="0" max="1" step="0.02" class="form-range" value="${fx.chromaSpill ?? 0.5}" />
-            </div>
-          </div>
-        </div>
+        ${this.buildChromaKeyCardHtml(layer, fx, { showEnableToggle: true })}
         <div class="p-2 rounded bg-dark border border-secondary-subtle">
           <div class="d-flex justify-content-between align-items-center gap-2 mb-2">
             <div>
@@ -6082,7 +6177,8 @@ export class PanelsUI {
           blur: 0, sharpen: 0, superResolution: 0, grain: 0, outlineWidth: 0, outlineColor: '#FFFFFF',
           lutKey: 'none', lutIntensity: 1.0, lutCubeText: '',
           hsl: Array.from({ length: 8 }, () => [0, 0, 0]),
-          chromaEnabled: false, chromaColor: '#00FF00', chromaSimilarity: 0.35, chromaSmoothness: 0.12, chromaSpill: 0.5
+          chromaEnabled: false, chromaColor: '#00FF00', chromaSimilarity: 0.35, chromaIntensity: 1.0, chromaSmoothness: 0.12, chromaSpill: 0.5,
+          removeBgMode: 'none'
         });
         vfx.type = 'none';
         TimelineEngine.setPrimaryLayerVfx(layer, 'none');
@@ -6127,15 +6223,7 @@ export class PanelsUI {
       this.app.mutateProject(() => { fx.outlineColor = e.target.value; });
     });
 
-    body.querySelector('#fxChromaOn')?.addEventListener('change', (e) => {
-      this.app.mutateProject(() => { fx.chromaEnabled = e.target.checked; });
-    });
-    body.querySelector('#fxChromaColor')?.addEventListener('change', (e) => {
-      this.app.mutateProject(() => { fx.chromaColor = e.target.value; });
-    });
-    this.bindLiveRange(body.querySelector('#fxChromaSim'), body.querySelector('#lblChromaSim'), fx, 'chromaSimilarity', (v) => v.toFixed(2));
-    this.bindLiveRange(body.querySelector('#fxChromaSm'), body.querySelector('#lblChromaSm'), fx, 'chromaSmoothness', (v) => v.toFixed(2));
-    this.bindLiveRange(body.querySelector('#fxChromaSp'), body.querySelector('#lblChromaSp'), fx, 'chromaSpill', (v) => `${Math.round(v * 100)}%`);
+    this.bindChromaKeyCardEvents(body, layer, fx, { onRefresh: () => this.renderStylePanel() });
     this.bindLayerMotionBlurEvents(body, layer);
   }
 

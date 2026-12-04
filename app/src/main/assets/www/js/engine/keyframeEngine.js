@@ -7,7 +7,8 @@ export const COLOR_KEYFRAME_PROPS = new Set([
   'gradientColor2',
   'strokeGradientColor2',
   'shadowColor',
-  'glowColor'
+  'glowColor',
+  'lightColor'
 ]);
 
 export function isColorKeyframeProp(prop) {
@@ -74,7 +75,16 @@ export const ANIMATABLE_PROPS = [
   { key: 'fxStrokeDisplacement', label: 'Outline Displacement', step: 1 },
   { key: 'fxWave', label: 'Wave Distortion', step: 1 },
   { key: 'fxTextWave', label: 'Text Wave Distortion', step: 1 },
-  { key: 'fxStrokeWave', label: 'Outline Wave Distortion', step: 1 }
+  { key: 'fxStrokeWave', label: 'Outline Wave Distortion', step: 1 },
+  { key: 'lightColor', label: 'Light Color', isColor: true },
+  { key: 'lightIntensity', label: 'Light Intensity', step: 0.1 },
+  { key: 'lightAngle', label: 'Spot Cone Angle (°)', step: 1 },
+  { key: 'lightPenumbra', label: 'Spot Softness', step: 0.05 },
+  { key: 'lightDistance', label: 'Light Range', step: 50 },
+  { key: 'targetX', label: 'Light Target X', step: 5 },
+  { key: 'targetY', label: 'Light Target Y', step: 5 },
+  { key: 'targetZ', label: 'Light Target Z', step: 5 },
+  { key: 'animTime', label: '3D Model Anim Time (s)', step: 0.05 }
 ];
 
 export const KEYFRAME_LANE_GROUPS = [
@@ -172,6 +182,36 @@ export const CAMERA_LANE_GROUPS = [
     props: ['zoom'],
     defaultProps: ['zoom'],
     primaryProp: 'zoom'
+  }
+];
+
+export const LIGHT_LANE_GROUPS = [
+  {
+    key: 'position',
+    label: 'Posisi 3D (X/Y/Z)',
+    icon: 'bi-arrows-move',
+    color: '#a3ff12',
+    props: ['x', 'y', 'z'],
+    defaultProps: ['x', 'y', 'z'],
+    primaryProp: 'x'
+  },
+  {
+    key: 'lightTarget',
+    label: 'Arah Sorot 3D',
+    icon: 'bi-bullseye',
+    color: '#38bdf8',
+    props: ['targetX', 'targetY', 'targetZ'],
+    defaultProps: ['targetX', 'targetY', 'targetZ'],
+    primaryProp: 'targetX'
+  },
+  {
+    key: 'lightPower',
+    label: 'Cahaya 3D',
+    icon: 'bi-lightbulb-fill',
+    color: '#facc15',
+    props: ['lightIntensity', 'lightAngle', 'lightPenumbra', 'lightDistance', 'lightColor'],
+    defaultProps: ['lightIntensity', 'lightAngle', 'lightColor'],
+    primaryProp: 'lightIntensity'
   }
 ];
 
@@ -351,6 +391,15 @@ export const KeyframeEngine = {
     if (prop === 'fxTextWave') return tp.fxTextWave ?? 0;
     if (prop === 'fxStrokeWave') return tp.fxStrokeWave ?? 0;
     if (prop === 'volume') return layer.audioProps?.volume ?? 1;
+    if (prop === 'lightColor') return normalizeHexColor(layer.lightProps?.color || '#ffffff', '#ffffff');
+    if (prop === 'lightIntensity') return layer.lightProps?.intensity ?? 1.85;
+    if (prop === 'lightAngle') return layer.lightProps?.angle ?? 38;
+    if (prop === 'lightPenumbra') return layer.lightProps?.penumbra ?? 0.45;
+    if (prop === 'lightDistance') return layer.lightProps?.distance ?? 3400;
+    if (prop === 'targetX') return layer.lightProps?.targetX ?? 0;
+    if (prop === 'targetY') return layer.lightProps?.targetY ?? 0;
+    if (prop === 'targetZ') return layer.lightProps?.targetZ ?? 0;
+    if (prop === 'animTime') return 0;
     if (prop === 'intensity') {
       if (layer.adjustmentKind === 'effect') {
         const firstActive = Array.isArray(layer.vfxStack) ? layer.vfxStack.find((v) => v && v.enabled !== false && v.type !== 'none') : null;
@@ -370,6 +419,12 @@ export const KeyframeEngine = {
       const camGroup = CAMERA_LANE_GROUPS.find((g) => g.key === laneKey);
       if (camGroup) return camGroup;
     }
+    if (layer?.type === 'light3d') {
+      const lGroup = LIGHT_LANE_GROUPS.find((g) => g.key === laneKey);
+      if (lGroup) return lGroup;
+    }
+    if (laneKey === 'lightPower') return LIGHT_LANE_GROUPS[2];
+    if (laneKey === 'lightTarget') return LIGHT_LANE_GROUPS[1];
     if (laneKey === 'zoom') return CAMERA_LANE_GROUPS[2];
     if (laneKey === 'intensity') return INTENSITY_LANE_GROUP;
     if (laneKey === 'textAppearance') {
@@ -416,6 +471,9 @@ export const KeyframeEngine = {
     if (!layer) return [];
     if (layer.type === 'camera') {
       return CAMERA_LANE_GROUPS.map((g) => ({ ...g, props: [...g.props], defaultProps: [...g.defaultProps] }));
+    }
+    if (layer.type === 'light3d') {
+      return LIGHT_LANE_GROUPS.map((g) => ({ ...g, props: [...g.props], defaultProps: [...g.defaultProps] }));
     }
     const exclude = Array.isArray(opts?.excludePresetTags) && opts.excludePresetTags.length > 0
       ? opts.excludePresetTags
@@ -692,9 +750,12 @@ export const KeyframeEngine = {
     }
     for (const p of targetProps) {
       let val;
-      if (p === 'color') {
-        val = this.getColorAtFrame(layer, f, this.getDefaultPropValue(layer, 'color'));
-      } else if (p === 'volume' || p === 'intensity' || p === 'zoom' || p === 'rotZ' || layer.type === 'camera') {
+      if (isColorKeyframeProp(p)) {
+        val = this.getColorAtFrame(layer, f, this.getDefaultPropValue(layer, p), p);
+      } else if (
+        ['volume', 'intensity', 'zoom', 'rotZ', 'lightIntensity', 'lightAngle', 'lightPenumbra', 'lightDistance', 'targetX', 'targetY', 'targetZ', 'animTime'].includes(p) ||
+        layer.type === 'camera'
+      ) {
         val = this.getValueAtFrame(layer, p, f, this.getDefaultPropValue(layer, p));
       } else {
         val = tf[p] ?? this.getDefaultPropValue(layer, p);
@@ -1001,6 +1062,23 @@ export const KeyframeEngine = {
       rotY: this.getValueAtFrame(camera, 'rotY', frame, camera.rotY ?? 0),
       rotZ: this.getValueAtFrame(camera, 'rotZ', frame, camera.rotZ ?? 0),
       zoom: this.getValueAtFrame(camera, 'zoom', frame, camera.zoom ?? 1)
+    };
+  },
+
+  resolveLightAtFrame(layer, frame) {
+    const lp = layer?.lightProps || {};
+    const f = Number(frame) || 0;
+    return {
+      lightType: lp.lightType || 'spot',
+      color: this.getColorAtFrame(layer, f, lp.color || '#FFFFFF', 'lightColor'),
+      intensity: Math.max(0, this.getValueAtFrame(layer, 'lightIntensity', f, lp.intensity ?? 1.85)),
+      angle: Math.max(5, Math.min(89, this.getValueAtFrame(layer, 'lightAngle', f, lp.angle ?? 38))),
+      penumbra: Math.max(0, Math.min(1, this.getValueAtFrame(layer, 'lightPenumbra', f, lp.penumbra ?? 0.45))),
+      distance: Math.max(0, this.getValueAtFrame(layer, 'lightDistance', f, lp.distance ?? 3400)),
+      targetX: this.getValueAtFrame(layer, 'targetX', f, lp.targetX ?? 0),
+      targetY: this.getValueAtFrame(layer, 'targetY', f, lp.targetY ?? 0),
+      targetZ: this.getValueAtFrame(layer, 'targetZ', f, lp.targetZ ?? 0),
+      castShadow: lp.castShadow !== false
     };
   },
 

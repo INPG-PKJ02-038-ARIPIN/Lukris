@@ -195,8 +195,8 @@ export class ExportEngine {
     }
 
     try {
-      // Preferred Zero-Copy Direct Native GLES Surface + Streaming Native Audio DSP Export
-      if (this.isDirectGlNativeAvailable()) {
+      // Preferred Zero-Copy Direct Native GLES Surface + Streaming Native Audio DSP Export (bypass when Three.js World/PBR/GLTF features are active)
+      if (!this.renderer?.projectHasThreeWorldOrExtrude?.(project) && this.isDirectGlNativeAvailable()) {
         const mixSpec = includeAudio ? this.audioEngine.buildNativeMixSpec(project, mediaMap, effProjectFrames) : null;
         const useNativeAudio = Boolean(mixSpec && window.AndroidBridge?.mixExportAudioNative);
         let fallbackPcmBase64 = null;

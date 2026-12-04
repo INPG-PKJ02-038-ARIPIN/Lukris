@@ -653,6 +653,7 @@ class MediaStorageHelper(private val context: Context) {
         val ext = meta.displayName.substringAfterLast('.', "").lowercase()
         val mediaCategory = when {
             forcedCategory != null -> forcedCategory
+            meta.mimeType == "model/gltf-binary" || meta.mimeType == "model/gltf+json" || ext in setOf("glb", "gltf") -> "model3d"
             meta.mimeType.startsWith("video/") || ext in setOf("mp4", "mov", "webm", "mkv", "3gp") -> "video"
             meta.mimeType.startsWith("audio/") || ext in setOf("mp3", "wav", "aac", "m4a", "ogg", "flac", "opus") -> "audio"
             else -> "image"
@@ -704,13 +705,17 @@ class MediaStorageHelper(private val context: Context) {
         val ext = when {
             extFromName.isNotEmpty() && extFromName.length <= 5 -> extFromName
             !extFromMime.isNullOrEmpty() -> extFromMime
+            rawMime == "model/gltf-binary" -> "glb"
+            rawMime == "model/gltf+json" -> "gltf"
             rawMime.startsWith("video/") -> "mp4"
             rawMime.startsWith("audio/") -> "mp3"
+            forcedCategory == "model3d" -> "glb"
             else -> "png"
         }
 
         val mediaCategory = when {
             forcedCategory != null -> forcedCategory
+            rawMime == "model/gltf-binary" || rawMime == "model/gltf+json" || ext in setOf("glb", "gltf") -> "model3d"
             rawMime.startsWith("video/") || ext in setOf("mp4", "mov", "webm", "mkv", "3gp") -> "video"
             rawMime.startsWith("audio/") || ext in setOf("mp3", "wav", "aac", "m4a", "ogg", "flac", "opus") -> "audio"
             else -> "image"
@@ -860,6 +865,13 @@ class MediaStorageHelper(private val context: Context) {
             } finally {
                 try { retriever.release() } catch (_: Exception) {}
             }
+            onStageProgress?.invoke(95, "importing")
+        } else if (mediaCategory == "model3d") {
+            onStageProgress?.invoke(75, "importing")
+            width = 400
+            height = 400
+            durationMs = 5000L
+            hasAudio = false
             onStageProgress?.invoke(95, "importing")
         } else {
             try {
@@ -1898,6 +1910,9 @@ class MediaStorageHelper(private val context: Context) {
             "wav" -> "audio/wav"
             "m4a", "aac" -> "audio/mp4"
             "ogg" -> "audio/ogg"
+            "glb" -> "model/gltf-binary"
+            "gltf" -> "model/gltf+json"
+            "bin" -> "application/octet-stream"
             else -> "application/octet-stream"
         }
     }

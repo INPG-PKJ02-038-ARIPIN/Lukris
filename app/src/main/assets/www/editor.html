@@ -497,6 +497,7 @@
     </div>
     <div class="offcanvas-body py-2">
       <input id="fallbackFileInput" type="file" multiple accept="video/*,image/*,audio/*" class="d-none" />
+      <input id="inpModel3DFile" type="file" multiple accept=".glb,.gltf,model/gltf-binary,model/gltf+json" class="d-none" />
       <input id="inpRelocateMediaFallback" type="file" accept="video/*,image/*,audio/*" class="d-none" />
       <input id="coverImageFileInput" type="file" accept="image/*" class="d-none" />
       <input id="coverVideoFileInput" type="file" accept="video/*" class="d-none" />
@@ -507,6 +508,7 @@
             <button type="button" class="mf-media-filter-chip" data-media-cat="video">Video</button>
             <button type="button" class="mf-media-filter-chip" data-media-cat="image">Photo</button>
             <button type="button" class="mf-media-filter-chip" data-media-cat="audio">Audio</button>
+            <button type="button" class="mf-media-filter-chip" data-media-cat="model3d">Model 3D</button>
           </div>
           <span id="lblMediaCount" class="small text-secondary"></span>
         </div>
@@ -583,6 +585,36 @@
         <div class="col-4 col-sm-2">
           <button id="btnAddEnvironmentLayer" class="btn btn-dark border border-secondary-subtle w-100 py-3 d-flex flex-column align-items-center gap-1">
             <i class="bi bi-snow2 fs-4 text-info"></i><span class="small">Environment 3D</span>
+          </button>
+        </div>
+        <div class="col-4 col-sm-2">
+          <button id="btnAddLight3DLayer" class="btn btn-dark border border-secondary-subtle w-100 py-3 d-flex flex-column align-items-center gap-1">
+            <i class="bi bi-lightbulb-fill fs-4 text-warning"></i><span class="small">Lampu 3D</span>
+          </button>
+        </div>
+        <div class="col-4 col-sm-2">
+          <button id="btnAddModel3DLayer" class="btn btn-dark border border-secondary-subtle w-100 py-3 d-flex flex-column align-items-center gap-1">
+            <i class="bi bi-box-seam fs-4 text-info"></i><span class="small">Model .GLB</span>
+          </button>
+        </div>
+        <div class="col-4 col-sm-2">
+          <button id="btnAddShapeCube" class="btn btn-dark border border-secondary-subtle w-100 py-3 d-flex flex-column align-items-center gap-1">
+            <i class="bi bi-box fs-4 text-warning"></i><span class="small">Kubus 3D</span>
+          </button>
+        </div>
+        <div class="col-4 col-sm-2">
+          <button id="btnAddShapeSphere" class="btn btn-dark border border-secondary-subtle w-100 py-3 d-flex flex-column align-items-center gap-1">
+            <i class="bi bi-globe2 fs-4 text-warning"></i><span class="small">Bola 3D</span>
+          </button>
+        </div>
+        <div class="col-4 col-sm-2">
+          <button id="btnAddShapeCylinder" class="btn btn-dark border border-secondary-subtle w-100 py-3 d-flex flex-column align-items-center gap-1">
+            <i class="bi bi-cylinder fs-4 text-warning"></i><span class="small">Silinder 3D</span>
+          </button>
+        </div>
+        <div class="col-4 col-sm-2">
+          <button id="btnAddShapeTorus" class="btn btn-dark border border-secondary-subtle w-100 py-3 d-flex flex-column align-items-center gap-1">
+            <i class="bi bi-vinyl fs-4 text-warning"></i><span class="small">Torus 3D</span>
           </button>
         </div>
       </div>
@@ -778,6 +810,40 @@
       <button type="button" class="btn-close flex-shrink-0" data-bs-dismiss="offcanvas" aria-label="Close"></button>
     </div>
     <div class="offcanvas-body py-2" id="environmentBody"></div>
+  </div>
+
+  <!-- 6D-3. 3D LIGHTING STUDIO SHEET -->
+  <div class="offcanvas offcanvas-bottom mf-sheet" tabindex="-1" id="sheetLight3D">
+    <div class="offcanvas-header py-2 border-bottom border-secondary-subtle gap-2">
+      <h6 class="offcanvas-title mb-0 text-truncate"><i class="bi bi-lightbulb-fill me-2 text-warning"></i>Studio Lighting 3D</h6>
+      <div class="mf-sheet-hist-group d-flex align-items-center gap-1 ms-auto flex-shrink-0">
+        <button type="button" class="btn btn-sm mf-icon-btn mf-sheet-hist-btn" data-sheet-undo title="Undo" aria-label="Undo" disabled>
+          <i class="bi bi-arrow-counterclockwise"></i>
+        </button>
+        <button type="button" class="btn btn-sm mf-icon-btn mf-sheet-hist-btn" data-sheet-redo title="Redo" aria-label="Redo" disabled>
+          <i class="bi bi-arrow-clockwise"></i>
+        </button>
+      </div>
+      <button type="button" class="btn-close flex-shrink-0" data-bs-dismiss="offcanvas" aria-label="Close"></button>
+    </div>
+    <div class="offcanvas-body py-2" id="light3DBody"></div>
+  </div>
+
+  <!-- 6D-4. 3D GLB/GLTF MODEL SHEET -->
+  <div class="offcanvas offcanvas-bottom mf-sheet" tabindex="-1" id="sheetModel3D">
+    <div class="offcanvas-header py-2 border-bottom border-secondary-subtle gap-2">
+      <h6 class="offcanvas-title mb-0 text-truncate"><i class="bi bi-box-seam me-2 text-info"></i>Model 3D (.GLB / .GLTF)</h6>
+      <div class="mf-sheet-hist-group d-flex align-items-center gap-1 ms-auto flex-shrink-0">
+        <button type="button" class="btn btn-sm mf-icon-btn mf-sheet-hist-btn" data-sheet-undo title="Undo" aria-label="Undo" disabled>
+          <i class="bi bi-arrow-counterclockwise"></i>
+        </button>
+        <button type="button" class="btn btn-sm mf-icon-btn mf-sheet-hist-btn" data-sheet-redo title="Redo" aria-label="Redo" disabled>
+          <i class="bi bi-arrow-clockwise"></i>
+        </button>
+      </div>
+      <button type="button" class="btn-close flex-shrink-0" data-bs-dismiss="offcanvas" aria-label="Close"></button>
+    </div>
+    <div class="offcanvas-body py-2" id="model3DBody"></div>
   </div>
 
   <!-- 6E. ADJUST & CUTOUT SHEET -->

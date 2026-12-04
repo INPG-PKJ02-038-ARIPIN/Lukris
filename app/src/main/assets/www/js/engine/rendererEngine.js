@@ -1,5 +1,5 @@
 import { KeyframeEngine } from './keyframeEngine.js';
-import { ENVIRONMENT_PRESETS, TimelineEngine } from './timelineEngine.js';
+import { ENVIRONMENT_PRESETS, SHAPE_3D_PRIMITIVES, TimelineEngine } from './timelineEngine.js';
 import { getStabilizerAtFrame } from './stabilizerEngine.js';
 import { MASK_PRESETS, VIDEO_EFFECT_PRESETS } from './capcutCatalog.js';
 import { LutManager } from './lutParser.js';
@@ -442,6 +442,11 @@ export class RendererEngine {
     this._samplePatchCanvas = null;
     this._chroma2dCanvas = null;
     this.onMediaFrameReady = null;
+    this.onThreeAssetLoaded = null;
+    this._threeWorldTexTick = 1;
+    SharedThreeWorld.onAssetLoaded = () => {
+      try { this.onThreeAssetLoaded?.(); } catch {}
+    };
     this.maxPreviewSide = 854;
     this.maxPreviewImageSide = 1280;
     this.maxVideoDecoders = 3;
@@ -1011,7 +1016,8 @@ export class RendererEngine {
     const clipSpeed = Number(layer.speed) || 1;
     const mediaOff = Number(layer.mediaOffsetFrames) || 0;
     const timeSec = Math.max(0, ((subFrame - (layer.startFrame || 0)) * clipSpeed + mediaOff) / Math.max(1, fps));
-    const rawParticles = TimelineEngine.evaluateEnvironmentParticles(layer, timeSec, project.width, project.height);
+    const camPose = envViewCtx?.camPose || null;
+    const rawParticles = TimelineEngine.evaluateEnvironmentParticles(layer, timeSec, project.width, project.height, camPose);
     if (!rawParticles || rawParticles.length === 0) return [];
 
     let layerWorld = Mat4.identity();
@@ -1151,6 +1157,7 @@ export class RendererEngine {
     if (!fullNative && bgMode !== 'color') return empty;
 
     const fps = Math.max(1, project.fps || 30);
+    if (this.hasThreeWorldContent(project, frame, allowPending)) return empty;
     const camEnabled = !isFlat2DPreview && (Boolean(project.camera?.enabled) || (allowPending && Boolean(this.viewport3D?.enabled)));
     for (let i = 0; i < project.layers.length; i++) {
       const l = project.layers[i];
@@ -6296,14 +6303,177 @@ export class RendererEngine {
     return null;
   }
 
+  hasThreeWorldContent(project, frame = 0, allowPending = false) {
+    if (!project) return false;
+    const w3d = project.world3d;
+    if (w3d && ((w3d.skybox && w3d.skybox !== 'none') || w3d.fogEnabled || w3d.floorEnabled)) {
+      return true;
+    }
+    const layers = project.layers || [];
+    for (let i = 0; i < layers.length; i++) {
+      const l = layers[i];
+      if (!l || !l.visible || frame < l.startFrame || frame > l.endFrame) continue;
+      if (l.type === 'light3d' || l.type === 'model3d') return true;
+      if (l.type === 'shape' && SHAPE_3D_PRIMITIVES.has(l.shapeProps?.shapeType)) return true;
+      if ((l.type === 'text' || l.type === 'shape') && l.material3d?.enabled) return true;
+      if (l.type === 'environment' && l.envProps?.followCamera) return true;
+    }
+    return false;
+  }
+
+  projectHasThreeWorldOrExtrude(project) {
+    if (!project) return false;
+    const w3d = project.world3d;
+    if (w3d && ((w3d.skybox && w3d.skybox !== 'none') || w3d.fogEnabled || w3d.floorEnabled)) {
+      return true;
+    }
+    const layers = project.layers || [];
+    for (let i = 0; i < layers.length; i++) {
+      const l = layers[i];
+      if (!l || !l.visible) continue;
+      if (l.type === 'light3d' || l.type === 'model3d') return true;
+      if (l.type === 'shape' && SHAPE_3D_PRIMITIVES.has(l.shapeProps?.shapeType)) return true;
+      if ((l.type === 'text' || l.type === 'shape') && l.material3d?.enabled) return true;
+      if (l.type === 'environment' && l.envProps?.followCamera) return true;
+      if ((Number(l.transform?.extrudeDepth) || 0) > 0.5 || (l.keyframes?.extrudeDepth?.length || 0) > 0) return true;
+    }
+    return false;
+  }
+
+  _collectThreeWorldFrameData(project, frame, mediaMap, isFlat2DPreview, allowPending, camPose = null) {
+    const lightsData = [];
+    const renderItems = [];
+    const particleBatches = [];
+    const threeRenderedIds = new Set();
+    if (!project || !Array.isArray(project.layers)) {
+      return { lightsData, renderItems, particleBatches, threeRenderedIds };
+    }
+    const fps = Math.max(1, Number(project.fps) || 30);
+    const w3d = project.world3d || {};
+    const byId = new Map(project.layers.map((l) => [l.id, l]));
+
+    // Collect back-to-front so draw order matches project stack
+    for (let i = project.layers.length - 1; i >= 0; i--) {
+      const l = project.layers[i];
+      if (!l || !l.visible || frame < l.startFrame || frame > l.endFrame) continue;
+      if (allowPending && this.offloadedLayerIds?.has(l.id)) continue;
+
+      let parentTf = null;
+      if (l.parentId) {
+        const parent = byId.get(l.parentId);
+        if (parent) {
+          if (!parent.visible || frame < parent.startFrame || frame > parent.endFrame) continue;
+          parentTf = this.resolveEffectiveTransform(parent, frame, allowPending);
+        }
+      }
+
+      if (l.type === 'light3d') {
+        const tf = this.resolveEffectiveTransform(l, frame, allowPending);
+        const trState = this.computeTransitionState(l, frame, project.width, project.height, project);
+        const resolvedLight = KeyframeEngine.resolveLightAtFrame(l, frame);
+        const px = (tf.x || 0) + (trState.dx || 0) + (parentTf?.x || 0);
+        const py = (tf.y || 0) + (trState.dy || 0) + (parentTf?.y || 0);
+        const pz = (tf.z || 0) + (parentTf?.z || 0);
+        lightsData.push({
+          layerId: l.id,
+          ...resolvedLight,
+          x: px,
+          y: py,
+          z: pz
+        });
+        threeRenderedIds.add(l.id);
+        continue;
+      }
+
+      if (l.type === 'model3d') {
+        const item = mediaMap?.get?.(l.mediaId) || null;
+        const modelUrl = item?.url || item?.src || item?.uri || '';
+        const tf = this.resolveEffectiveTransform(l, frame, allowPending);
+        const trState = this.computeTransitionState(l, frame, project.width, project.height, project);
+        let alpha = Math.max(0, Math.min(1, tf.opacity ?? 1)) * (trState.alphaMul ?? 1);
+        if (parentTf) alpha *= Math.max(0, Math.min(1, parentTf.opacity ?? 1));
+        if (alpha <= 0.002) continue;
+        const hasAnimKf = (l.keyframes?.animTime?.length || 0) > 0;
+        const animTimeOverride = hasAnimKf
+          ? KeyframeEngine.getValueAtFrame(l, 'animTime', frame, 0)
+          : NaN;
+        renderItems.push({
+          layer: l,
+          modelUrl,
+          tf,
+          parentTf,
+          trState,
+          alpha,
+          animTimeOverride
+        });
+        threeRenderedIds.add(l.id);
+        continue;
+      }
+
+      const isPrim3D = l.type === 'shape' && SHAPE_3D_PRIMITIVES.has(l.shapeProps?.shapeType);
+      const isLitPbr = !isFlat2DPreview && (isPrim3D || ((l.type === 'text' || l.type === 'shape') && Boolean(l.material3d?.enabled)));
+      if (isLitPbr) {
+        const drawable = this.resolveProcessedDrawable(l, frame, fps, mediaMap, !allowPending);
+        const tf = this.resolveEffectiveTransform(l, frame, allowPending);
+        const trState = this.computeTransitionState(l, frame, project.width, project.height, project);
+        let alpha = Math.max(0, Math.min(1, tf.opacity ?? 1)) * (trState.alphaMul ?? 1);
+        if (parentTf) alpha *= Math.max(0, Math.min(1, parentTf.opacity ?? 1));
+        if (alpha <= 0.002) continue;
+        renderItems.push({
+          layer: l,
+          canvasEl: drawable?.el || null,
+          w: drawable?.w || l.width || 220,
+          h: drawable?.h || l.height || 220,
+          token: drawable?.token || 1,
+          tf,
+          parentTf,
+          trState,
+          alpha
+        });
+        threeRenderedIds.add(l.id);
+        continue;
+      }
+
+      if (l.type === 'environment' && !isFlat2DPreview && (l.envProps?.followCamera || w3d.fogEnabled)) {
+        const ep = l.envProps || {};
+        const tf = this.resolveEffectiveTransform(l, frame, allowPending);
+        const trState = this.computeTransitionState(l, frame, project.width, project.height, project);
+        let baseAlpha = Math.max(0, Math.min(1, tf.opacity ?? 1)) * (trState.alphaMul ?? 1);
+        if (parentTf) baseAlpha *= Math.max(0, Math.min(1, parentTf.opacity ?? 1));
+        if (baseAlpha <= 0.002) continue;
+        const clipSpeed = Number(l.speed) || 1;
+        const mediaOff = Number(l.mediaOffsetFrames) || 0;
+        const timeSec = Math.max(0, ((frame - (l.startFrame || 0)) * clipSpeed + mediaOff) / fps);
+        const particles = TimelineEngine.evaluateEnvironmentParticles(l, timeSec, project.width, project.height, camPose);
+        particleBatches.push({
+          layerId: l.id,
+          shape: ep.shape || 'sphere',
+          color: ep.color || '#FFFFFF',
+          color2: ep.color2 || ep.color || '#FFFFFF',
+          additive: Boolean(ep.additive),
+          opacity: baseAlpha * (ep.opacity ?? 0.9),
+          particles
+        });
+        threeRenderedIds.add(l.id);
+      }
+    }
+    return { lightsData, renderItems, particleBatches, threeRenderedIds };
+  }
+
   hasAny3DContentAtFrame(project, frame, allowPending = false) {
     if (!project) return false;
     if (project.camera?.enabled) return true;
+    const w3d = project.world3d;
+    if (w3d && ((w3d.skybox && w3d.skybox !== 'none') || w3d.fogEnabled || w3d.floorEnabled)) {
+      return true;
+    }
     for (let i = 0; i < (project.layers?.length || 0); i++) {
       const l = project.layers[i];
       if (!l.visible || l.type === 'audio' || l.type === 'group' || l.type === 'camera') continue;
       if (frame < l.startFrame || frame > l.endFrame) continue;
-      if (l.type === 'environment') return true;
+      if (l.type === 'environment' || l.type === 'light3d' || l.type === 'model3d') return true;
+      if (l.type === 'shape' && SHAPE_3D_PRIMITIVES.has(l.shapeProps?.shapeType)) return true;
+      if ((l.type === 'text' || l.type === 'shape') && l.material3d?.enabled) return true;
       const tf = this.resolveEffectiveTransform(l, frame, allowPending);
       if (Math.abs(tf.z || 0) > 0.5 || Math.abs(tf.rotX || 0) > 0.5 || Math.abs(tf.rotY || 0) > 0.5 || (tf.extrudeDepth || 0) > 0.5) {
         return true;
@@ -7267,6 +7437,44 @@ export class RendererEngine {
     const fps = Math.max(1, project.fps || 30);
     const use3DDepth = !isFlat2DPreview && (camEnabled || this.hasAny3DContentAtFrame(project, frame, allowPending));
 
+    const worldMats = {
+      fovRad,
+      camDist,
+      eyeDist: baseEyeDist,
+      nearPlane,
+      farPlane,
+      isSceneView,
+      projMat: SharedThreeWorld.computeCameraMatrices(project, baseCam || { enabled: false }, isFlat2DPreview, isSceneView).projMat,
+      viewMat: SharedThreeWorld.computeCameraMatrices(project, baseCam || { enabled: false }, isFlat2DPreview, isSceneView).viewMat,
+      cam: baseCam
+    };
+    const threeData = this._collectThreeWorldFrameData(project, frame, mediaMap, isFlat2DPreview, allowPending, baseCam);
+    let threeBackdropSynced = false;
+    if (!isTransparentNativePass && !isFlat2DPreview) {
+      const bdCanvas = SharedThreeWorld.renderWorldBackdrop(
+        project,
+        frame,
+        worldMats,
+        threeData.renderItems,
+        threeData.lightsData,
+        threeData.particleBatches,
+        outW,
+        outH
+      );
+      if (bdCanvas) {
+        threeBackdropSynced = true;
+        this.getOrCreateTexture(compositor, '__three_world_bg', bdCanvas, ++this._threeWorldTexTick);
+        this._resetDefaultShaderUniforms(compositor);
+        this.bindCompositorQuadBuffer(compositor, compositor.posBuf);
+        gl.disable(gl.DEPTH_TEST);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.uniformMatrix4fv(uMvp, false, Mat4.scaleInPlace(Mat4.identityInto(bgMat), 2, 2, 1));
+        gl.uniform2f(uTexel, 1 / Math.max(1, outW), 1 / Math.max(1, outH));
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+    }
+
     for (let s = samples - 1; s >= 0; s--) {
       const subFrame = samples === 1 ? frame : frame - (s / samples) * 0.65;
       const masterAlpha = samples === 1 ? 1.0 : (s === 0 ? 0.85 : 0.22);
@@ -7359,7 +7567,8 @@ export class RendererEngine {
         const layer = orderedLayers
           ? orderedLayers[idx]
           : ((samples === 1 && framePlan) ? project.layers[framePlan.visibleIndices[idx]] : project.layers[idx]);
-        if (!layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera') continue;
+        if (!layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera' || layer.type === 'light3d') continue;
+        if (threeData.threeRenderedIds.has(layer.id)) continue;
         if (allowPending && this.offloadedLayerIds.has(layer.id)) continue;
         if (!subJuncMap?.has(layer.id) && (subFrame < layer.startFrame || subFrame > layer.endFrame)) continue;
 
@@ -7424,7 +7633,7 @@ export class RendererEngine {
               layerParentTf,
               tf,
               trState,
-              { isSceneView, camDist, nearPlane }
+              { isSceneView, camDist, nearPlane, camPose: subCam }
             );
             if (particleList.length === 0) continue;
 
@@ -7844,6 +8053,30 @@ export class RendererEngine {
     }
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(true);
+    if (threeData.renderItems.length > 0 || threeData.particleBatches.length > 0) {
+      const fgCanvas = SharedThreeWorld.renderWorldForeground(
+        project,
+        frame,
+        worldMats,
+        threeData.renderItems,
+        threeData.lightsData,
+        threeData.particleBatches,
+        outW,
+        outH,
+        threeBackdropSynced
+      );
+      if (fgCanvas) {
+        this.getOrCreateTexture(compositor, '__three_world_fg', fgCanvas, ++this._threeWorldTexTick);
+        this._resetDefaultShaderUniforms(compositor);
+        this.bindCompositorQuadBuffer(compositor, compositor.posBuf);
+        gl.disable(gl.DEPTH_TEST);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.uniformMatrix4fv(uMvp, false, Mat4.scaleInPlace(Mat4.identityInto(bgMat), 2, 2, 1));
+        gl.uniform2f(uTexel, 1 / Math.max(1, outW), 1 / Math.max(1, outH));
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+    }
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   }
 
@@ -7865,6 +8098,27 @@ export class RendererEngine {
     ctx.scale(w / project.width, h / project.height);
 
     const cam = this.resolveEffectiveCamera(project, frame, isFlat2DPreview, allowPending);
+    const isSceneView2d = !isFlat2DPreview && cam.enabled && allowPending && Boolean(this.viewport3D?.enabled) && this.viewport3D?.viewMode === 'scene';
+    const worldMats2d = SharedThreeWorld.computeCameraMatrices(project, cam, isFlat2DPreview, isSceneView2d);
+    const threeData2d = this._collectThreeWorldFrameData(project, frame, mediaMap, isFlat2DPreview, allowPending, cam);
+    let threeSynced2d = false;
+    if (!(allowPending && this.offloadBackground) && !isFlat2DPreview) {
+      const bd2d = SharedThreeWorld.renderWorldBackdrop(
+        project,
+        frame,
+        worldMats2d,
+        threeData2d.renderItems,
+        threeData2d.lightsData,
+        threeData2d.particleBatches,
+        w,
+        h
+      );
+      if (bd2d) {
+        threeSynced2d = true;
+        ctx.drawImage(bd2d, 0, 0, project.width, project.height);
+      }
+    }
+
     const framePlan2d = computeVisibleLayerPlan(project, frame, {
       mediaMap,
       isFlat2D: isFlat2DPreview && !cam.enabled,
@@ -7888,7 +8142,8 @@ export class RendererEngine {
     const vis2d = framePlan2d.visibleIndices;
     for (let vi = vis2d.length - 1; vi >= 0; vi--) {
       const layer = project.layers[vis2d[vi]];
-      if (!layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera') continue;
+      if (!layer.visible || layer.type === 'audio' || layer.type === 'group' || layer.type === 'camera' || layer.type === 'light3d') continue;
+      if (threeData2d.threeRenderedIds.has(layer.id)) continue;
       if (allowPending && this.offloadedLayerIds.has(layer.id)) continue;
       if (!junc2dMap?.has(layer.id) && (frame < layer.startFrame || frame > layer.endFrame)) continue;
 
@@ -8044,7 +8299,8 @@ export class RendererEngine {
             isFlat2DPreview,
             layerParentTf,
             tf,
-            trState
+            trState,
+            { camPose: cam }
           );
           if (particleList.length === 0) continue;
 
@@ -8352,6 +8608,22 @@ export class RendererEngine {
         }
       }
     }
+    if (threeData2d.renderItems.length > 0 || threeData2d.particleBatches.length > 0) {
+      const fg2d = SharedThreeWorld.renderWorldForeground(
+        project,
+        frame,
+        worldMats2d,
+        threeData2d.renderItems,
+        threeData2d.lightsData,
+        threeData2d.particleBatches,
+        w,
+        h,
+        threeSynced2d
+      );
+      if (fg2d) {
+        ctx.drawImage(fg2d, 0, 0, project.width, project.height);
+      }
+    }
     ctx.restore();
   }
 
@@ -8488,6 +8760,15 @@ export class RendererEngine {
     const axisLock = this.viewport3D?.axisLock || 'free';
     const segEpsW = Math.max(12, (mats.nearPlane || 16) * 0.85);
     const rcPose = isSceneView ? this.resolveRenderCameraPose(project, frame, true) : null;
+    const activeLightsOverlay = isSceneView
+      ? (project?.layers || [])
+          .filter((l) => l && l.visible && l.type === 'light3d' && frame >= l.startFrame && frame <= l.endFrame)
+          .map((l) => {
+            const tf = this.resolveEffectiveTransform(l, frame, true);
+            const lp = KeyframeEngine.resolveLightAtFrame(l, frame);
+            return { ...lp, x: tf.x || 0, y: tf.y || 0, z: tf.z || 0 };
+          })
+      : null;
     const threeRendered = SharedThreeWorld.renderSceneWorldToOverlay(
       octx,
       project,
@@ -8495,7 +8776,8 @@ export class RendererEngine {
       rcPose,
       ow,
       oh,
-      isSceneView
+      isSceneView,
+      activeLightsOverlay
     );
 
     octx.save();

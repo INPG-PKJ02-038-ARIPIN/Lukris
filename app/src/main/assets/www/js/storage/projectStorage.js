@@ -99,6 +99,49 @@ function runIdbTxWithTimeout(db, storeName, mode, execFn, timeoutMs = 4500) {
   });
 }
 
+export const DEFAULT_WORLD_3D = {
+  ambientColor: '#dbeafe',
+  ambientIntensity: 0.72,
+  skybox: 'none', // 'none' | 'studio_soft' | 'sunset_horizon' | 'night_cosmos' | 'cyber_neon' | 'aurora_sky' | 'daylight_clouds'
+  skyboxIntensity: 1.0,
+  fogEnabled: false,
+  fogMode: 'linear', // 'linear' | 'exp2'
+  fogColor: '#0b1220',
+  fogNear: 500,
+  fogFar: 2600,
+  fogDensity: 0.00055,
+  floorEnabled: false,
+  floorY: -280,
+  floorColor: '#0f172a',
+  floorMirror: 0.42,
+  floorRoughness: 0.25,
+  floorGrid: true,
+  shadowsEnabled: true
+};
+
+export function normalizeWorld3D(rawWorld = null) {
+  const src = rawWorld && typeof rawWorld === 'object' ? rawWorld : {};
+  return {
+    ambientColor: typeof src.ambientColor === 'string' ? src.ambientColor : DEFAULT_WORLD_3D.ambientColor,
+    ambientIntensity: Number.isFinite(Number(src.ambientIntensity)) ? Math.max(0, Math.min(3, Number(src.ambientIntensity))) : DEFAULT_WORLD_3D.ambientIntensity,
+    skybox: typeof src.skybox === 'string' && src.skybox ? src.skybox : DEFAULT_WORLD_3D.skybox,
+    skyboxIntensity: Number.isFinite(Number(src.skyboxIntensity)) ? Math.max(0.1, Math.min(3, Number(src.skyboxIntensity))) : DEFAULT_WORLD_3D.skyboxIntensity,
+    fogEnabled: Boolean(src.fogEnabled),
+    fogMode: src.fogMode === 'exp2' ? 'exp2' : 'linear',
+    fogColor: typeof src.fogColor === 'string' ? src.fogColor : DEFAULT_WORLD_3D.fogColor,
+    fogNear: Number.isFinite(Number(src.fogNear)) ? Math.max(20, Number(src.fogNear)) : DEFAULT_WORLD_3D.fogNear,
+    fogFar: Number.isFinite(Number(src.fogFar)) ? Math.max(120, Number(src.fogFar)) : DEFAULT_WORLD_3D.fogFar,
+    fogDensity: Number.isFinite(Number(src.fogDensity)) ? Math.max(0.00005, Math.min(0.02, Number(src.fogDensity))) : DEFAULT_WORLD_3D.fogDensity,
+    floorEnabled: Boolean(src.floorEnabled),
+    floorY: Number.isFinite(Number(src.floorY)) ? Number(src.floorY) : DEFAULT_WORLD_3D.floorY,
+    floorColor: typeof src.floorColor === 'string' ? src.floorColor : DEFAULT_WORLD_3D.floorColor,
+    floorMirror: Number.isFinite(Number(src.floorMirror)) ? Math.max(0, Math.min(1, Number(src.floorMirror))) : DEFAULT_WORLD_3D.floorMirror,
+    floorRoughness: Number.isFinite(Number(src.floorRoughness)) ? Math.max(0.02, Math.min(1, Number(src.floorRoughness))) : DEFAULT_WORLD_3D.floorRoughness,
+    floorGrid: src.floorGrid !== false,
+    shadowsEnabled: src.shadowsEnabled !== false
+  };
+}
+
 export function createEmptyProject(name = 'Untitled Project', options = {}) {
   const fps = options.fps || 60;
   const durationSec = options.durationSec || 10;
@@ -115,6 +158,7 @@ export function createEmptyProject(name = 'Untitled Project', options = {}) {
     backgroundMode: options.backgroundMode || 'color', // 'color' | 'gradient' | 'blur'
     backgroundGradient: options.backgroundGradient || ['#0F172A', '#1E1B4B'],
     backgroundBlurLevel: options.backgroundBlurLevel ?? 2,
+    world3d: normalizeWorld3D(options.world3d),
     camera: {
       enabled: false,
       motionBlur: defaultMotionBlur,
@@ -186,6 +230,7 @@ export function deserializeProject(jsonString) {
     ...base,
     ...raw,
     id: raw.id || uid('proj'),
+    world3d: normalizeWorld3D(raw.world3d),
     camera: {
       ...base.camera,
       ...(raw.camera || {}),

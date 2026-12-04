@@ -13,6 +13,35 @@ export const SPEED_CURVE_PRESETS = {
   flashOut: { label: 'Flash Out', pts: [[0, 1.0], [0.65, 1.0], [1, 2.8]] }
 };
 
+export const MATERIAL_3D_PRESETS = {
+  matte: { id: 'matte', label: 'Matte', metalness: 0.06, roughness: 0.85, emissiveIntensity: 0, opacity: 1 },
+  metal: { id: 'metal', label: 'Metal', metalness: 0.92, roughness: 0.22, emissiveIntensity: 0, opacity: 1 },
+  gold: { id: 'gold', label: 'Emas', metalness: 0.96, roughness: 0.18, emissiveIntensity: 0.05, tintColor: '#FBBF24', opacity: 1 },
+  glass: { id: 'glass', label: 'Kaca', metalness: 0.10, roughness: 0.06, emissiveIntensity: 0, opacity: 0.62 },
+  glossy: { id: 'glossy', label: 'Glossy', metalness: 0.28, roughness: 0.12, emissiveIntensity: 0, opacity: 1 },
+  neon: { id: 'neon', label: 'Neon', metalness: 0.15, roughness: 0.28, emissiveIntensity: 1.35, opacity: 1 }
+};
+
+export const DEFAULT_MATERIAL_3D = {
+  enabled: false,
+  preset: 'matte',
+  metalness: 0.06,
+  roughness: 0.85,
+  bevel: 1.5,
+  emissiveIntensity: 0,
+  tintColor: '',
+  castShadow: true,
+  receiveShadow: true
+};
+
+export const LIGHT_3D_PRESETS = {
+  spot: { id: 'spot', label: 'Spotlight', color: '#FFFFFF', intensity: 1.85, angle: 38, penumbra: 0.45, distance: 3400, castShadow: true },
+  point: { id: 'point', label: 'Point Light', color: '#FFE4B5', intensity: 1.7, angle: 60, penumbra: 0.5, distance: 2800, castShadow: true },
+  directional: { id: 'directional', label: 'Sun / Dir', color: '#FFFBEB', intensity: 1.45, angle: 45, penumbra: 0.3, distance: 5200, castShadow: true }
+};
+
+export const SHAPE_3D_PRIMITIVES = new Set(['cube', 'sphere', 'cylinder', 'cone', 'torus']);
+
 export function createBaseLayer(type, name, project, overrides = {}) {
   const fps = project.fps || 30;
   const defaultLen = Math.min(project.durationFrames, fps * 4);
@@ -152,7 +181,13 @@ export function createBaseLayer(type, name, project, overrides = {}) {
     audioProps: overrides.audioProps || null,
     trackData: overrides.trackData || null,
     pinnedSourceLayerId: overrides.pinnedSourceLayerId || null,
-    envProps: overrides.envProps || null
+    envProps: overrides.envProps || null,
+    material3d: {
+      ...DEFAULT_MATERIAL_3D,
+      ...(overrides.material3d || {})
+    },
+    lightProps: overrides.lightProps ? deepClone(overrides.lightProps) : null,
+    modelProps: overrides.modelProps ? deepClone(overrides.modelProps) : null
   };
 }
 
@@ -471,32 +506,116 @@ export const TimelineEngine = {
       rectangle: 'Rectangle',
       circle: 'Circle',
       ellipse: 'Ellipse',
-      line: 'Line'
+      line: 'Line',
+      cube: 'Kubus 3D',
+      sphere: 'Bola 3D',
+      cylinder: 'Silinder 3D',
+      cone: 'Kerucut 3D',
+      torus: 'Donat 3D'
     };
+    const isPrimitive3D = SHAPE_3D_PRIMITIVES.has(shapeType);
     const {
       shapeProps: shapePropsOverride,
       transform: transformOverride,
+      material3d: material3dOverride,
       endFrame: endFrameOverride,
       name: nameOverride,
       width: widthOverride,
       height: heightOverride,
       ...restOverrides
     } = overrides || {};
+    const baseTransform = isPrimitive3D
+      ? { extrudeDepth: shapeType === 'cube' ? 220 : 180, ...(transformOverride || {}) }
+      : transformOverride;
+    const baseMat3D = isPrimitive3D
+      ? { ...MATERIAL_3D_PRESETS.metal, enabled: true, preset: 'metal', bevel: 2, castShadow: true, receiveShadow: true, ...(material3dOverride || {}) }
+      : material3dOverride;
     return createBaseLayer('shape', nameOverride || labelMap[shapeType] || 'Shape', project, {
       startFrame,
       endFrame: endFrameOverride ?? (startFrame + Math.max(15, len)),
-      width: widthOverride ?? (shapeType === 'ellipse' ? 320 : 240),
-      height: heightOverride ?? (shapeType === 'line' ? 12 : shapeType === 'ellipse' ? 180 : 240),
-      transform: transformOverride,
+      width: widthOverride ?? (shapeType === 'ellipse' ? 320 : (isPrimitive3D ? 220 : 240)),
+      height: heightOverride ?? (shapeType === 'line' ? 12 : shapeType === 'ellipse' ? 180 : (isPrimitive3D ? 220 : 240)),
+      transform: baseTransform,
+      material3d: baseMat3D,
       ...restOverrides,
       shapeProps: {
         shapeType,
-        fillColor: '#7C4DFF',
+        fillColor: isPrimitive3D ? '#60A5FA' : '#7C4DFF',
         strokeColor: '#A3FF12',
-        strokeWidth: shapeType === 'line' ? 8 : 3,
+        strokeWidth: shapeType === 'line' ? 8 : (isPrimitive3D ? 0 : 3),
         cornerRadius: shapeType === 'rectangle' ? 20 : 0,
         ...(shapePropsOverride || {})
       }
+    });
+  },
+
+  createLight3DLayer(project, lightType = 'spot', startFrame = 0, overrides = {}) {
+    const fps = Math.max(1, project?.fps || 30);
+    const len = Math.max(fps * 4, Math.min((project?.durationFrames || fps * 6) - startFrame, fps * 6));
+    const preset = LIGHT_3D_PRESETS[lightType] || LIGHT_3D_PRESETS.spot;
+    const safeStart = Math.max(0, Math.round(startFrame || 0));
+    const lp = {
+      lightType: preset.id,
+      color: preset.color,
+      intensity: preset.intensity,
+      angle: preset.angle,
+      penumbra: preset.penumbra,
+      distance: preset.distance,
+      castShadow: preset.castShadow,
+      targetX: 0,
+      targetY: 0,
+      targetZ: 0,
+      ...(overrides.lightProps || {})
+    };
+    return createBaseLayer('light3d', overrides.name || `Light · ${preset.label}`, project, {
+      trackRole: 'overlay',
+      startFrame: safeStart,
+      endFrame: overrides.endFrame ?? (safeStart + Math.max(15, len)),
+      width: 110,
+      height: 110,
+      transform: {
+        x: 240,
+        y: -260,
+        z: 420,
+        ...(overrides.transform || {})
+      },
+      ...overrides,
+      lightProps: lp
+    });
+  },
+
+  createModel3DLayer(project, mediaItem, startFrame = 0, overrides = {}) {
+    const fps = Math.max(1, project?.fps || 30);
+    const len = Math.max(fps * 4, Math.min((project?.durationFrames || fps * 6) - startFrame, fps * 6));
+    const safeStart = Math.max(0, Math.round(startFrame || 0));
+    const mp = {
+      animClipIndex: 0,
+      animSpeed: 1.0,
+      animLoop: true,
+      modelScale: 1.0,
+      materialPreset: 'original',
+      castShadow: true,
+      receiveShadow: true,
+      ...(overrides.modelProps || {})
+    };
+    return createBaseLayer('model3d', overrides.name || mediaItem?.name || 'Model 3D', project, {
+      trackRole: 'overlay',
+      startFrame: safeStart,
+      endFrame: overrides.endFrame ?? (safeStart + Math.max(15, len)),
+      mediaId: mediaItem?.id || overrides.mediaId || null,
+      width: overrides.width || 340,
+      height: overrides.height || 340,
+      transform: {
+        x: 0,
+        y: 0,
+        z: 0,
+        scaleX: 1,
+        scaleY: 1,
+        scaleZ: 1,
+        ...(overrides.transform || {})
+      },
+      ...overrides,
+      modelProps: mp
     });
   },
 
@@ -541,6 +660,7 @@ export const TimelineEngine = {
       opacity: preset.opacity,
       glow: preset.glow,
       additive: Boolean(preset.additive),
+      followCamera: Boolean(overrides.envProps?.followCamera),
       seed: Math.floor(Math.random() * 900000) + 1000,
       colorSeed: Math.floor(Math.random() * 900000) + 1000,
       ...(overrides.envProps || {})
@@ -557,8 +677,12 @@ export const TimelineEngine = {
     });
   },
 
-  evaluateEnvironmentParticles(layer, timeSec = 0, projW = 1280, projH = 720) {
+  evaluateEnvironmentParticles(layer, timeSec = 0, projW = 1280, projH = 720, camPose = null) {
     const ep = layer?.envProps || {};
+    const followCam = Boolean(ep.followCamera) && Boolean(camPose);
+    const camCX = followCam ? (Number(camPose.x) || 0) : 0;
+    const camCY = followCam ? (Number(camPose.y) || 0) : 0;
+    const camCZ = followCam ? (Number(camPose.z) || 0) : 0;
     const count = Math.max(1, Math.min(220, Math.round(Number(ep.count) || 64)));
     const seed = Math.round(Number(ep.seed) || 1337);
     const shapeHint = ep.shape || 'sphere';
@@ -714,19 +838,21 @@ export const TimelineEngine = {
         const rawX = x0 + vxNow * tNow + curlX;
         const rawY = y0 + vyNow * tNow + curlY;
         const rawZ = z0 + vzNow * tNow + curlZ;
-        const wxCycle = Math.floor((rawX + effSpreadX * 0.5) / effSpreadX);
-        const wyCycle = Math.floor((rawY + effSpreadY * 0.5) / effSpreadY);
-        const wzCycle = Math.floor((rawZ + effSpreadZ * 0.5) / effSpreadZ);
+        const wxCycle = Math.floor(((rawX - camCX) + effSpreadX * 0.5) / effSpreadX);
+        const wyCycle = Math.floor(((rawY - camCY) + effSpreadY * 0.5) / effSpreadY);
+        const wzCycle = Math.floor(((rawZ - camCZ) + effSpreadZ * 0.5) / effSpreadZ);
         cycle = ((wxCycle * 73856093) ^ (wyCycle * 19349663) ^ (wzCycle * 83492791)) | 0;
-        px = wrapSigned(rawX, effSpreadX);
-        const wrappedY = wrapSigned(rawY, effSpreadY);
-        py = wrappedY + yCloudOffset;
-        pz = wrapSigned(rawZ, effSpreadZ);
+        const relX = wrapSigned(rawX - camCX, effSpreadX);
+        const wrappedY = wrapSigned(rawY - camCY, effSpreadY);
+        const relZ = wrapSigned(rawZ - camCZ, effSpreadZ);
+        px = camCX + relX;
+        py = camCY + wrappedY + yCloudOffset;
+        pz = camCZ + relZ;
 
         // Zero-pop cubic Hermite fade on all active wrap axes down to exact 0.0
-        const edgeDistX = effSpreadX * 0.5 - Math.abs(px);
+        const edgeDistX = effSpreadX * 0.5 - Math.abs(relX);
         const edgeDistY = effSpreadY * 0.5 - Math.abs(wrappedY);
-        const edgeDistZ = effSpreadZ * 0.5 - Math.abs(pz);
+        const edgeDistZ = effSpreadZ * 0.5 - Math.abs(relZ);
         const marginX = Math.max(24, effSpreadX * 0.16);
         const marginY = Math.max(24, effSpreadY * 0.16);
         const marginZ = Math.max(24, effSpreadZ * 0.18);
@@ -818,6 +944,9 @@ export const TimelineEngine = {
   },
 
   createMediaLayer(project, mediaItem, startFrame = 0, overrides = {}) {
+    if (mediaItem?.type === 'model3d') {
+      return this.createModel3DLayer(project, mediaItem, startFrame, overrides);
+    }
     const fps = project.fps || 30;
     const rawDurFrames = Math.max(15, Math.round(((mediaItem.durationMs || 4000) / 1000) * fps));
     const endFrame = startFrame + rawDurFrames;

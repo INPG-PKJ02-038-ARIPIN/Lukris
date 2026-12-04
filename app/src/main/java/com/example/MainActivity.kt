@@ -226,6 +226,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickModel3DLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            importPickedUris(uris, "model3d")
+        } else {
+            NativeRuntimeLogStore.log("import", "info", "Pemilihan model 3D dibatalkan pengguna", "MainActivity")
+            evalJs("window.__mfNative && window.__mfNative.onMediaImportCancelled && window.__mfNative.onMediaImportCancelled();")
+        }
+    }
+
     private val pickFontLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -1098,6 +1109,20 @@ class MainActivity : ComponentActivity() {
         fun pickFontFile() {
             runOnUiThread {
                 pickFontLauncher.launch(arrayOf("font/*", "application/x-font-ttf", "application/font-sfnt", "application/octet-stream"))
+            }
+        }
+
+        @JavascriptInterface
+        fun pickModel3D() {
+            runOnUiThread {
+                try {
+                    NativeRuntimeLogStore.log("import", "info", "Membuka pemilih model 3D (.glb / .gltf)", "MainActivity")
+                    pickModel3DLauncher.launch(arrayOf("model/gltf-binary", "model/gltf+json", "application/octet-stream", "*/*"))
+                } catch (e: Exception) {
+                    NativeRuntimeLogStore.log("import", "error", "pickModel3D gagal: ${e.message}", "MainActivity")
+                    val msgLit = JSONObject.quote(e.message ?: "Gagal membuka pemilih model 3D")
+                    evalJs("window.__mfNative && window.__mfNative.onMediaImportError && window.__mfNative.onMediaImportError($msgLit);")
+                }
             }
         }
 

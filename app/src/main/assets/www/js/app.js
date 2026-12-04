@@ -5048,6 +5048,16 @@ class MotionFlowApp {
     }
   }
 
+  pickAndImportModel3D(intent = 'model3d_add') {
+    this.importIntent = intent;
+    pushMfRuntimeLog('import', 'info', `Memicu pemilih model 3D (${intent})`, 'app.js');
+    if (window.AndroidBridge?.pickModel3D) {
+      window.AndroidBridge.pickModel3D();
+    } else {
+      document.getElementById('inpModel3DFile')?.click();
+    }
+  }
+
   updateExportSpecPill() {
     const ep = this.project.exportPrefs || {};
     const res = ep.resPreset || '1080p';
@@ -5131,7 +5141,11 @@ class MotionFlowApp {
           ? 'sheetTextKeyframe'
           : sel?.type === 'shape'
             ? 'sheetShapeStyle'
-            : 'sheetClipTools';
+            : sel?.type === 'light3d'
+              ? 'sheetLight3D'
+              : sel?.type === 'model3d'
+                ? 'sheetModel3D'
+                : 'sheetClipTools';
       }
     }
     if (resolvedSheetId === 'sheetEdit') {
@@ -5141,6 +5155,8 @@ class MotionFlowApp {
       else if (subTab === 'voice') resolvedSheetId = 'sheetTtsCaps';
       else if (sel?.type === 'text') resolvedSheetId = 'sheetTextKeyframe';
       else if (sel?.type === 'shape') resolvedSheetId = 'sheetShapeStyle';
+      else if (sel?.type === 'light3d') resolvedSheetId = 'sheetLight3D';
+      else if (sel?.type === 'model3d') resolvedSheetId = 'sheetModel3D';
       else resolvedSheetId = 'sheetClipTools';
     }
     if (resolvedSheetId === 'sheetInspector') {
@@ -5149,7 +5165,11 @@ class MotionFlowApp {
         ? 'sheetTextKeyframe'
         : sel?.type === 'shape'
           ? 'sheetShapeStyle'
-          : 'sheetClipTools';
+          : sel?.type === 'light3d'
+            ? 'sheetLight3D'
+            : sel?.type === 'model3d'
+              ? 'sheetModel3D'
+              : 'sheetClipTools';
     }
     if (resolvedSheetId === 'sheetAdjust' && (subTab === 'adjust' || subTab === 'chroma')) {
       this.panels.activeAdjustSubTab = subTab;
@@ -5206,6 +5226,8 @@ class MotionFlowApp {
     else if (resolvedSheetId === 'sheetEffects') this.panels.renderEffectsPanel({ force: true });
     else if (resolvedSheetId === 'sheetCamera') this.panels.renderCameraPanel({ force: true });
     else if (resolvedSheetId === 'sheetEnvironment') this.panels.renderEnvironmentPanel({ force: true });
+    else if (resolvedSheetId === 'sheetLight3D') this.panels.renderLight3DPanel({ force: true });
+    else if (resolvedSheetId === 'sheetModel3D') this.panels.renderModel3DPanel({ force: true });
     else if (resolvedSheetId === 'sheetAdjust') this.panels.renderAdjustPanel({ force: true });
     else if (resolvedSheetId === 'sheetMask') this.panels.renderMaskPanel({ force: true });
     else if (resolvedSheetId === 'sheetTracker') this.panels.renderTrackerPanel({ force: true });
@@ -6435,6 +6457,19 @@ class MotionFlowApp {
           } else {
             this.addEnvironmentLayerAndOpen('spheres');
           }
+        }],
+        ['bi-lightbulb-fill text-warning', 'Lampu 3D', () => {
+          const ltLayer = this.project.layers.find((l) => l.type === 'light3d');
+          if (ltLayer) {
+            this.selectLayer(ltLayer.id);
+            if (!this.viewport3D.enabled) this.setViewport3DEnabled(true);
+            this.openSheet('sheetLight3D');
+          } else {
+            this.addLight3DLayerAndOpen('spot');
+          }
+        }],
+        ['bi-box-seam text-info', 'Model 3D', () => {
+          this.openSheet('sheetModel3D');
         }]
       ];
       rootItems.forEach(([ic, lbl, fn]) => container.appendChild(makeBtn(ic, lbl, fn)));
@@ -6595,6 +6630,21 @@ class MotionFlowApp {
     } else if (layer.type === 'environment') {
       ctxItems = [
         ['bi-sliders2 text-info', 'Atur Environment', () => this.openSheet('sheetEnvironment'), '', false, 'btnEnvConfigure'],
+        commonDel
+      ];
+    } else if (layer.type === 'light3d') {
+      ctxItems = [
+        ['bi-lightbulb-fill text-warning', 'Atur Lampu 3D', () => this.openSheet('sheetLight3D'), '', false, 'btnLight3DConfigure'],
+        commonAnim,
+        commonDup,
+        commonDel
+      ];
+    } else if (layer.type === 'model3d') {
+      ctxItems = [
+        ['bi-box-seam text-info', 'Atur Model 3D', () => this.openSheet('sheetModel3D'), '', false, 'btnModel3DConfigure'],
+        commonAnim,
+        ['bi-stars text-info', 'Effects', () => this.openSheet('sheetEffects')],
+        commonDup,
         commonDel
       ];
     } else {
@@ -7489,6 +7539,28 @@ class MotionFlowApp {
       this.panels.renderMediaLibrary(this.mediaItems, { force: true });
       return;
     }
+    if (intent === 'model3d_add') {
+      this.mediaPickerContext = null;
+      this.panels.renderMediaLibrary(this.mediaItems, { force: true });
+      let createdModelLayer = null;
+      this.mutateProject(() => {
+        for (const item of imported) {
+          const modelItem = item.type === 'model3d' ? item : { ...item, type: 'model3d' };
+          const layer = TimelineEngine.createModel3DLayer(this.project, modelItem, this.currentFrame);
+          TimelineEngine.addLayer(this.project, layer);
+          TimelineEngine.normalizeTrackZOrder(this.project);
+          createdModelLayer = layer;
+        }
+        if (createdModelLayer) this.selectedLayerId = createdModelLayer.id;
+      });
+      if (!this.viewport3D?.enabled) {
+        this.setViewport3DEnabled(true);
+      }
+      this.hideOpenSheets();
+      this.openSheet('sheetModel3D');
+      this.showToast(`Model 3D (${createdModelLayer?.name || imported[0]?.name || 'GLB'}) ditambahkan`);
+      return;
+    }
     if (intent === 'main_append' || intent === 'overlay_at_playhead' || intent === 'audio_at_playhead') {
       this.mediaPickerContext = null;
       this.panels.renderMediaLibrary(this.mediaItems, { force: true });
@@ -7607,10 +7679,10 @@ class MotionFlowApp {
         TimelineEngine.applyAutoRatioFromMedia(this.project, mediaItem.width, mediaItem.height);
         matchedRatioLabel = this.project.settings?.autoMatchedRatioLabel || `${this.project.width}x${this.project.height}`;
       }
-      if (mediaItem.type === 'audio' || asOverlay) {
+      if (mediaItem.type === 'model3d' || mediaItem.type === 'audio' || asOverlay) {
         createdLayer = TimelineEngine.createMediaLayer(this.project, mediaItem, this.currentFrame, {
           trackRole: mediaItem.type === 'audio' ? null : 'overlay',
-          fillCanvas: Boolean(shouldAutoMatchRatio && mediaItem.type !== 'audio')
+          fillCanvas: Boolean(shouldAutoMatchRatio && mediaItem.type !== 'audio' && mediaItem.type !== 'model3d')
         });
         TimelineEngine.addLayer(this.project, createdLayer);
         TimelineEngine.normalizeTrackZOrder(this.project);
@@ -7634,7 +7706,11 @@ class MotionFlowApp {
       this.updateExportSpecPill();
     }
     this.hideOpenSheets();
-    const targetName = asOverlay && mediaItem.type !== 'audio' ? 'Overlay' : 'Main Track';
+    if (mediaItem.type === 'model3d') {
+      if (!this.viewport3D?.enabled) this.setViewport3DEnabled(true);
+      this.openSheet('sheetModel3D');
+    }
+    const targetName = mediaItem.type === 'model3d' ? '3D World' : (asOverlay && mediaItem.type !== 'audio' ? 'Overlay' : 'Main Track');
     const autoTags = [
       matchedRatioLabel ? `Rasio ${matchedRatioLabel}` : '',
       matchedFpsLabel || ''
@@ -7874,6 +7950,25 @@ class MotionFlowApp {
     }
     this.openSheet('sheetEnvironment');
     this.showToast(`Environment 3D (${layer.name}) ditambahkan`);
+    return layer;
+  }
+
+  addLight3DLayerAndOpen(lightType = 'spot') {
+    const layer = TimelineEngine.createLight3DLayer(this.project, lightType, this.currentFrame);
+    this._lastNativeSceneJsonSent = '';
+    this.renderer?.invalidateNativeBakedChunk?.();
+    this.mutateProject(() => {
+      TimelineEngine.addLayer(this.project, layer);
+      TimelineEngine.normalizeTrackZOrder(this.project);
+      this.selectedLayerId = layer.id;
+    });
+    if (!this.viewport3D?.enabled) {
+      this.setViewport3DEnabled(true);
+    } else {
+      this.renderPreview();
+    }
+    this.openSheet('sheetLight3D');
+    this.showToast(`Lampu 3D (${layer.name}) ditambahkan`);
     return layer;
   }
 
@@ -9980,6 +10075,31 @@ class MotionFlowApp {
               ]);
               this.panels.renderMediaLibrary(this.mediaItems);
               report(100, 'Selesai');
+              return;
+            }
+
+            if (intent === 'model3d_add') {
+              this.mediaPickerContext = null;
+              this.panels.renderMediaLibrary(this.mediaItems);
+              report(78, 'Memasang Model 3D ke timeline...');
+              await this._yieldUiFrame();
+              let createdModelLayer = null;
+              this.mutateProject(() => {
+                for (const item of imported) {
+                  const modelItem = item.type === 'model3d' ? item : { ...item, type: 'model3d' };
+                  const layer = TimelineEngine.createModel3DLayer(this.project, modelItem, this.currentFrame);
+                  TimelineEngine.addLayer(this.project, layer);
+                  TimelineEngine.normalizeTrackZOrder(this.project);
+                  createdModelLayer = layer;
+                }
+                if (createdModelLayer) this.selectedLayerId = createdModelLayer.id;
+              });
+              if (!this.viewport3D?.enabled) {
+                this.setViewport3DEnabled(true);
+              }
+              this.openSheet('sheetModel3D');
+              report(100, 'Impor selesai');
+              this.showToast(`Model 3D (${createdModelLayer?.name || imported[0]?.name || 'GLB'}) ditambahkan`);
               return;
             }
 
@@ -12324,6 +12444,28 @@ class MotionFlowApp {
       window.__mfNative.onMediaImported(imported);
     };
 
+    document.getElementById('inpModel3DFile')?.addEventListener('change', async (e) => {
+      const files = [...(e.target.files || [])];
+      e.target.value = '';
+      if (files.length === 0) return;
+      const imported = files.map((f) => ({
+        id: `web_m3d_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: f.name,
+        type: 'model3d',
+        mimeType: f.name.toLowerCase().endsWith('.gltf') ? 'model/gltf+json' : 'model/gltf-binary',
+        url: URL.createObjectURL(f),
+        thumbUrl: '',
+        width: 400,
+        height: 400,
+        durationMs: 5000,
+        sizeBytes: f.size
+      }));
+      if (this.importIntent !== 'model3d_add') {
+        this.importIntent = 'model3d_add';
+      }
+      window.__mfNative.onMediaImported(imported);
+    });
+
     document.getElementById('btnBannerFindMissingMedia')?.addEventListener('click', () => {
       this.startRelocateMissingMedia();
     });
@@ -12434,6 +12576,23 @@ class MotionFlowApp {
     document.getElementById('btnAddEnvironmentLayer')?.addEventListener('click', () => {
       this.addEnvironmentLayerAndOpen('spheres');
     });
+    document.getElementById('btnAddLight3DLayer')?.addEventListener('click', () => {
+      this.addLight3DLayerAndOpen('spot');
+    });
+    document.getElementById('btnAddModel3DLayer')?.addEventListener('click', () => {
+      this.hideOpenSheets();
+      this.pickAndImportModel3D('model3d_add');
+    });
+    const addShape3DAndOpen = (primType) => {
+      const layer = TimelineEngine.createShapeLayer(this.project, primType, this.currentFrame);
+      addAndSelect(layer);
+      if (!this.viewport3D?.enabled) this.setViewport3DEnabled(true);
+      this.openSheet('sheetShapeStyle');
+    };
+    document.getElementById('btnAddShapeCube')?.addEventListener('click', () => addShape3DAndOpen('cube'));
+    document.getElementById('btnAddShapeSphere')?.addEventListener('click', () => addShape3DAndOpen('sphere'));
+    document.getElementById('btnAddShapeCylinder')?.addEventListener('click', () => addShape3DAndOpen('cylinder'));
+    document.getElementById('btnAddShapeTorus')?.addEventListener('click', () => addShape3DAndOpen('torus'));
     this._bindMediaPreviewOverlayEvents();
 
     // Doodle Draw Modal bindings

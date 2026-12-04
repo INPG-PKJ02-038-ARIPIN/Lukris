@@ -16,7 +16,9 @@ const LAYER_ICONS = {
   group: 'bi-collection text-light',
   adjustment: 'bi-sliders2-vertical text-warning',
   camera: 'bi-camera-video-fill text-info',
-  environment: 'bi-snow2 text-info'
+  environment: 'bi-snow2 text-info',
+  light3d: 'bi-lightbulb-fill text-warning',
+  model3d: 'bi-box-seam text-info'
 };
 
 export const TIMELINE_LEFT_PAD = 12;

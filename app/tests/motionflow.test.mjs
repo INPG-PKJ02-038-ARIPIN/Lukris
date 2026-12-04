@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { KEYFRAME_LANE_GROUPS, CAMERA_LANE_GROUPS, CUBIC_BEZIER_PRESETS, KeyframeEngine, EASING_TYPES } from '../src/main/assets/www/js/engine/keyframeEngine.js';
+import { KEYFRAME_LANE_GROUPS, CAMERA_LANE_GROUPS, LIGHT_LANE_GROUPS, CUBIC_BEZIER_PRESETS, KeyframeEngine, EASING_TYPES } from '../src/main/assets/www/js/engine/keyframeEngine.js';
 import { GsapMotionEngine } from '../src/main/assets/www/js/engine/gsapEngine.js';
-import { SharedThreeWorld, ThreeWorldEngine } from '../src/main/assets/www/js/engine/threeWorldEngine.js';
+import { SKYBOX_PRESETS, SharedThreeWorld, ThreeWorldEngine, extractContoursFromBinaryMask } from '../src/main/assets/www/js/engine/threeWorldEngine.js';
+import { buildThreeFromGltfJson, parseGlbBuffer } from '../src/main/assets/www/js/engine/gltfLoader3D.js';
 import {
   DEFAULT_CHUNK_BYTES,
   readBlobInChunks,
@@ -31,12 +32,19 @@ import {
   estimateInterFrameMotion,
   getStabilizerAtFrame
 } from '../src/main/assets/www/js/engine/stabilizerEngine.js';
-import { TimelineEngine, ENVIRONMENT_RANDOM_PALETTE, computeDefaultEnvSpread } from '../src/main/assets/www/js/engine/timelineEngine.js';
+import {
+  TimelineEngine,
+  ENVIRONMENT_RANDOM_PALETTE,
+  MATERIAL_3D_PRESETS,
+  LIGHT_3D_PRESETS,
+  SHAPE_3D_PRIMITIVES,
+  computeDefaultEnvSpread
+} from '../src/main/assets/www/js/engine/timelineEngine.js';
 import { AudioEngine, detectBeatsFromPcm } from '../src/main/assets/www/js/engine/audioEngine.js';
 import fs from 'node:fs';
 import { parseSrtOrLyrics, FILTER_PRESETS, VIDEO_EFFECT_PRESETS, TRANSITION_PRESETS, TRANSITION_CATEGORIES, ANIMATION_CATALOG, getAnimationCatalogForLayerType, FONT_PRESETS, TEXT_TEMPLATES, TEXT_TEMPLATE_CATEGORIES, MASK_PRESETS, STICKER_PACK, resolveTextTemplate } from '../src/main/assets/www/js/engine/capcutCatalog.js';
 import { ExportEngine } from '../src/main/assets/www/js/export/exportEngine.js';
-import { HistoryManager, createEmptyProject, deserializeProject, serializeProject } from '../src/main/assets/www/js/storage/projectStorage.js';
+import { HistoryManager, DEFAULT_WORLD_3D, normalizeWorld3D, createEmptyProject, deserializeProject, serializeProject } from '../src/main/assets/www/js/storage/projectStorage.js';
 import { TaskQueueManager } from '../src/main/assets/www/js/utils/taskQueue.js';
 import { captureHorizontalScrollState, restoreHorizontalScrollState } from '../src/main/assets/www/js/utils/scrollPreserver.js';
 import {
@@ -7868,5 +7876,232 @@ test('GPU Native GLES Chroma Key supports Tolerance, Intensity, Edge Softness, S
   assert.ok(panelsJs.includes('buildChromaKeyCardHtml') && panelsJs.includes('fxChromaInt') && panelsJs.includes('Tolerance') && panelsJs.includes('Edge Softness') && panelsJs.includes('Spill Suppression'));
   assert.ok(appJs.includes('pushRealtimeChromaUniforms') && appJs.includes('updateNativeChromaParams'));
 });
+
+test('Three.js 3D Expansion: PBR Text/Shapes, 3D Studio Lights, World Skybox/Fog/Floor & Camera Particles, and GLB/GLTF Import', async () => {
+  // 1) GLB v2 binary parser + GLTF Three.js mesh builder
+  const gltfDoc = {
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ name: 'TriNode', mesh: 0 }],
+    meshes: [{
+      primitives: [{
+        attributes: { POSITION: 0 },
+        indices: 1,
+        material: 0
+      }]
+    }],
+    materials: [{
+      name: 'GoldMat',
+      pbrMetallicRoughness: {
+        baseColorFactor: [1, 0.85, 0.25, 1],
+        metallicFactor: 0.92,
+        roughnessFactor: 0.18
+      }
+    }],
+    buffers: [{ byteLength: 48 }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 36 },
+      { buffer: 0, byteOffset: 36, byteLength: 12 }
+    ],
+    accessors: [
+      { bufferView: 0, byteOffset: 0, componentType: 5126, count: 3, type: 'VEC3' },
+      { bufferView: 1, byteOffset: 0, componentType: 5123, count: 3, type: 'SCALAR' }
+    ]
+  };
+  const binBytes = new Uint8Array(48);
+  const binView = new DataView(binBytes.buffer);
+  // 3 vertices (9 floats)
+  [0, 0, 0, 1, 0, 0, 0, 1, 0].forEach((v, i) => binView.setFloat32(i * 4, v, true));
+  // 3 uint16 indices
+  [0, 1, 2].forEach((idx, i) => binView.setUint16(36 + i * 2, idx, true));
+
+  const jsonBytesRaw = new TextEncoder().encode(JSON.stringify(gltfDoc));
+  const jsonPaddedLen = Math.ceil(jsonBytesRaw.length / 4) * 4;
+  const binPaddedLen = Math.ceil(binBytes.length / 4) * 4;
+  const totalGlbLen = 12 + 8 + jsonPaddedLen + 8 + binPaddedLen;
+  const glbBuf = new ArrayBuffer(totalGlbLen);
+  const glbView = new DataView(glbBuf);
+  const glbOut = new Uint8Array(glbBuf);
+  glbView.setUint32(0, 0x46546c67, true); // 'glTF'
+  glbView.setUint32(4, 2, true);
+  glbView.setUint32(8, totalGlbLen, true);
+  // JSON chunk
+  glbView.setUint32(12, jsonPaddedLen, true);
+  glbView.setUint32(16, 0x4e4f534a, true); // 'JSON'
+  glbOut.set(jsonBytesRaw, 20);
+  for (let i = jsonBytesRaw.length; i < jsonPaddedLen; i++) glbOut[20 + i] = 0x20;
+  // BIN chunk
+  const binHeaderOff = 20 + jsonPaddedLen;
+  glbView.setUint32(binHeaderOff, binPaddedLen, true);
+  glbView.setUint32(binHeaderOff + 4, 0x004e4942, true); // 'BIN\0'
+  glbOut.set(binBytes, binHeaderOff + 8);
+
+  const parsedGlb = parseGlbBuffer(glbBuf);
+  assert.equal(parsedGlb.gltf.asset.version, '2.0');
+  assert.ok(parsedGlb.binChunk instanceof ArrayBuffer);
+  assert.equal(parsedGlb.gltf.materials[0].name, 'GoldMat');
+
+  const builtModel = await buildThreeFromGltfJson(parsedGlb.gltf, [parsedGlb.binChunk]);
+  assert.ok(builtModel.scene, 'GLTF builder produces root Three.js Group');
+  assert.equal(builtModel.animations.length, 0);
+  assert.ok(builtModel.stats.meshCount >= 1 && builtModel.stats.vertexCount >= 3, 'GLTF mesh & vertices extracted');
+
+  // Also test plain UTF-8 GLTF fallback in parseGlbBuffer
+  const rawGltfBytes = new TextEncoder().encode(JSON.stringify({ asset: { version: '2.0' }, nodes: [{ name: 'Root' }] }));
+  const parsedJsonGltf = parseGlbBuffer(rawGltfBytes.buffer);
+  assert.equal(parsedJsonGltf.gltf.nodes[0].name, 'Root');
+  assert.equal(parsedJsonGltf.binChunk, null);
+
+  // 2) Marching-Squares binary mask contour extraction (outer square + hole)
+  const mw = 24;
+  const mh = 24;
+  const alphaMask = new Uint8Array(mw * mh);
+  for (let y = 3; y < 21; y++) {
+    for (let x = 3; x < 21; x++) {
+      const inHole = x >= 9 && x <= 14 && y >= 9 && y <= 14;
+      alphaMask[y * mw + x] = inHole ? 0 : 255;
+    }
+  }
+  const contours = extractContoursFromBinaryMask(alphaMask, mw, mh, 96);
+  assert.ok(contours.length >= 1, 'Extracts at least outer contour from binary alpha mask');
+  assert.ok(contours[0].outer && contours[0].outer.length >= 3, 'Outer contour has valid vertices');
+  assert.ok(contours[0].holes.length >= 1, 'Captures nested cutout hole inside solid contour');
+
+  // 3) TimelineEngine & ProjectStorage: 3D Primitives, PBR Material, Light3D, Model3D, World3D & followCamera Particles
+  assert.ok(MATERIAL_3D_PRESETS.gold && MATERIAL_3D_PRESETS.glass && MATERIAL_3D_PRESETS.neon);
+  assert.ok(LIGHT_3D_PRESETS.spot && LIGHT_3D_PRESETS.point && LIGHT_3D_PRESETS.directional);
+  assert.ok(SHAPE_3D_PRIMITIVES.has('cube') && SHAPE_3D_PRIMITIVES.has('sphere') && SHAPE_3D_PRIMITIVES.has('torus'));
+  assert.ok(SKYBOX_PRESETS.some((p) => p.id === 'studio_soft') && SKYBOX_PRESETS.some((p) => p.id === 'sunset_horizon') && SKYBOX_PRESETS.some((p) => p.id === 'cyber_neon'));
+
+  const proj = createEmptyProject('Three3DExpansionTest', { width: 1080, height: 1920, fps: 30, durationSec: 6 });
+  assert.deepEqual(proj.world3d, DEFAULT_WORLD_3D, 'New project initializes default world3d config');
+  proj.world3d = normalizeWorld3D({
+    skybox: 'neon_grid',
+    skyboxIntensity: 1.35,
+    fogEnabled: true,
+    fogMode: 'exp2',
+    fogDensity: 0.0024,
+    floorEnabled: true,
+    floorMirror: 0.65,
+    floorRoughness: 0.15,
+    shadowsEnabled: true
+  });
+
+  // 3D Primitive shape auto-enables PBR material3d
+  const cubeLayer = TimelineEngine.createShapeLayer(proj, 'cube', 0);
+  cubeLayer.material3d.preset = 'gold';
+  cubeLayer.material3d.metalness = 0.94;
+  cubeLayer.material3d.roughness = 0.16;
+  TimelineEngine.addLayer(proj, cubeLayer);
+  assert.equal(cubeLayer.material3d.enabled, true, '3D primitive auto-enables material3d PBR');
+
+  // Extruded solid 3D text
+  const text3d = TimelineEngine.createTextLayer(proj, 0);
+  text3d.textProps.text = 'LUKRIS 3D';
+  text3d.transform.extrudeDepth = 44;
+  text3d.material3d.enabled = true;
+  text3d.material3d.preset = 'glass';
+  TimelineEngine.addLayer(proj, text3d);
+
+  // Studio 3D Light with keyframeable properties
+  const spotLight = TimelineEngine.createLight3DLayer(proj, 'spot', 0);
+  TimelineEngine.addLayer(proj, spotLight);
+  assert.equal(spotLight.type, 'light3d');
+  assert.ok(LIGHT_LANE_GROUPS.some((g) => g.props.includes('lightColor')));
+  KeyframeEngine.setKeyframe(spotLight, 'lightColor', 0, '#ffffff');
+  KeyframeEngine.setKeyframe(spotLight, 'lightColor', 60, '#ff3366');
+  KeyframeEngine.setKeyframe(spotLight, 'lightIntensity', 0, 1.0);
+  KeyframeEngine.setKeyframe(spotLight, 'lightIntensity', 60, 3.0);
+  KeyframeEngine.setKeyframe(spotLight, 'targetX', 0, -100);
+  KeyframeEngine.setKeyframe(spotLight, 'targetX', 60, 100);
+
+  const midLight = KeyframeEngine.resolveLightAtFrame(spotLight, 30);
+  assert.ok(Math.abs(midLight.intensity - 2.0) < 0.05, `Light intensity interpolates cleanly (${midLight.intensity})`);
+  assert.ok(Math.abs(midLight.targetX) < 1, `Light targetX interpolates cleanly (${midLight.targetX})`);
+  assert.notEqual(midLight.color.toLowerCase(), '#ffffff', 'Light color interpolates cleanly between keyframes');
+
+  // Imported GLB/GLTF model3d layer + animTime keyframe
+  const modelMedia = {
+    id: 'm_glb_1',
+    type: 'model3d',
+    name: 'Robot.glb',
+    fileName: 'robot.glb',
+    url: 'https://appassets.androidplatform.net/media/robot.glb',
+    width: 400,
+    height: 400,
+    durationMs: 5000
+  };
+  const modelLayer = TimelineEngine.createModel3DLayer(proj, modelMedia, 0);
+  TimelineEngine.addLayer(proj, modelLayer);
+  assert.equal(modelLayer.type, 'model3d');
+  KeyframeEngine.setKeyframe(modelLayer, 'animTime', 0, 0);
+  KeyframeEngine.setKeyframe(modelLayer, 'animTime', 60, 3.0);
+  assert.ok(Math.abs(KeyframeEngine.getValueAtFrame(modelLayer, 'animTime', 30, 0) - 1.5) < 0.05);
+
+  // Camera-following 3D particles offset by camPose
+  const envFollow = TimelineEngine.createEnvironmentLayer(proj, 'snow', 0);
+  envFollow.envProps.followCamera = true;
+  envFollow.envProps.is3d = true;
+  TimelineEngine.addLayer(proj, envFollow);
+  const particlesOrigin = TimelineEngine.evaluateEnvironmentParticles(envFollow, 1.0, proj.width, proj.height, { x: 0, y: 0, z: 0 });
+  const particlesMoved = TimelineEngine.evaluateEnvironmentParticles(envFollow, 1.0, proj.width, proj.height, { x: 5000, y: -2500, z: 4000 });
+  assert.ok(particlesOrigin.length > 0 && particlesMoved.length === particlesOrigin.length);
+  const avgOriginX = particlesOrigin.reduce((s, p) => s + p.x, 0) / particlesOrigin.length;
+  const avgMovedX = particlesMoved.reduce((s, p) => s + p.x, 0) / particlesMoved.length;
+  const avgMovedZ = particlesMoved.reduce((s, p) => s + p.z, 0) / particlesMoved.length;
+  assert.ok(Math.abs(avgMovedX - 5000) < 600 && Math.abs(avgOriginX) < 600, `followCamera centers particle volume around camera X (avgMovedX=${avgMovedX.toFixed(1)})`);
+  assert.ok(Math.abs(avgMovedZ - 4000) < 600, `followCamera centers particle volume around camera Z (avgMovedZ=${avgMovedZ.toFixed(1)})`);
+
+  // Serialization roundtrip preserves world3d, material3d, lightProps, modelProps, and followCamera
+  const rawJson = serializeProject(proj);
+  const restored = deserializeProject(rawJson);
+  assert.equal(restored.world3d.skybox, 'neon_grid');
+  assert.equal(restored.world3d.fogMode, 'exp2');
+  assert.equal(restored.world3d.floorEnabled, true);
+  assert.equal(restored.layers.find((l) => l.id === cubeLayer.id).material3d.preset, 'gold');
+  assert.equal(restored.layers.find((l) => l.id === spotLight.id).type, 'light3d');
+  assert.equal(restored.layers.find((l) => l.id === modelLayer.id).type, 'model3d');
+  assert.equal(restored.layers.find((l) => l.id === envFollow.id).envProps.followCamera, true);
+
+  // 4) RendererEngine & ExportEngine routing guards
+  const fakeCanvas = {
+    width: 540,
+    height: 960,
+    style: {},
+    getBoundingClientRect: () => ({ width: 540, height: 960 }),
+    getContext: () => null
+  };
+  const renderer = new RendererEngine(fakeCanvas, fakeCanvas);
+  assert.equal(renderer.hasThreeWorldContent(proj, 30, true), true);
+  assert.equal(renderer.projectHasThreeWorldOrExtrude(proj), true);
+  const gpuRes = renderer.buildNativeGpuScene(proj, 30, new Map([['m_glb_1', modelMedia]]), false, true, true, { fullNative: true });
+  assert.equal(gpuRes.scenePayload, null, 'Three.js 3D world features bypass 2D Native GPU so Three.js PBR renders cleanly');
+  assert.equal(gpuRes.fullNative, false);
+
+  const expEngine = new ExportEngine(renderer);
+  assert.equal(typeof expEngine.exportProject, 'function');
+
+  // 5) Full wiring checks across HTML, UI, CSS, and Android Kotlin bridges
+  const editorHtml = fs.readFileSync('app/src/main/assets/www/editor.html', 'utf8');
+  const panelsJs = fs.readFileSync('app/src/main/assets/www/js/ui/panels.js', 'utf8');
+  const appJs = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
+  const timelineViewJs = fs.readFileSync('app/src/main/assets/www/js/ui/timelineView.js', 'utf8');
+  const studioCss = fs.readFileSync('app/src/main/assets/www/css/studio.css', 'utf8');
+  const exportJs = fs.readFileSync('app/src/main/assets/www/js/export/exportEngine.js', 'utf8');
+  const mainActKt = fs.readFileSync('app/src/main/java/com/example/MainActivity.kt', 'utf8');
+  const mediaHelperKt = fs.readFileSync('app/src/main/java/com/example/MediaStorageHelper.kt', 'utf8');
+
+  assert.ok(editorHtml.includes('id="inpModel3DFile"') && editorHtml.includes('id="sheetLight3D"') && editorHtml.includes('id="sheetModel3D"'));
+  assert.ok(editorHtml.includes('id="btnAddLight3DLayer"') && editorHtml.includes('id="btnAddModel3DLayer"') && editorHtml.includes('id="btnAddShapeCube"'));
+  assert.ok(panelsJs.includes('renderLight3DPanel') && panelsJs.includes('renderModel3DPanel') && panelsJs.includes('_renderGlobalWorld3DCardHtml') && panelsJs.includes('chkEnvFollowCam'));
+  assert.ok(appJs.includes('pickAndImportModel3D') && appJs.includes('addLight3DLayerAndOpen') && appJs.includes("intent === 'model3d_add'"));
+  assert.ok(timelineViewJs.includes('light3d') && timelineViewJs.includes('model3d'));
+  assert.ok(studioCss.includes('.mf-clip-light3d') && studioCss.includes('.mf-clip-model3d'));
+  assert.ok(exportJs.includes('projectHasThreeWorldOrExtrude'));
+  assert.ok(mainActKt.includes('pickModel3DLauncher') && mainActKt.includes('fun pickModel3D()'));
+  assert.ok(mediaHelperKt.includes('mediaCategory == "model3d"') && mediaHelperKt.includes('"glb"') && mediaHelperKt.includes('"gltf"'));
+});
+
 
 

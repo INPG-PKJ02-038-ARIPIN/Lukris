@@ -6519,6 +6519,28 @@ html.mf-theme-light .mf-all-log-cat {
   background: linear-gradient(90deg, rgba(var(--mf-accent-rgb), 0.12), var(--mf-surface));
 }
 
+.mf-clip-light3d {
+  background: linear-gradient(135deg, #b45309, #f59e0b) !important;
+  border-color: rgba(251, 191, 36, 0.78) !important;
+}
+.mf-clip-light3d.selected {
+  box-shadow: 0 0 0 2px #fbbf24, 0 4px 16px rgba(245, 158, 11, 0.35) !important;
+}
+.mf-track-header-item[data-layer-type="light3d"] {
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.14), var(--mf-surface));
+}
+
+.mf-clip-model3d {
+  background: linear-gradient(135deg, #5b21b6, #7c3aed) !important;
+  border-color: rgba(167, 139, 250, 0.78) !important;
+}
+.mf-clip-model3d.selected {
+  box-shadow: 0 0 0 2px #a78bfa, 0 4px 16px rgba(139, 92, 246, 0.35) !important;
+}
+.mf-track-header-item[data-layer-type="model3d"] {
+  background: linear-gradient(90deg, rgba(139, 92, 246, 0.14), var(--mf-surface));
+}
+
 html.mf-theme-light .mf-media-empty-state {
   background: #f1f5f9;
   border-color: #cbd5e1;

@@ -19,7 +19,17 @@ import {
   getAnimationCatalogForLayerType,
   resolveTextTemplate
 } from '../engine/capcutCatalog.js';
-import { ENVIRONMENT_PRESETS, SPEED_CURVE_PRESETS, TimelineEngine, computeDefaultEnvSpread } from '../engine/timelineEngine.js';
+import {
+  ENVIRONMENT_PRESETS,
+  LIGHT_3D_PRESETS,
+  MATERIAL_3D_PRESETS,
+  SHAPE_3D_PRIMITIVES,
+  SPEED_CURVE_PRESETS,
+  TimelineEngine,
+  computeDefaultEnvSpread
+} from '../engine/timelineEngine.js';
+import { DEFAULT_WORLD_3D, normalizeWorld3D } from '../storage/projectStorage.js';
+import { SKYBOX_PRESETS, SharedThreeWorld } from '../engine/threeWorldEngine.js';
 import { STABILIZE_PRESETS } from '../engine/stabilizerEngine.js';
 import { TrackerEngine } from '../engine/trackerEngine.js';
 import { BUILTIN_LUT_PRESETS, LutManager } from '../engine/lutParser.js';
@@ -1168,6 +1178,8 @@ export class PanelsUI {
     if (opts.force || this.isSheetOpen('sheetMask')) this.renderMaskPanel(opts);
     if (opts.force || this.isSheetOpen('sheetTracker')) this.renderTrackerPanel(opts);
     if (opts.force || this.isSheetOpen('sheetEnvironment')) this.renderEnvironmentPanel(opts);
+    if (opts.force || this.isSheetOpen('sheetLight3D')) this.renderLight3DPanel(opts);
+    if (opts.force || this.isSheetOpen('sheetModel3D')) this.renderModel3DPanel(opts);
     if (opts.force || this.isSheetOpen('sheetRatio')) this.renderRatioPanel(opts);
     if (this.isSheetOpen('sheetTransitions')) this.renderTransitionsPanel();
   }
@@ -1332,12 +1344,14 @@ export class PanelsUI {
       const proxyErrText = !isErrored && item.type === 'video' && item.proxyStatus === 'error'
         ? String(item.proxyError || 'Pembuatan proxy gagal')
         : '';
-      const typeIcon = item.type === 'video' ? 'bi-camera-video-fill' : (item.type === 'audio' ? 'bi-music-note-beamed' : 'bi-image');
+      const typeIcon = item.type === 'video'
+        ? 'bi-camera-video-fill'
+        : (item.type === 'audio' ? 'bi-music-note-beamed' : (item.type === 'model3d' ? 'bi-box-seam' : 'bi-image'));
       const durBadge = item.durationMs ? `<span class="mf-media-dur-pill">${formatDurationMs(item.durationMs)}</span>` : '';
       const typeBadge = `<span class="mf-media-type-pill"><i class="bi ${typeIcon}"></i></span>`;
       const thumbInner = item.thumbUrl
         ? `<img src="${item.thumbUrl}" class="mf-media-thumb" alt="${this.esc(item.name)}" loading="lazy" decoding="async" />`
-        : `<div class="mf-media-thumb d-flex align-items-center justify-content-center"><i class="bi ${item.type === 'audio' ? 'bi-music-note-beamed text-warning' : 'bi-film text-info'} fs-2"></i></div>`;
+        : `<div class="mf-media-thumb d-flex align-items-center justify-content-center"><i class="bi ${item.type === 'audio' ? 'bi-music-note-beamed text-warning' : (item.type === 'model3d' ? 'bi-box-seam text-info' : 'bi-film text-info')} fs-2"></i></div>`;
       const loadingOverlay = isErrored
         ? `<div class="mf-media-loading-overlay is-error">
             <i class="bi bi-exclamation-octagon-fill mf-media-error-icon" aria-hidden="true"></i>
@@ -1358,7 +1372,9 @@ export class PanelsUI {
 
       const resLabel = item.type === 'audio'
         ? (item.durationMs ? formatDurationMs(item.durationMs) : 'Audio')
-        : ((item.width && item.height) ? `${item.width}×${item.height}` : stageLabel);
+        : (item.type === 'model3d'
+          ? 'Model 3D (.GLB/.GLTF)'
+          : ((item.width && item.height) ? `${item.width}×${item.height}` : stageLabel));
       const proxyBadge = canUse && item.type === 'video' && item.proxyStatus === 'ready'
         ? '<span class="mf-media-proxy-pill">PROXY</span>'
         : (canUse && proxyErrText
@@ -1482,8 +1498,10 @@ export class PanelsUI {
     const selectedKfs = this.app.timelineView?.selectedKfs || [];
     const propList = layer?.type === 'camera'
       ? ANIMATABLE_PROPS.filter((p) => ['x', 'y', 'z', 'rotX', 'rotY', 'rotZ', 'zoom'].includes(p.key))
-      : ANIMATABLE_PROPS;
-    if (layer?.type === 'camera' && !propList.some((p) => p.key === this.selectedKfProp)) {
+      : layer?.type === 'light3d'
+        ? ANIMATABLE_PROPS.filter((p) => ['x', 'y', 'z', 'targetX', 'targetY', 'targetZ', 'lightColor', 'lightIntensity', 'lightAngle', 'lightPenumbra', 'lightDistance'].includes(p.key))
+        : ANIMATABLE_PROPS;
+    if ((layer?.type === 'camera' || layer?.type === 'light3d') && !propList.some((p) => p.key === this.selectedKfProp)) {
       this.selectedKfProp = 'x';
     }
     const prop = this.selectedKfProp;
@@ -1492,8 +1510,8 @@ export class PanelsUI {
     const tf = layer ? this.app.getEffectiveLayerTransform(layer, frame) : {};
     const curVal = layer
       ? (isColorProp
-        ? KeyframeEngine.getColorAtFrame(layer, frame, KeyframeEngine.getDefaultPropValue(layer, 'color'))
-        : (prop === 'volume' || prop === 'intensity' || prop === 'zoom' || prop === 'rotZ' || layer.type === 'camera')
+        ? KeyframeEngine.getColorAtFrame(layer, frame, KeyframeEngine.getDefaultPropValue(layer, prop), prop)
+        : (prop === 'volume' || prop === 'intensity' || prop === 'zoom' || prop === 'rotZ' || prop === 'animTime' || layer.type === 'camera' || layer.type === 'light3d')
           ? KeyframeEngine.getValueAtFrame(layer, prop, frame, KeyframeEngine.getDefaultPropValue(layer, prop))
           : (tf[prop] ?? KeyframeEngine.getDefaultPropValue(layer, prop)))
       : 0;
@@ -2910,37 +2928,92 @@ export class PanelsUI {
       ? layer.extrudeColor
       : '';
     const pickerVal = customColor || '#334155';
-    const typeHint = layer.type === 'shape'
-      ? 'Bentuk 2D jadi bangun 3D nyata (mis. persegi panjang → kubus panjang).'
-      : 'Memberi ketebalan 3D nyata agar objek bervolume saat diputar 360°.';
+    const isPrimShape = layer.type === 'shape' && SHAPE_3D_PRIMITIVES.has(layer.shapeProps?.shapeType);
+    const mat = layer.material3d || {};
+    const matEnabled = Boolean(mat.enabled || isPrimShape);
+    const matPreset = mat.preset || 'matte';
+    const metalnessPct = Math.round(Math.max(0, Math.min(1, Number(mat.metalness ?? MATERIAL_3D_PRESETS[matPreset]?.metalness ?? 0.06))) * 100);
+    const roughnessPct = Math.round(Math.max(0.02, Math.min(1, Number(mat.roughness ?? MATERIAL_3D_PRESETS[matPreset]?.roughness ?? 0.85))) * 100);
+    const bevelPx = Math.max(0, Math.min(10, Number(mat.bevel ?? 1.5)));
+    const castShadow = mat.castShadow !== false;
+    const receiveShadow = mat.receiveShadow !== false;
+    const supportsPbr = layer.type === 'text' || layer.type === 'shape';
+    const typeHint = isPrimShape
+      ? 'Bangun primitif 3D solid dengan pencahayaan studio, bayangan, & material PBR.'
+      : (layer.type === 'shape'
+          ? 'Bentuk 2D jadi bangun 3D nyata + material Metal/Kaca/Matte berpencahayaan.'
+          : (layer.type === 'text'
+              ? 'Teks solid 3D berbevel dengan bayangan, pantulan cahaya, dan material PBR.'
+              : 'Memberi ketebalan 3D nyata agar objek bervolume saat diputar 360°.'));
     return `
       <div class="p-2 rounded bg-dark border border-secondary-subtle mt-2 mb-2">
         <div class="d-flex justify-content-between align-items-center mb-1">
           <div>
-            <span class="small fw-semibold text-warning"><i class="bi bi-box me-1"></i>3D Extrude / Ketebalan 3D</span>
+            <span class="small fw-semibold text-warning"><i class="bi bi-box me-1"></i>3D Extrude &amp; Material PBR</span>
             <div class="text-secondary" style="font-size:0.64rem;">${typeHint}</div>
           </div>
+          ${isPrimShape ? '' : `
           <div class="d-flex align-items-center gap-1">
             <button id="btnLayerExtrudeReset" type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" title="Matikan ketebalan 3D (0px)">0px</button>
-            <button id="btnLayerExtrudeCube" type="button" class="btn btn-xs btn-outline-warning py-0 px-2" title="Set ketebalan kubus 3D standar (48px)">3D 48px</button>
+            <button id="btnLayerExtrudeCube" type="button" class="btn btn-xs btn-outline-warning py-0 px-2" title="Set ketebalan 3D standar (48px)">3D 48px</button>
             <button id="btnLayerExtrudeKf" type="button" class="btn btn-xs ${hasKf ? 'btn-info text-dark fw-semibold' : 'btn-outline-info'} py-0 px-2" title="Keyframe ketebalan 3D"><i class="bi bi-diamond-fill"></i></button>
-          </div>
+          </div>`}
         </div>
+        ${isPrimShape ? '' : `
         <div class="mb-2">
           ${this._sliderHeadHtml({
             labelHtml: `Ketebalan 3D (<span id="lblLayerExtrudeDepth">${Math.round(curDepth)} px</span>)`,
             infoTitle: 'Ketebalan Extrude 3D',
-            infoText: 'Menambah kedalaman volume ke belakang (sumbu Z lokal) sehingga objek tampak padat seperti balok/kubus dari segala sudut.'
+            infoText: 'Menambah kedalaman volume ke belakang (sumbu Z lokal) sehingga teks/bentuk tampak padat 3D dari segala sudut.'
           })}
           <input id="rngLayerExtrudeDepth" type="range" min="0" max="240" step="2" class="form-range" value="${Math.round(curDepth)}" />
         </div>
-        <div class="d-flex justify-content-between align-items-center gap-2">
+        <div class="d-flex justify-content-between align-items-center gap-2 mb-2">
           <div class="form-check form-switch mb-0">
             <input class="form-check-input" type="checkbox" id="chkLayerExtrudeCustomColor" ${customColor ? 'checked' : ''} />
             <label class="form-check-label small text-secondary" for="chkLayerExtrudeCustomColor">Warna Sisi Kustom</label>
           </div>
           <input id="inpLayerExtrudeColor" type="color" class="form-control form-control-color form-control-sm ${customColor ? '' : 'opacity-50'}" value="${pickerVal}" style="width:48px;" ${customColor ? '' : 'disabled'} />
-        </div>
+        </div>`}
+        ${supportsPbr ? `
+        <div class="border-top border-secondary-subtle pt-2 mt-1">
+          <div class="d-flex justify-content-between align-items-center mb-2">
+            <span class="small fw-semibold text-info"><i class="bi bi-lightbulb me-1"></i>Material PBR Berpencahayaan</span>
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" id="chkLayerMat3DEnabled" ${matEnabled ? 'checked' : ''} ${isPrimShape ? 'disabled' : ''} />
+            </div>
+          </div>
+          <div class="d-flex flex-wrap gap-1 mb-2">
+            ${Object.values(MATERIAL_3D_PRESETS).map((p) => `
+              <button type="button" class="btn btn-xs ${matPreset === p.id && matEnabled ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'} py-0 px-2" data-mat3d-preset="${p.id}">${this.esc(p.label)}</button>
+            `).join('')}
+          </div>
+          <div class="row g-2">
+            <div class="col-6">
+              <label class="form-label small text-secondary mb-0">Metalness (<span id="lblMat3DMetal">${metalnessPct}%</span>)</label>
+              <input id="rngMat3DMetal" type="range" min="0" max="100" step="2" class="form-range" value="${metalnessPct}" />
+            </div>
+            <div class="col-6">
+              <label class="form-label small text-secondary mb-0">Roughness (<span id="lblMat3DRough">${roughnessPct}%</span>)</label>
+              <input id="rngMat3DRough" type="range" min="2" max="100" step="2" class="form-range" value="${roughnessPct}" />
+            </div>
+            ${isPrimShape ? '' : `
+            <div class="col-12">
+              <label class="form-label small text-secondary mb-0">Bevel Tepi 3D (<span id="lblMat3DBevel">${bevelPx.toFixed(1)} px</span>)</label>
+              <input id="rngMat3DBevel" type="range" min="0" max="8" step="0.5" class="form-range" value="${bevelPx}" />
+            </div>`}
+          </div>
+          <div class="d-flex flex-wrap gap-3 mt-1">
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" id="chkMat3DCastShadow" ${castShadow ? 'checked' : ''} />
+              <label class="form-check-label small text-secondary" for="chkMat3DCastShadow">Cast Shadow</label>
+            </div>
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" id="chkMat3DRecvShadow" ${receiveShadow ? 'checked' : ''} />
+              <label class="form-check-label small text-secondary" for="chkMat3DRecvShadow">Receive Shadow</label>
+            </div>
+          </div>
+        </div>` : ''}
       </div>
     `;
   }
@@ -3023,6 +3096,90 @@ export class PanelsUI {
         });
       };
     }
+
+    // Material 3D PBR bindings (for text and shapes)
+    const ensureMat = () => {
+      if (!layer.material3d) layer.material3d = { enabled: false, preset: 'matte', metalness: 0.06, roughness: 0.85, bevel: 1.5, emissiveIntensity: 0, tintColor: '', castShadow: true, receiveShadow: true };
+      return layer.material3d;
+    };
+    const rerenderOwner = () => {
+      if (layer.type === 'text') this.renderTextKeyframePanel({ force: true });
+      else if (layer.type === 'shape') this.renderShapeStylePanel({ force: true });
+    };
+    body.querySelector('#chkLayerMat3DEnabled')?.addEventListener('change', (e) => {
+      const enabled = e.target.checked;
+      this.app.mutateProject(() => {
+        const m = ensureMat();
+        m.enabled = enabled;
+        if (enabled && (!layer.transform?.extrudeDepth || layer.transform.extrudeDepth < 2)) {
+          if (!layer.transform) layer.transform = {};
+          layer.transform.extrudeDepth = layer.type === 'text' ? 24 : 36;
+        }
+      });
+      if (enabled && !this.app.viewport3D?.enabled) {
+        this.app.setViewport3DEnabled(true);
+      }
+      rerenderOwner();
+    });
+    body.querySelectorAll('[data-mat3d-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pid = btn.dataset.mat3dPreset;
+        const spec = MATERIAL_3D_PRESETS[pid];
+        if (!spec) return;
+        this.app.mutateProject(() => {
+          const m = ensureMat();
+          m.enabled = true;
+          m.preset = spec.id;
+          m.metalness = spec.metalness;
+          m.roughness = spec.roughness;
+          m.emissiveIntensity = spec.emissiveIntensity || 0;
+          m.tintColor = spec.tintColor || '';
+          if (!layer.transform) layer.transform = {};
+          const isPrim = layer.type === 'shape' && SHAPE_3D_PRIMITIVES.has(layer.shapeProps?.shapeType);
+          if (!isPrim && (!layer.transform.extrudeDepth || layer.transform.extrudeDepth < 2)) {
+            layer.transform.extrudeDepth = layer.type === 'text' ? 24 : 36;
+          }
+        });
+        if (!this.app.viewport3D?.enabled) this.app.setViewport3DEnabled(true);
+        this.app.showToast(`Material 3D: ${spec.label}`);
+        rerenderOwner();
+      });
+    });
+    const bindMatRange = (sel, lblSel, key, scaleFn, fmtFn) => {
+      const el = body.querySelector(sel);
+      if (!el) return;
+      let startVal = null;
+      el.addEventListener('pointerdown', () => { startVal = ensureMat()[key]; });
+      el.addEventListener('input', (e) => {
+        if (startVal === null) startVal = ensureMat()[key];
+        const raw = scaleFn(Number(e.target.value));
+        const m = ensureMat();
+        m.enabled = true;
+        m[key] = raw;
+        const lblNode = body.querySelector(lblSel);
+        if (lblNode) lblNode.textContent = fmtFn(raw, Number(e.target.value));
+        this.app.renderPreview();
+      });
+      el.addEventListener('change', (e) => {
+        const raw = scaleFn(Number(e.target.value));
+        const m = ensureMat();
+        if (startVal !== null) m[key] = startVal;
+        startVal = null;
+        this.app.mutateProject(() => {
+          m.enabled = true;
+          m[key] = raw;
+        });
+      });
+    };
+    bindMatRange('#rngMat3DMetal', '#lblMat3DMetal', 'metalness', (v) => Math.max(0, Math.min(1, v / 100)), (_r, v) => `${Math.round(v)}%`);
+    bindMatRange('#rngMat3DRough', '#lblMat3DRough', 'roughness', (v) => Math.max(0.02, Math.min(1, v / 100)), (_r, v) => `${Math.round(v)}%`);
+    bindMatRange('#rngMat3DBevel', '#lblMat3DBevel', 'bevel', (v) => Math.max(0, Math.min(10, v)), (r) => `${r.toFixed(1)} px`);
+    body.querySelector('#chkMat3DCastShadow')?.addEventListener('change', (e) => {
+      this.app.mutateProject(() => { ensureMat().castShadow = e.target.checked; });
+    });
+    body.querySelector('#chkMat3DRecvShadow')?.addEventListener('change', (e) => {
+      this.app.mutateProject(() => { ensureMat().receiveShadow = e.target.checked; });
+    });
   }
 
   bindLiveRange(inputEl, labelEl, obj, key, fmtFn) {
@@ -3797,6 +3954,11 @@ export class PanelsUI {
             <option value="circle" ${sp.shapeType === 'circle' ? 'selected' : ''}>Circle</option>
             <option value="ellipse" ${sp.shapeType === 'ellipse' ? 'selected' : ''}>Ellipse</option>
             <option value="line" ${sp.shapeType === 'line' ? 'selected' : ''}>Line</option>
+            <option value="cube" ${sp.shapeType === 'cube' ? 'selected' : ''}>Kubus 3D</option>
+            <option value="sphere" ${sp.shapeType === 'sphere' ? 'selected' : ''}>Bola 3D</option>
+            <option value="cylinder" ${sp.shapeType === 'cylinder' ? 'selected' : ''}>Silinder 3D</option>
+            <option value="cone" ${sp.shapeType === 'cone' ? 'selected' : ''}>Kerucut 3D</option>
+            <option value="torus" ${sp.shapeType === 'torus' ? 'selected' : ''}>Torus 3D</option>
           </select>
         </div>
         <div class="col-3">
@@ -3827,7 +3989,21 @@ export class PanelsUI {
       ${this.renderLayer3DExtrudeCardHtml(layer)}
       ${this.renderLayerMotionBlurCardHtml(layer)}
     `);
-    body.querySelector('#shpType').onchange = (e) => this.app.mutateProject(() => { sp.shapeType = e.target.value; });
+    body.querySelector('#shpType').onchange = (e) => {
+      const nextShape = e.target.value;
+      const isPrim = SHAPE_3D_PRIMITIVES.has(nextShape);
+      this.app.mutateProject(() => {
+        sp.shapeType = nextShape;
+        if (isPrim) {
+          if (!layer.material3d) layer.material3d = { enabled: true, preset: 'metal', metalness: 0.85, roughness: 0.25, bevel: 1.5, emissiveIntensity: 0, tintColor: '', castShadow: true, receiveShadow: true };
+          else layer.material3d.enabled = true;
+        }
+      });
+      if (isPrim && !this.app.viewport3D?.enabled) {
+        this.app.setViewport3DEnabled(true);
+      }
+      this.renderShapeStylePanel({ force: true });
+    };
     body.querySelector('#shpW').onchange = (e) => this.app.mutateProject(() => { layer.width = Number(e.target.value) || 100; });
     body.querySelector('#shpH').onchange = (e) => this.app.mutateProject(() => { layer.height = Number(e.target.value) || 100; });
     body.querySelector('#shpFill').onchange = (e) => this.app.mutateProject(() => { sp.fillColor = e.target.value; });
@@ -9524,6 +9700,7 @@ export class PanelsUI {
             renderSliderCardsHtml
           })}
           ${renderSliderCardsHtml(sliderSpecs)}
+          ${this.renderLayer3DExtrudeCardHtml(layer)}
         </div>
       `;
     } else if (activeTab === 'template') {
@@ -9791,6 +9968,9 @@ export class PanelsUI {
 
     // 50-Color Palette, gradient mode/angle, CapCut shadow & glow controls (active in Typography drawer & Appearance tab)
     this._bindPaletteAndStyleCards(body, layer);
+    if (activeTab === 'appearance') {
+      this.bindLayer3DExtrudeEvents(body, layer);
+    }
     body.querySelectorAll('[data-tkf-bool]').forEach((chk) => {
       chk.addEventListener('change', (e) => {
         this.app.setTextInspectorProp(layer, chk.dataset.tkfBool, e.target.checked, true);
@@ -9939,8 +10119,8 @@ export class PanelsUI {
 
     if (!envLayer) {
       body.innerHTML = `
-        <div class="text-secondary small mb-2">Tambahkan objek environment 3D (salju, hujan, debu, cahaya, bintang, awan, bulan, matahari). Posisi & pergerakannya diatur langsung dari panel ini.</div>
-        <div class="row g-2">
+        <div class="text-secondary small mb-2">Tambahkan partikel / objek environment 3D (salju, hujan, debu, cahaya, bintang, awan, bulan, matahari) atau atur langit, kabut, dan lantai reflektif 3D.</div>
+        <div class="row g-2 mb-3">
           ${ENVIRONMENT_PRESETS.map((p) => `
             <div class="col-6">
               <button type="button" class="btn btn-sm btn-dark border-secondary-subtle w-100 py-2 d-flex align-items-center gap-2 text-start" data-create-env-preset="${p.id}">
@@ -9953,10 +10133,12 @@ export class PanelsUI {
             </div>
           `).join('')}
         </div>
+        ${this._renderGlobalWorld3DCardHtml()}
       `;
       body.querySelectorAll('[data-create-env-preset]').forEach((btn) => {
         btn.onclick = () => this.app.addEnvironmentLayerAndOpen(btn.dataset.createEnvPreset);
       });
+      this._bindGlobalWorld3DEvents(body);
       return;
     }
 
@@ -10148,10 +10330,18 @@ export class PanelsUI {
           </div>`}
       </div>
 
-      <div class="form-check form-switch mt-1">
-        <input class="form-check-input" type="checkbox" id="chkEnvAdditive" ${ep.additive ? 'checked' : ''} />
-        <label class="form-check-label small" for="chkEnvAdditive">Mode Pijar Cahaya (Additive Glow)</label>
+      <div class="d-flex flex-wrap gap-3 mt-1 mb-3">
+        <div class="form-check form-switch mb-0">
+          <input class="form-check-input" type="checkbox" id="chkEnvAdditive" ${ep.additive ? 'checked' : ''} />
+          <label class="form-check-label small" for="chkEnvAdditive">Mode Pijar Cahaya (Additive Glow)</label>
+        </div>
+        <div class="form-check form-switch mb-0">
+          <input class="form-check-input" type="checkbox" id="chkEnvFollowCam" ${ep.followCamera ? 'checked' : ''} />
+          <label class="form-check-label small text-info" for="chkEnvFollowCam">Ikuti Ruang Kamera 3D</label>
+        </div>
       </div>
+
+      ${this._renderGlobalWorld3DCardHtml()}
     `;
 
     const applyEnvUpdate = (mutateFn, commit = false) => {
@@ -10349,6 +10539,638 @@ export class PanelsUI {
         envLayer.envProps.additive = e.target.checked;
         envLayer.blendMode = e.target.checked ? 'add' : 'normal';
       }, {});
+    });
+    body.querySelector('#chkEnvFollowCam')?.addEventListener('change', (e) => {
+      this.app.mutateProject(() => {
+        if (!envLayer.envProps) envLayer.envProps = {};
+        envLayer.envProps.followCamera = e.target.checked;
+      }, {});
+      this.app.showToast(e.target.checked ? 'Partikel mengikuti posisi kamera 3D' : 'Partikel mengikuti titik pusat dunia');
+    });
+    this._bindGlobalWorld3DEvents(body);
+  }
+
+  _renderGlobalWorld3DCardHtml() {
+    const w3 = normalizeWorld3D(this.app.project?.world3d || DEFAULT_WORLD_3D);
+    return `
+      <div class="p-2 rounded bg-dark border border-secondary-subtle mt-2">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+          <span class="small fw-semibold text-warning"><i class="bi bi-globe2 me-1"></i>Dunia 3D Global (Skybox, Fog &amp; Lantai)</span>
+          <div class="form-check form-switch mb-0">
+            <input class="form-check-input" type="checkbox" id="chkW3DShadows" ${w3.shadowsEnabled !== false ? 'checked' : ''} />
+            <label class="form-check-label small text-secondary" for="chkW3DShadows">Bayangan 3D</label>
+          </div>
+        </div>
+
+        <div class="small text-secondary mb-1">Latar Langit 3D (Skybox)</div>
+        <div class="d-flex flex-wrap gap-1 mb-2">
+          ${SKYBOX_PRESETS.map((sb) => `
+            <button type="button" class="btn btn-xs ${w3.skybox === sb.id ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'} py-1 px-2" data-w3d-skybox="${sb.id}">${this.esc(sb.label)}</button>
+          `).join('')}
+        </div>
+
+        <div class="row g-2 mb-2">
+          <div class="col-6">
+            <label class="form-label small text-secondary mb-0">Ambient Light (<span id="lblW3DAmbInt">${Math.round(w3.ambientIntensity * 100)}%</span>)</label>
+            <input id="rngW3DAmbInt" type="range" min="0" max="250" step="5" class="form-range" value="${Math.round(w3.ambientIntensity * 100)}" />
+          </div>
+          <div class="col-6 d-flex align-items-end gap-2">
+            <div class="flex-grow-1">
+              <label class="form-label small text-secondary mb-0">Ambient Tint</label>
+              <input id="colW3DAmb" type="color" class="form-control form-control-color form-control-sm w-100" value="${w3.ambientColor}" />
+            </div>
+            <div class="flex-grow-1">
+              <label class="form-label small text-secondary mb-0">Terang Sky (<span id="lblW3DSkyInt">${w3.skyboxIntensity.toFixed(1)}x</span>)</label>
+              <input id="rngW3DSkyInt" type="range" min="0.2" max="2.5" step="0.1" class="form-range" value="${w3.skyboxIntensity}" />
+            </div>
+          </div>
+        </div>
+
+        <div class="border-top border-secondary-subtle pt-2 mb-2">
+          <div class="d-flex justify-content-between align-items-center mb-1">
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" id="chkW3DFog" ${w3.fogEnabled ? 'checked' : ''} />
+              <label class="form-check-label small fw-semibold text-info" for="chkW3DFog"><i class="bi bi-cloud-fog2 me-1"></i>Kabut Kedalaman (Depth Fog)</label>
+            </div>
+            <div class="btn-group btn-group-xs">
+              <button type="button" class="btn ${w3.fogMode === 'linear' ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'}" data-w3d-fogmode="linear">Linear</button>
+              <button type="button" class="btn ${w3.fogMode === 'exp2' ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'}" data-w3d-fogmode="exp2">Exp2</button>
+            </div>
+          </div>
+          <div class="row g-2 ${w3.fogEnabled ? '' : 'opacity-50'}">
+            <div class="col-3">
+              <label class="form-label small text-secondary mb-0">Warna</label>
+              <input id="colW3DFog" type="color" class="form-control form-control-color form-control-sm w-100" value="${w3.fogColor}" />
+            </div>
+            ${w3.fogMode === 'exp2' ? `
+              <div class="col-9">
+                <label class="form-label small text-secondary mb-0">Kerapatan Kabut (<span id="lblW3DFogDens">${(w3.fogDensity * 1000).toFixed(2)}</span>)</label>
+                <input id="rngW3DFogDens" type="range" min="0.05" max="4" step="0.05" class="form-range" value="${(w3.fogDensity * 1000).toFixed(2)}" />
+              </div>
+            ` : `
+              <div class="col-4">
+                <label class="form-label small text-secondary mb-0">Near (<span id="lblW3DFogNear">${Math.round(w3.fogNear)}</span>)</label>
+                <input id="rngW3DFogNear" type="range" min="50" max="2000" step="25" class="form-range" value="${Math.round(w3.fogNear)}" />
+              </div>
+              <div class="col-5">
+                <label class="form-label small text-secondary mb-0">Far (<span id="lblW3DFogFar">${Math.round(w3.fogFar)}</span>)</label>
+                <input id="rngW3DFogFar" type="range" min="300" max="6000" step="50" class="form-range" value="${Math.round(w3.fogFar)}" />
+              </div>
+            `}
+          </div>
+        </div>
+
+        <div class="border-top border-secondary-subtle pt-2">
+          <div class="d-flex justify-content-between align-items-center mb-1">
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" id="chkW3DFloor" ${w3.floorEnabled ? 'checked' : ''} />
+              <label class="form-check-label small fw-semibold text-success" for="chkW3DFloor"><i class="bi bi-layers-half me-1"></i>Lantai Reflektif 3D</label>
+            </div>
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" id="chkW3DFloorGrid" ${w3.floorGrid !== false ? 'checked' : ''} />
+              <label class="form-check-label small text-secondary" for="chkW3DFloorGrid">Grid</label>
+            </div>
+          </div>
+          <div class="row g-2 ${w3.floorEnabled ? '' : 'opacity-50'}">
+            <div class="col-3">
+              <label class="form-label small text-secondary mb-0">Warna</label>
+              <input id="colW3DFloor" type="color" class="form-control form-control-color form-control-sm w-100" value="${w3.floorColor}" />
+            </div>
+            <div class="col-3">
+              <label class="form-label small text-secondary mb-0">Tinggi Y (<span id="lblW3DFloorY">${Math.round(w3.floorY)}</span>)</label>
+              <input id="rngW3DFloorY" type="range" min="-700" max="300" step="10" class="form-range" value="${Math.round(w3.floorY)}" />
+            </div>
+            <div class="col-3">
+              <label class="form-label small text-secondary mb-0">Cermin (<span id="lblW3DMirror">${Math.round(w3.floorMirror * 100)}%</span>)</label>
+              <input id="rngW3DMirror" type="range" min="0" max="100" step="2" class="form-range" value="${Math.round(w3.floorMirror * 100)}" />
+            </div>
+            <div class="col-3">
+              <label class="form-label small text-secondary mb-0">Kilau (<span id="lblW3DRough">${Math.round((1 - w3.floorRoughness) * 100)}%</span>)</label>
+              <input id="rngW3DFloorRough" type="range" min="2" max="100" step="2" class="form-range" value="${Math.round(w3.floorRoughness * 100)}" />
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  _bindGlobalWorld3DEvents(body) {
+    if (!body) return;
+    const ensureW3D = () => {
+      if (!this.app.project.world3d) this.app.project.world3d = { ...DEFAULT_WORLD_3D };
+      return this.app.project.world3d;
+    };
+    const updateW3D = (fn, commit = false) => {
+      if (commit) {
+        this.app.mutateProject(() => { fn(ensureW3D()); });
+      } else {
+        fn(ensureW3D());
+        this.app.renderPreview();
+      }
+    };
+    const ensure3DOn = () => {
+      if (!this.app.viewport3D?.enabled) this.app.setViewport3DEnabled(true);
+    };
+
+    body.querySelector('#chkW3DShadows')?.addEventListener('change', (e) => {
+      updateW3D((w) => { w.shadowsEnabled = e.target.checked; }, true);
+    });
+    body.querySelectorAll('[data-w3d-skybox]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sbId = btn.dataset.w3dSkybox || 'none';
+        updateW3D((w) => { w.skybox = sbId; }, true);
+        if (sbId !== 'none') ensure3DOn();
+        this.renderEnvironmentPanel({ force: true });
+      });
+    });
+    body.querySelectorAll('[data-w3d-fogmode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        updateW3D((w) => { w.fogMode = btn.dataset.w3dFogmode || 'linear'; w.fogEnabled = true; }, true);
+        this.renderEnvironmentPanel({ force: true });
+      });
+    });
+    body.querySelector('#chkW3DFog')?.addEventListener('change', (e) => {
+      updateW3D((w) => { w.fogEnabled = e.target.checked; }, true);
+      if (e.target.checked) ensure3DOn();
+      this.renderEnvironmentPanel({ force: true });
+    });
+    body.querySelector('#chkW3DFloor')?.addEventListener('change', (e) => {
+      updateW3D((w) => { w.floorEnabled = e.target.checked; }, true);
+      if (e.target.checked) ensure3DOn();
+      this.renderEnvironmentPanel({ force: true });
+    });
+    body.querySelector('#chkW3DFloorGrid')?.addEventListener('change', (e) => {
+      updateW3D((w) => { w.floorGrid = e.target.checked; }, true);
+    });
+
+    const bindColor = (sel, prop) => {
+      const el = body.querySelector(sel);
+      if (!el) return;
+      el.addEventListener('input', (e) => updateW3D((w) => { w[prop] = e.target.value; }, false));
+      el.addEventListener('change', (e) => updateW3D((w) => { w[prop] = e.target.value; }, true));
+    };
+    bindColor('#colW3DAmb', 'ambientColor');
+    bindColor('#colW3DFog', 'fogColor');
+    bindColor('#colW3DFloor', 'floorColor');
+
+    const bindW3DRange = (sel, lblSel, prop, parseFn, fmtFn) => {
+      const el = body.querySelector(sel);
+      if (!el) return;
+      let startVal = null;
+      el.addEventListener('pointerdown', () => { startVal = ensureW3D()[prop]; });
+      el.addEventListener('input', (e) => {
+        if (startVal === null) startVal = ensureW3D()[prop];
+        const v = parseFn(Number(e.target.value));
+        const lbl = body.querySelector(lblSel);
+        if (lbl) lbl.textContent = fmtFn(v, Number(e.target.value));
+        updateW3D((w) => { w[prop] = v; }, false);
+      });
+      el.addEventListener('change', (e) => {
+        const v = parseFn(Number(e.target.value));
+        const w = ensureW3D();
+        if (startVal !== null) w[prop] = startVal;
+        startVal = null;
+        updateW3D((d) => { d[prop] = v; }, true);
+      });
+    };
+    bindW3DRange('#rngW3DAmbInt', '#lblW3DAmbInt', 'ambientIntensity', (n) => Math.max(0, Math.min(3, n / 100)), (_v, raw) => `${Math.round(raw)}%`);
+    bindW3DRange('#rngW3DSkyInt', '#lblW3DSkyInt', 'skyboxIntensity', (n) => Math.max(0.1, Math.min(3, n)), (v) => `${v.toFixed(1)}x`);
+    bindW3DRange('#rngW3DFogDens', '#lblW3DFogDens', 'fogDensity', (n) => Math.max(0.00005, Math.min(0.02, n / 1000)), (_v, raw) => Number(raw).toFixed(2));
+    bindW3DRange('#rngW3DFogNear', '#lblW3DFogNear', 'fogNear', (n) => Math.max(20, n), (v) => String(Math.round(v)));
+    bindW3DRange('#rngW3DFogFar', '#lblW3DFogFar', 'fogFar', (n) => Math.max(120, n), (v) => String(Math.round(v)));
+    bindW3DRange('#rngW3DFloorY', '#lblW3DFloorY', 'floorY', (n) => n, (v) => String(Math.round(v)));
+    bindW3DRange('#rngW3DMirror', '#lblW3DMirror', 'floorMirror', (n) => Math.max(0, Math.min(1, n / 100)), (_v, raw) => `${Math.round(raw)}%`);
+    bindW3DRange('#rngW3DFloorRough', '#lblW3DRough', 'floorRoughness', (n) => Math.max(0.02, Math.min(1, n / 100)), (_v, raw) => `${Math.round(100 - raw)}%`);
+  }
+
+  renderLight3DPanel(opts = {}) {
+    if (!opts.force && !this.isSheetOpen('sheetLight3D')) return;
+    const body = document.getElementById('light3DBody');
+    if (!body) return;
+    const sel = this.app.getSelectedLayer();
+    const layer = sel?.type === 'light3d'
+      ? sel
+      : this.app.project?.layers?.find((l) => l.type === 'light3d') || null;
+
+    if (!layer) {
+      this.setBodyHtmlPreservingScroll(body, `
+        <div class="text-secondary small mb-2">Tambahkan Pencahayaan Studio 3D (Spotlight, Point Light, atau Directional Sun) yang menerangi teks, shape, dan model 3D serta dapat dianimasikan via keyframe.</div>
+        <div class="row g-2">
+          ${Object.values(LIGHT_3D_PRESETS).map((lp) => `
+            <div class="col-4">
+              <button type="button" class="btn btn-sm btn-dark border-secondary-subtle w-100 py-3 d-flex flex-column align-items-center gap-1" data-add-light-type="${lp.id}">
+                <i class="bi ${lp.id === 'directional' ? 'bi-sun-fill text-warning' : (lp.id === 'point' ? 'bi-lightbulb-fill text-info' : 'bi-lamp-fill text-warning')} fs-4"></i>
+                <span class="small fw-semibold">${this.esc(lp.label)}</span>
+              </button>
+            </div>
+          `).join('')}
+        </div>
+      `);
+      body.querySelectorAll('[data-add-light-type]').forEach((btn) => {
+        btn.addEventListener('click', () => this.app.addLight3DLayerAndOpen(btn.dataset.addLightType));
+      });
+      return;
+    }
+
+    const frame = Math.max(0, Math.round(this.app.currentFrame || 0));
+    const resolved = KeyframeEngine.resolveLightAtFrame(layer, frame);
+    const lType = resolved.lightType || 'spot';
+    const hasColorKf = KeyframeEngine.hasKeyframeAtFrame(layer, 'lightColor', frame);
+    const hasIntKf = KeyframeEngine.hasKeyframeAtFrame(layer, 'lightIntensity', frame);
+    const hasAngKf = KeyframeEngine.hasKeyframeAtFrame(layer, 'lightAngle', frame);
+    const hasPenKf = KeyframeEngine.hasKeyframeAtFrame(layer, 'lightPenumbra', frame);
+    const hasDistKf = KeyframeEngine.hasKeyframeAtFrame(layer, 'lightDistance', frame);
+    const hasPosKf = ['x', 'y', 'z'].some((p) => KeyframeEngine.hasKeyframeAtFrame(layer, p, frame));
+    const hasTgtKf = ['targetX', 'targetY', 'targetZ'].some((p) => KeyframeEngine.hasKeyframeAtFrame(layer, p, frame));
+
+    this.setBodyHtmlPreservingScroll(body, `
+      <div class="d-flex justify-content-between align-items-center mb-2 gap-2">
+        <span class="badge bg-warning text-dark"><i class="bi bi-lightbulb-fill me-1"></i>${this.esc(layer.name)}</span>
+        <div class="btn-group btn-group-xs">
+          ${Object.values(LIGHT_3D_PRESETS).map((lp) => `
+            <button type="button" class="btn ${lType === lp.id ? 'btn-warning text-dark fw-semibold' : 'btn-outline-secondary'}" data-light-type="${lp.id}">${this.esc(lp.label)}</button>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="row g-2 mb-2">
+        <div class="col-4">
+          <div class="d-flex justify-content-between align-items-center mb-1">
+            <label class="form-label small text-secondary mb-0">Warna</label>
+            <button type="button" class="btn btn-xs ${hasColorKf ? 'btn-info text-dark' : 'btn-outline-info'} py-0 px-1" data-light-kf="lightColor"><i class="bi bi-diamond-fill"></i></button>
+          </div>
+          <input id="colLight3D" type="color" class="form-control form-control-color form-control-sm w-100" value="${resolved.color}" />
+        </div>
+        <div class="col-8">
+          <div class="d-flex justify-content-between align-items-center mb-1">
+            <label class="form-label small text-secondary mb-0">Intensitas (<span id="lblLightInt">${resolved.intensity.toFixed(2)}</span>)</label>
+            <button type="button" class="btn btn-xs ${hasIntKf ? 'btn-info text-dark' : 'btn-outline-info'} py-0 px-1" data-light-kf="lightIntensity"><i class="bi bi-diamond-fill"></i></button>
+          </div>
+          <input id="rngLightInt" type="range" min="0" max="5" step="0.05" class="form-range" value="${resolved.intensity}" />
+        </div>
+      </div>
+
+      ${lType === 'spot' ? `
+      <div class="row g-2 mb-2">
+        <div class="col-6">
+          <div class="d-flex justify-content-between align-items-center mb-1">
+            <label class="form-label small text-secondary mb-0">Sudut Sorot (<span id="lblLightAng">${Math.round(resolved.angle)}°</span>)</label>
+            <button type="button" class="btn btn-xs ${hasAngKf ? 'btn-info text-dark' : 'btn-outline-info'} py-0 px-1" data-light-kf="lightAngle"><i class="bi bi-diamond-fill"></i></button>
+          </div>
+          <input id="rngLightAng" type="range" min="5" max="85" step="1" class="form-range" value="${Math.round(resolved.angle)}" />
+        </div>
+        <div class="col-6">
+          <div class="d-flex justify-content-between align-items-center mb-1">
+            <label class="form-label small text-secondary mb-0">Softness (<span id="lblLightPen">${Math.round(resolved.penumbra * 100)}%</span>)</label>
+            <button type="button" class="btn btn-xs ${hasPenKf ? 'btn-info text-dark' : 'btn-outline-info'} py-0 px-1" data-light-kf="lightPenumbra"><i class="bi bi-diamond-fill"></i></button>
+          </div>
+          <input id="rngLightPen" type="range" min="0" max="1" step="0.05" class="form-range" value="${resolved.penumbra}" />
+        </div>
+      </div>` : ''}
+
+      ${lType !== 'directional' ? `
+      <div class="mb-2">
+        <div class="d-flex justify-content-between align-items-center mb-1">
+          <label class="form-label small text-secondary mb-0">Jarak Jangkauan (<span id="lblLightDist">${Math.round(resolved.distance)} px</span>)</label>
+          <button type="button" class="btn btn-xs ${hasDistKf ? 'btn-info text-dark' : 'btn-outline-info'} py-0 px-1" data-light-kf="lightDistance"><i class="bi bi-diamond-fill"></i></button>
+        </div>
+        <input id="rngLightDist" type="range" min="200" max="9000" step="100" class="form-range" value="${Math.round(resolved.distance)}" />
+      </div>` : ''}
+
+      <div class="p-2 rounded bg-dark border border-secondary-subtle mb-2">
+        <div class="d-flex justify-content-between align-items-center mb-1">
+          <span class="small fw-semibold text-info">Posisi Lampu 3D</span>
+          <button type="button" class="btn btn-xs ${hasPosKf ? 'btn-info text-dark fw-semibold' : 'btn-outline-info'} py-0 px-2" id="btnLightPosKf"><i class="bi bi-diamond-fill me-1"></i>Key Posisi</button>
+        </div>
+        <div class="row g-2">
+          <div class="col-4"><label class="form-label small text-secondary mb-0">X</label><input id="inpLightX" type="number" class="form-control form-control-sm" value="${Math.round(resolved.x)}" /></div>
+          <div class="col-4"><label class="form-label small text-secondary mb-0">Y</label><input id="inpLightY" type="number" class="form-control form-control-sm" value="${Math.round(resolved.y)}" /></div>
+          <div class="col-4"><label class="form-label small text-secondary mb-0">Z</label><input id="inpLightZ" type="number" class="form-control form-control-sm" value="${Math.round(resolved.z)}" /></div>
+        </div>
+      </div>
+
+      ${lType !== 'point' ? `
+      <div class="p-2 rounded bg-dark border border-secondary-subtle mb-2">
+        <div class="d-flex justify-content-between align-items-center mb-1">
+          <span class="small fw-semibold text-warning">Target Arah Sorot (Aim)</span>
+          <button type="button" class="btn btn-xs ${hasTgtKf ? 'btn-info text-dark fw-semibold' : 'btn-outline-info'} py-0 px-2" id="btnLightTgtKf"><i class="bi bi-diamond-fill me-1"></i>Key Target</button>
+        </div>
+        <div class="row g-2">
+          <div class="col-4"><label class="form-label small text-secondary mb-0">Target X</label><input id="inpLightTgtX" type="number" class="form-control form-control-sm" value="${Math.round(resolved.targetX)}" /></div>
+          <div class="col-4"><label class="form-label small text-secondary mb-0">Target Y</label><input id="inpLightTgtY" type="number" class="form-control form-control-sm" value="${Math.round(resolved.targetY)}" /></div>
+          <div class="col-4"><label class="form-label small text-secondary mb-0">Target Z</label><input id="inpLightTgtZ" type="number" class="form-control form-control-sm" value="${Math.round(resolved.targetZ)}" /></div>
+        </div>
+      </div>` : ''}
+
+      <div class="d-flex justify-content-between align-items-center mt-1">
+        <div class="form-check form-switch mb-0">
+          <input class="form-check-input" type="checkbox" id="chkLightCastShadow" ${resolved.castShadow ? 'checked' : ''} />
+          <label class="form-check-label small" for="chkLightCastShadow">Proyeksikan Bayangan 3D (Cast Shadow)</label>
+        </div>
+        <button type="button" id="btnLightAddMore" class="btn btn-xs btn-outline-warning py-1 px-2"><i class="bi bi-plus-lg me-1"></i>Lampu Baru</button>
+      </div>
+    `);
+
+    const lp = layer.lightProps || (layer.lightProps = {});
+    const setLightProp = (propKey, kfProp, val, commit = true) => {
+      const apply = () => {
+        if (kfProp === 'x' || kfProp === 'y' || kfProp === 'z') {
+          if (!layer.transform) layer.transform = {};
+          if ((layer.keyframes?.[kfProp]?.length || 0) > 0) {
+            KeyframeEngine.setKeyframe(layer, kfProp, frame, val);
+          } else {
+            layer.transform[kfProp] = val;
+          }
+        } else {
+          if (kfProp && (layer.keyframes?.[kfProp]?.length || 0) > 0) {
+            KeyframeEngine.setKeyframe(layer, kfProp, frame, val);
+          } else {
+            lp[propKey] = val;
+          }
+        }
+      };
+      if (commit) this.app.mutateProject(apply);
+      else {
+        apply();
+        this.app.renderPreview();
+      }
+    };
+
+    body.querySelectorAll('[data-light-type]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextType = btn.dataset.lightType;
+        this.app.mutateProject(() => { lp.lightType = nextType; });
+        this.renderLight3DPanel({ force: true });
+      });
+    });
+    body.querySelector('#btnLightAddMore')?.addEventListener('click', () => this.app.addLight3DLayerAndOpen('spot'));
+    body.querySelector('#chkLightCastShadow')?.addEventListener('change', (e) => {
+      this.app.mutateProject(() => { lp.castShadow = e.target.checked; });
+    });
+
+    const colEl = body.querySelector('#colLight3D');
+    colEl?.addEventListener('input', (e) => setLightProp('color', 'lightColor', e.target.value, false));
+    colEl?.addEventListener('change', (e) => setLightProp('color', 'lightColor', e.target.value, true));
+
+    const bindRange = (sel, lblSel, propKey, kfProp, fmtFn) => {
+      const el = body.querySelector(sel);
+      if (!el) return;
+      el.addEventListener('input', (e) => {
+        const v = Number(e.target.value);
+        const lbl = body.querySelector(lblSel);
+        if (lbl) lbl.textContent = fmtFn(v);
+        setLightProp(propKey, kfProp, v, false);
+      });
+      el.addEventListener('change', (e) => {
+        setLightProp(propKey, kfProp, Number(e.target.value), true);
+      });
+    };
+    bindRange('#rngLightInt', '#lblLightInt', 'intensity', 'lightIntensity', (v) => v.toFixed(2));
+    bindRange('#rngLightAng', '#lblLightAng', 'angle', 'lightAngle', (v) => `${Math.round(v)}°`);
+    bindRange('#rngLightPen', '#lblLightPen', 'penumbra', 'lightPenumbra', (v) => `${Math.round(v * 100)}%`);
+    bindRange('#rngLightDist', '#lblLightDist', 'distance', 'lightDistance', (v) => `${Math.round(v)} px`);
+
+    const bindNum = (sel, propKey, kfProp) => {
+      body.querySelector(sel)?.addEventListener('change', (e) => {
+        setLightProp(propKey, kfProp, Number(e.target.value) || 0, true);
+      });
+    };
+    bindNum('#inpLightX', 'x', 'x');
+    bindNum('#inpLightY', 'y', 'y');
+    bindNum('#inpLightZ', 'z', 'z');
+    bindNum('#inpLightTgtX', 'targetX', 'targetX');
+    bindNum('#inpLightTgtY', 'targetY', 'targetY');
+    bindNum('#inpLightTgtZ', 'targetZ', 'targetZ');
+
+    body.querySelectorAll('[data-light-kf]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const kfKey = btn.dataset.lightKf;
+        const propName = kfKey === 'lightColor' ? 'color'
+          : kfKey === 'lightIntensity' ? 'intensity'
+          : kfKey === 'lightAngle' ? 'angle'
+          : kfKey === 'lightPenumbra' ? 'penumbra' : 'distance';
+        this.app.mutateProject(() => {
+          if (KeyframeEngine.hasKeyframeAtFrame(layer, kfKey, frame)) {
+            KeyframeEngine.removeKeyframe(layer, kfKey, frame);
+          } else {
+            KeyframeEngine.setKeyframe(layer, kfKey, frame, resolved[propName]);
+          }
+        });
+        this.renderLight3DPanel({ force: true });
+      });
+    });
+    body.querySelector('#btnLightPosKf')?.addEventListener('click', () => {
+      this.app.mutateProject(() => {
+        if (hasPosKf) {
+          ['x', 'y', 'z'].forEach((k) => KeyframeEngine.removeKeyframe(layer, k, frame));
+        } else {
+          KeyframeEngine.setKeyframe(layer, 'x', frame, resolved.x);
+          KeyframeEngine.setKeyframe(layer, 'y', frame, resolved.y);
+          KeyframeEngine.setKeyframe(layer, 'z', frame, resolved.z);
+        }
+      });
+      this.renderLight3DPanel({ force: true });
+    });
+    body.querySelector('#btnLightTgtKf')?.addEventListener('click', () => {
+      this.app.mutateProject(() => {
+        if (hasTgtKf) {
+          ['targetX', 'targetY', 'targetZ'].forEach((k) => KeyframeEngine.removeKeyframe(layer, k, frame));
+        } else {
+          KeyframeEngine.setKeyframe(layer, 'targetX', frame, resolved.targetX);
+          KeyframeEngine.setKeyframe(layer, 'targetY', frame, resolved.targetY);
+          KeyframeEngine.setKeyframe(layer, 'targetZ', frame, resolved.targetZ);
+        }
+      });
+      this.renderLight3DPanel({ force: true });
+    });
+  }
+
+  renderModel3DPanel(opts = {}) {
+    if (!opts.force && !this.isSheetOpen('sheetModel3D')) return;
+    const body = document.getElementById('model3DBody');
+    if (!body) return;
+    const sel = this.app.getSelectedLayer();
+    const layer = sel?.type === 'model3d'
+      ? sel
+      : this.app.project?.layers?.find((l) => l.type === 'model3d') || null;
+
+    if (!layer) {
+      this.setBodyHtmlPreservingScroll(body, `
+        <div class="text-secondary small mb-3">Import objek atau karakter 3D berformat <strong>.GLB</strong> atau <strong>.GLTF</strong> dari penyimpanan perangkat tanpa menggandakan file asli.</div>
+        <button id="btnModel3DImportEmpty" type="button" class="btn btn-sm mf-btn-accent w-100 py-2 fw-semibold">
+          <i class="bi bi-box-seam me-2"></i>Import File Model 3D (.glb / .gltf)
+        </button>
+      `);
+      body.querySelector('#btnModel3DImportEmpty')?.addEventListener('click', () => {
+        this.app.pickAndImportModel3D();
+      });
+      return;
+    }
+
+    const media = this.app.mediaMap?.get(layer.mediaId) || null;
+    const metaRec = media?.url ? SharedThreeWorld.getModelMetadata(media.url) : null;
+    const mp = layer.modelProps || { animClipIndex: 0, animSpeed: 1.0, animLoop: true, modelScale: 1.0, materialPreset: 'original', castShadow: true, receiveShadow: true };
+    const animations = metaRec?.animations || [];
+    const frame = Math.max(0, Math.round(this.app.currentFrame || 0));
+    const hasAnimKf = (layer.keyframes?.animTime?.length || 0) > 0;
+    const hasAnimKfAtCur = KeyframeEngine.hasKeyframeAtFrame(layer, 'animTime', frame);
+    const activeClipDur = animations[mp.animClipIndex || 0]?.duration || 5;
+    const curAnimTime = hasAnimKf
+      ? KeyframeEngine.getValueAtFrame(layer, 'animTime', frame, 0)
+      : Math.min(activeClipDur, ((frame - layer.startFrame) / Math.max(1, this.app.project?.fps || 30)) * (mp.animSpeed ?? 1));
+
+    const statsText = metaRec?.status === 'ready' && metaRec.stats
+      ? `${metaRec.stats.meshCount || 0} mesh · ${(metaRec.stats.vertexCount || 0).toLocaleString()} vertex · ${animations.length} animasi`
+      : (metaRec?.status === 'error' ? `Gagal muat: ${metaRec.error || 'format tidak didukung'}` : 'Memuat geometri .GLB/.GLTF...');
+
+    this.setBodyHtmlPreservingScroll(body, `
+      <div class="d-flex justify-content-between align-items-center mb-2 gap-2">
+        <div class="min-w-0">
+          <div class="small fw-semibold text-info text-truncate"><i class="bi bi-box-seam me-1"></i>${this.esc(layer.name)}</div>
+          <div class="text-secondary" style="font-size:0.68rem;">${this.esc(statsText)}</div>
+        </div>
+        <button id="btnModel3DImportNew" type="button" class="btn btn-xs btn-outline-info py-1 px-2 flex-shrink-0">
+          <i class="bi bi-plus-lg me-1"></i>Import Baru
+        </button>
+      </div>
+
+      <div class="mb-2">
+        <label class="form-label small text-secondary mb-0">Skala Model 3D (<span id="lblModelScale">${Number(mp.modelScale || 1).toFixed(2)}x</span>)</label>
+        <input id="rngModelScale" type="range" min="0.1" max="5" step="0.05" class="form-range" value="${Number(mp.modelScale || 1)}" />
+      </div>
+
+      <div class="mb-2">
+        <label class="form-label small text-secondary mb-1">Material / Tekstur Model</label>
+        <div class="d-flex flex-wrap gap-1">
+          <button type="button" class="btn btn-xs ${(mp.materialPreset || 'original') === 'original' ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'} py-0 px-2" data-model-mat="original">Asli Model</button>
+          ${Object.values(MATERIAL_3D_PRESETS).map((p) => `
+            <button type="button" class="btn btn-xs ${mp.materialPreset === p.id ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'} py-0 px-2" data-model-mat="${p.id}">${this.esc(p.label)}</button>
+          `).join('')}
+        </div>
+      </div>
+
+      ${animations.length > 0 ? `
+      <div class="p-2 rounded bg-dark border border-secondary-subtle mb-2">
+        <div class="d-flex justify-content-between align-items-center mb-1 gap-2">
+          <span class="small fw-semibold text-warning"><i class="bi bi-play-circle me-1"></i>Animasi Kerangka (Skeletal / GLTF)</span>
+          <div class="form-check form-switch mb-0">
+            <input class="form-check-input" type="checkbox" id="chkModelLoop" ${mp.animLoop !== false ? 'checked' : ''} />
+            <label class="form-check-label small" for="chkModelLoop">Loop</label>
+          </div>
+        </div>
+        <div class="row g-2 mb-2">
+          <div class="col-7">
+            <select id="selModelClip" class="form-select form-select-sm">
+              ${animations.map((a, idx) => `
+                <option value="${idx}" ${(mp.animClipIndex || 0) === idx ? 'selected' : ''}>${this.esc(a.name || `Anim ${idx + 1}`)} (${Number(a.duration || 0).toFixed(1)}s)</option>
+              `).join('')}
+            </select>
+          </div>
+          <div class="col-5">
+            <label class="form-label small text-secondary mb-0">Speed (<span id="lblModelSpeed">${Number(mp.animSpeed ?? 1).toFixed(2)}x</span>)</label>
+            <input id="rngModelSpeed" type="range" min="0" max="3" step="0.05" class="form-range" value="${Number(mp.animSpeed ?? 1)}" />
+          </div>
+        </div>
+        <div>
+          <div class="d-flex justify-content-between align-items-center mb-1">
+            <label class="form-label small text-secondary mb-0">Waktu Animasi Keyframe (<span id="lblModelAnimTime">${Number(curAnimTime).toFixed(2)}s</span>)</label>
+            <button id="btnModelAnimKf" type="button" class="btn btn-xs ${hasAnimKfAtCur ? 'btn-info text-dark fw-semibold' : 'btn-outline-info'} py-0 px-2"><i class="bi bi-diamond-fill"></i></button>
+          </div>
+          <input id="rngModelAnimTime" type="range" min="0" max="${Math.max(0.5, activeClipDur).toFixed(2)}" step="0.02" class="form-range" value="${Number(curAnimTime).toFixed(2)}" />
+        </div>
+      </div>` : ''}
+
+      <div class="d-flex flex-wrap gap-3 mt-1">
+        <div class="form-check form-switch mb-0">
+          <input class="form-check-input" type="checkbox" id="chkModelCastShadow" ${mp.castShadow !== false ? 'checked' : ''} />
+          <label class="form-check-label small text-secondary" for="chkModelCastShadow">Cast Shadow</label>
+        </div>
+        <div class="form-check form-switch mb-0">
+          <input class="form-check-input" type="checkbox" id="chkModelRecvShadow" ${mp.receiveShadow !== false ? 'checked' : ''} />
+          <label class="form-check-label small text-secondary" for="chkModelRecvShadow">Receive Shadow</label>
+        </div>
+      </div>
+    `);
+
+    const modelProps = layer.modelProps || (layer.modelProps = {});
+    body.querySelector('#btnModel3DImportNew')?.addEventListener('click', () => this.app.pickAndImportModel3D());
+    body.querySelector('#selModelClip')?.addEventListener('change', (e) => {
+      this.app.mutateProject(() => { modelProps.animClipIndex = Math.max(0, Number(e.target.value) || 0); });
+      this.renderModel3DPanel({ force: true });
+    });
+    body.querySelector('#chkModelLoop')?.addEventListener('change', (e) => {
+      this.app.mutateProject(() => { modelProps.animLoop = e.target.checked; });
+    });
+    body.querySelector('#chkModelCastShadow')?.addEventListener('change', (e) => {
+      this.app.mutateProject(() => { modelProps.castShadow = e.target.checked; });
+    });
+    body.querySelector('#chkModelRecvShadow')?.addEventListener('change', (e) => {
+      this.app.mutateProject(() => { modelProps.receiveShadow = e.target.checked; });
+    });
+    body.querySelectorAll('[data-model-mat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.app.mutateProject(() => { modelProps.materialPreset = btn.dataset.modelMat || 'original'; });
+        this.renderModel3DPanel({ force: true });
+      });
+    });
+
+    const rngScale = body.querySelector('#rngModelScale');
+    if (rngScale) {
+      let s0 = modelProps.modelScale ?? 1;
+      rngScale.addEventListener('pointerdown', () => { s0 = modelProps.modelScale ?? 1; });
+      rngScale.addEventListener('input', (e) => {
+        modelProps.modelScale = Number(e.target.value);
+        const lbl = body.querySelector('#lblModelScale');
+        if (lbl) lbl.textContent = `${Number(e.target.value).toFixed(2)}x`;
+        this.app.renderPreview();
+      });
+      rngScale.addEventListener('change', (e) => {
+        const nextV = Number(e.target.value);
+        modelProps.modelScale = s0;
+        this.app.mutateProject(() => { modelProps.modelScale = nextV; });
+      });
+    }
+    const rngSpeed = body.querySelector('#rngModelSpeed');
+    if (rngSpeed) {
+      let sp0 = modelProps.animSpeed ?? 1;
+      rngSpeed.addEventListener('pointerdown', () => { sp0 = modelProps.animSpeed ?? 1; });
+      rngSpeed.addEventListener('input', (e) => {
+        modelProps.animSpeed = Number(e.target.value);
+        const lbl = body.querySelector('#lblModelSpeed');
+        if (lbl) lbl.textContent = `${Number(e.target.value).toFixed(2)}x`;
+        this.app.renderPreview();
+      });
+      rngSpeed.addEventListener('change', (e) => {
+        const nextV = Number(e.target.value);
+        modelProps.animSpeed = sp0;
+        this.app.mutateProject(() => { modelProps.animSpeed = nextV; });
+      });
+    }
+    const rngAnimTime = body.querySelector('#rngModelAnimTime');
+    if (rngAnimTime) {
+      rngAnimTime.addEventListener('input', (e) => {
+        const tVal = Number(e.target.value) || 0;
+        const lbl = body.querySelector('#lblModelAnimTime');
+        if (lbl) lbl.textContent = `${tVal.toFixed(2)}s`;
+        KeyframeEngine.setKeyframe(layer, 'animTime', frame, tVal);
+        this.app.renderPreview();
+      });
+      rngAnimTime.addEventListener('change', (e) => {
+        const tVal = Number(e.target.value) || 0;
+        this.app.mutateProject(() => { KeyframeEngine.setKeyframe(layer, 'animTime', frame, tVal); });
+        this.renderModel3DPanel({ force: true });
+      });
+    }
+    body.querySelector('#btnModelAnimKf')?.addEventListener('click', () => {
+      const tVal = Number(rngAnimTime?.value ?? curAnimTime) || 0;
+      this.app.mutateProject(() => {
+        if (KeyframeEngine.hasKeyframeAtFrame(layer, 'animTime', frame)) {
+          KeyframeEngine.removeKeyframe(layer, 'animTime', frame);
+        } else {
+          KeyframeEngine.setKeyframe(layer, 'animTime', frame, tVal);
+        }
+      });
+      this.renderModel3DPanel({ force: true });
     });
   }
 

@@ -223,6 +223,60 @@ class ExampleUnitTest {
     )
     assertFalse(dLate.shouldRender)
     assertTrue(dLate.countAsDropped)
+    assertEquals(NativePlaybackHelpers.VideoFrameScheduleAction.DROP_LATE, dLate.action)
+  }
+
+  @Test
+  fun nativePlaybackHelpers_highFpsHoldFutureAndTimestampSelection() {
+    // 60fps source (~16,666us) decoded ahead of target clock -> must HOLD_FUTURE rather than overwrite SurfaceTexture early
+    val dHold60 = NativePlaybackHelpers.evaluateVideoFrameAction(
+      ptsUs = 1_050_000L,
+      targetUs = 1_000_000L,
+      framePeriodUs = 16_666L,
+      seekInFlightTargetUs = -1L,
+      hasFrame = true,
+      isPlaying = true,
+      isEos = false,
+      payloadSize = 4096,
+      isReversed = false
+    )
+    assertEquals(NativePlaybackHelpers.VideoFrameScheduleAction.HOLD_FUTURE, dHold60.action)
+    assertTrue(dHold60.shouldHold)
+    assertFalse(dHold60.shouldRender)
+    assertFalse(dHold60.countAsDropped)
+
+    // 120fps master/source cadence (~8,333us period clamped cleanly above 4,000us) within lead window -> RENDER_NOW
+    val dRender120 = NativePlaybackHelpers.evaluateVideoFrameAction(
+      ptsUs = 1_005_000L,
+      targetUs = 1_000_000L,
+      framePeriodUs = 8_333L,
+      seekInFlightTargetUs = -1L,
+      hasFrame = true,
+      isPlaying = true,
+      isEos = false,
+      payloadSize = 4096,
+      isReversed = false
+    )
+    assertEquals(NativePlaybackHelpers.VideoFrameScheduleAction.RENDER_NOW, dRender120.action)
+    assertTrue(dRender120.shouldRender)
+    assertFalse(dRender120.shouldHold)
+    assertFalse(dRender120.countAsDropped)
+
+    // 90fps cadence (~11,111us): frame > lateDropTolUs (65ms) behind -> DROP_LATE
+    val dLate90 = NativePlaybackHelpers.evaluateVideoFrameAction(
+      ptsUs = 920_000L,
+      targetUs = 1_000_000L,
+      framePeriodUs = 11_111L,
+      seekInFlightTargetUs = -1L,
+      hasFrame = true,
+      isPlaying = true,
+      isEos = false,
+      payloadSize = 4096,
+      isReversed = false
+    )
+    assertEquals(NativePlaybackHelpers.VideoFrameScheduleAction.DROP_LATE, dLate90.action)
+    assertFalse(dLate90.shouldRender)
+    assertTrue(dLate90.countAsDropped)
   }
 
   @Test

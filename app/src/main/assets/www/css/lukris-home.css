@@ -1334,7 +1334,7 @@ html.lk-theme-light .lk-hero-card {
 
 @media (min-width: 576px) {
   .lk-theme-palette-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
@@ -1693,5 +1693,101 @@ html.lk-theme-light .lk-hero-card {
   object-fit: contain;
   display: block;
 }
+
+/* ARANG BESI (SUNLIT IRON) — Charcoal Black + Sunlit Metallic Sheen on Borders & Backgrounds (Dark & Light) */
+html[data-lk-accent="sunlit_iron"],
+html[data-lk-accent="sunlit_iron"] body,
+html[data-lk-accent="sunlit_iron"] .lk-shell,
+html[data-lk-accent="sunlit_iron"] .lk-main-col,
+html[data-lk-accent="sunlit_iron"] .lk-content-scroll {
+  background: var(--lk-metallic-sheen-bg) !important;
+}
+
+html[data-lk-accent="sunlit_iron"] .lk-sidebar,
+html[data-lk-accent="sunlit_iron"] .lk-top-header,
+html[data-lk-accent="sunlit_iron"] .lk-mobile-bottom-nav,
+html[data-lk-accent="sunlit_iron"] .modal-content {
+  background: var(--lk-metallic-surface-bg) !important;
+  border-color: rgba(229, 193, 125, 0.24) !important;
+  box-shadow: var(--lk-metallic-rim);
+}
+
+html[data-lk-accent="sunlit_iron"] .lk-card,
+html[data-lk-accent="sunlit_iron"] .lk-project-card,
+html[data-lk-accent="sunlit_iron"] .lk-project-row,
+html[data-lk-accent="sunlit_iron"] .lk-template-card,
+html[data-lk-accent="sunlit_iron"] .lk-tool-card,
+html[data-lk-accent="sunlit_iron"] .lk-hero-card,
+html[data-lk-accent="sunlit_iron"] .lk-quick-card,
+html[data-lk-accent="sunlit_iron"] .lk-theme-swatch-card,
+html[data-lk-accent="sunlit_iron"] .lk-lib-card {
+  background: var(--lk-metallic-card-bg) !important;
+  border: 1px solid transparent;
+  background-clip: padding-box;
+  border-color: rgba(229, 193, 125, 0.26) !important;
+  box-shadow: var(--lk-metallic-rim);
+}
+
+html[data-lk-accent="sunlit_iron"] .lk-project-card:hover,
+html[data-lk-accent="sunlit_iron"] .lk-tool-card:hover,
+html[data-lk-accent="sunlit_iron"] .lk-quick-card:hover,
+html[data-lk-accent="sunlit_iron"] .lk-theme-swatch-card:hover {
+  border-color: rgba(244, 217, 162, 0.52) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 245, 220, 0.22), 0 8px 20px rgba(0, 0, 0, 0.45);
+}
+
+html[data-lk-accent="sunlit_iron"] .lk-btn-primary {
+  background: var(--lk-metallic-btn-bg) !important;
+  border-color: rgba(255, 243, 214, 0.42) !important;
+  color: var(--lk-accent-ink) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 252, 240, 0.48), 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+html[data-lk-accent="sunlit_iron"] .lk-btn-secondary,
+html[data-lk-accent="sunlit_iron"] .form-control,
+html[data-lk-accent="sunlit_iron"] .form-select,
+html[data-lk-accent="sunlit_iron"] .input-group-text {
+  background-color: var(--lk-surface-2) !important;
+  border-color: rgba(229, 193, 125, 0.24) !important;
+  color: var(--lk-text) !important;
+}
+
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-sidebar,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-top-header,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-mobile-bottom-nav,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .modal-content {
+  border-color: rgba(140, 94, 26, 0.26) !important;
+  box-shadow: var(--lk-metallic-rim);
+}
+
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-card,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-project-card,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-project-row,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-template-card,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-tool-card,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-hero-card,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-quick-card,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-theme-swatch-card,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-lib-card {
+  border-color: rgba(140, 94, 26, 0.28) !important;
+  box-shadow: var(--lk-metallic-rim);
+}
+
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-project-card:hover,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-tool-card:hover,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-quick-card:hover,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-theme-swatch-card:hover {
+  border-color: rgba(140, 94, 26, 0.56) !important;
+}
+
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .lk-btn-secondary,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .form-control,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .form-select,
+html.lk-theme-light[data-lk-accent="sunlit_iron"] .input-group-text {
+  background-color: #ffffff !important;
+  border-color: rgba(112, 96, 72, 0.28) !important;
+  color: var(--lk-text) !important;
+}
+
 
 

@@ -1604,7 +1604,11 @@ class MainActivity : ComponentActivity() {
                     Color.parseColor("#0B0E14")
                 }
                 rootBackdropColor = ComposeColor(parsed)
-                webView?.setBackgroundColor(if (enabled) Color.TRANSPARENT else parsed)
+                webView?.let { wv ->
+                    wv.setBackgroundColor(if (enabled) Color.TRANSPARENT else parsed)
+                    wv.setLayerType(if (enabled) View.LAYER_TYPE_NONE else View.LAYER_TYPE_HARDWARE, null)
+                    wv.invalidate()
+                }
                 nativeGpuPreview?.setEngineConfig(enabled, preferGpu)
             }
         }
@@ -1868,6 +1872,7 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun setPreviewPlaybackActive(playing: Boolean) {
+            nativeGpuPreview?.setPlaybackSessionActive(playing)
             if (::videoProxyWorker.isInitialized) {
                 videoProxyWorker.setPlaybackActive(playing)
             }

@@ -2,6 +2,7 @@ package com.example
 
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaExtractor
@@ -33,9 +34,9 @@ class NativeAudioPreviewPlayer(
 ) {
     companion object {
         private const val DEFAULT_SAMPLE_RATE = 44100
-        private const val STARTUP_GRACE_MS = 220L
-        private const val DRIFT_RESYNC_THRESHOLD_MS = 80.0
-        private const val RESYNC_COOLDOWN_MS = 400L
+        private const val STARTUP_GRACE_MS = 380L
+        private const val DRIFT_RESYNC_THRESHOLD_MS = 60.0
+        private const val RESYNC_COOLDOWN_MS = 450L
     }
 
     private data class TrackSpec(
@@ -52,6 +53,7 @@ class NativeAudioPreviewPlayer(
     private val runners = ConcurrentHashMap<String, TrackRunner>()
     private val mediaHasAudioCache = ConcurrentHashMap<String, Boolean>()
     private val dropouts = AtomicInteger(0)
+    @Volatile private var activeSession = false
     @Volatile private var lastError: String = ""
     @Volatile private var lastDriftMs: Int? = null
     @Volatile private var lastSampleRate: Int = 0
@@ -86,10 +88,12 @@ class NativeAudioPreviewPlayer(
         }
 
         stopAllInternal(clearError = true)
+        dropouts.set(0)
         if (specs.isEmpty()) return false
 
         val token = sessionToken.get()
         playStartedWallMs = SystemClock.elapsedRealtime()
+        activeSession = true
         lastDriftMs = null
 
         for (spec in specs) {
@@ -107,11 +111,14 @@ class NativeAudioPreviewPlayer(
                 runner.start()
             }
         }
+        if (runners.isEmpty()) {
+            activeSession = false
+        }
         return runners.isNotEmpty()
     }
 
     fun syncPlayback(updatesJson: String) {
-        if (runners.isEmpty()) return
+        if (!activeSession || runners.isEmpty()) return
         val token = sessionToken.get()
         val arr = try {
             JSONArray(updatesJson)
@@ -170,6 +177,7 @@ class NativeAudioPreviewPlayer(
     }
 
     private fun stopAllInternal(clearError: Boolean) {
+        activeSession = false
         sessionToken.incrementAndGet()
         lastDriftMs = null
         if (clearError) {
@@ -304,8 +312,11 @@ class NativeAudioPreviewPlayer(
             desiredVolume = volume.coerceIn(0f, 1.5f)
         }
 
+        private val audioTimestamp = AudioTimestamp()
+
         fun requestResyncIfReady(targetSec: Double, nowWallMs: Long) {
-            if (stoppedFlag.get() || ended) return
+            if (!activeSession || stoppedFlag.get() || ended) return
+            if (nowWallMs - playStartedWallMs < STARTUP_GRACE_MS) return
             if (nowWallMs - lastResyncWallMs < RESYNC_COOLDOWN_MS) return
             lastResyncWallMs = nowWallMs
             pendingSeekUs = (targetSec.coerceAtLeast(0.0) * 1_000_000.0).toLong()
@@ -319,7 +330,21 @@ class NativeAudioPreviewPlayer(
             val track = audioTrack ?: return null
             return try {
                 if (track.playState != AudioTrack.PLAYSTATE_PLAYING) return null
-                val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                var hwFramePos = -1L
+                try {
+                    if (track.getTimestamp(audioTimestamp) && audioTimestamp.framePosition >= anchorHeadFrames) {
+                        val elapsedSinceStampNs = max(0L, System.nanoTime() - audioTimestamp.nanoTime)
+                        if (elapsedSinceStampNs < 500_000_000L) {
+                            hwFramePos = audioTimestamp.framePosition +
+                                ((elapsedSinceStampNs / 1_000_000_000.0) * sr * desiredSpeed).toLong()
+                        }
+                    }
+                } catch (_: Throwable) {}
+                val head = if (hwFramePos >= anchorHeadFrames) {
+                    hwFramePos
+                } else {
+                    track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                }
                 val deltaFrames = max(0L, head - anchorHeadFrames)
                 anchorSrcSec + (deltaFrames.toDouble() / sr.toDouble()) * desiredSpeed.toDouble()
             } catch (_: Throwable) {

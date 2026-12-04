@@ -30,14 +30,39 @@ import {
   computePrecisionScrubStepDelta,
   formatBytes,
   formatDurationMs,
-  hexToHsv,
   hexToRgbaCss,
-  hsvToHex,
-  normalizeHexColor
+  normalizeHexColor,
+  parseColorHexAndAlpha
 } from '../utils/math.js';
 import { captureHorizontalScrollState, restoreHorizontalScrollState } from '../utils/scrollPreserver.js';
 import { formatAudioDurationClock } from '../engine/openverseAudio.js';
 import { formatNotoCategoryLabel } from '../engine/stickerLibrary.js';
+
+const TEXT_COLOR_PALETTE_50 = [
+  // Row 1: Whites, Silvers, Slate & Blacks (10)
+  '#FFFFFF', '#F1F5F9', '#CBD5E1', '#94A3B8', '#64748B', '#475569', '#334155', '#1E293B', '#0F172A', '#000000',
+  // Row 2: Roses, Reds, Corals, Oranges & Golds (10)
+  '#FFE4E6', '#FDA4AF', '#FB7185', '#F43F5E', '#EF4444', '#DC2626', '#FF6B35', '#F97316', '#F59E0B', '#FACC15',
+  // Row 3: Yellows, Limes, Greens, Emeralds & Teals (10)
+  '#FEF08A', '#D9F99D', '#A3FF12', '#84CC16', '#4ADE80', '#22C55E', '#10B981', '#14B8A6', '#2DD4BF', '#065F46',
+  // Row 4: Cyans, Skies, Blues, Indigos & Navies (10)
+  '#A5F3FC', '#22D3EE', '#06B6D4', '#38BDF8', '#0EA5E9', '#3B82F6', '#2563EB', '#1D4ED8', '#6366F1', '#312E81',
+  // Row 5: Lavenders, Violets, Purples, Magentas & Warm Metals (10)
+  '#DDD6FE', '#A78BFA', '#8B5CF6', '#7C4DFF', '#A855F7', '#D946EF', '#EC4899', '#F472B6', '#FDBA74', '#B45309'
+];
+
+const CAPCUT_SHADOW_PRESETS = [
+  { id: 'soft', label: 'Soft', opacity: 0.65, blur: 14, distance: 4, angle: 90, color: '#000000' },
+  { id: 'drop', label: 'Drop', opacity: 0.78, blur: 8, distance: 10, angle: 45, color: '#000000' },
+  { id: 'hard', label: 'Tegas', opacity: 0.92, blur: 0, distance: 6, angle: 45, color: '#000000' },
+  { id: 'long', label: 'Panjang', opacity: 0.75, blur: 22, distance: 18, angle: 135, color: '#0F172A' }
+];
+
+const TEXT_GLOW_PRESETS = [
+  { id: 'halo', label: 'Soft Halo', intensity: 52, radius: 22 },
+  { id: 'neon', label: 'Neon', intensity: 82, radius: 32 },
+  { id: 'hyper', label: 'Hyper Glow', intensity: 100, radius: 48 }
+];
 
 const LANDSCAPE_FILTER_SRC = './img/filter_landscape.jpg';
 
@@ -69,6 +94,8 @@ export class PanelsUI {
     this.activeEffectSubTab = 'online';
     this.activeEffectCat = 'all';
     this.stickerModeTab = 'noto';
+    this.activeStaticStickerCat = 'all';
+    this.staticStickerQuery = '';
     this.activeFilterCat = 'all';
     this.activeMediaCat = 'all';
     this.activeSfxCat = 'all';
@@ -96,6 +123,9 @@ export class PanelsUI {
     this.activeTextKfTab = 'typography';
     this.textKfTargetScope = 'both';
     this._isScrubbingTextKf = false;
+    this._textColorDrawerOpen = false;
+    this._textColorDrawerTab = 'fill';
+    this._textGradStopByTarget = { color: 0, strokeColor: 0 };
     this.favoritesByCat = this._loadCatalogFavorites();
   }
 
@@ -740,8 +770,12 @@ export class PanelsUI {
       anchorY: 'Menggeser titik poros rotasi dan skala teks secara vertikal.',
       opacity: 'Mengatur tingkat transparansi atau kejelasan warna isi dan outline teks.',
       strokeWidth: 'Mengatur ketebalan garis tepi (outline) di sekeliling huruf.',
+      shadowOpacity: 'Mengatur tingkat kepekatan atau transparansi bayangan teks (seperti di CapCut).',
       shadowBlur: 'Mengatur tingkat kehalusan dan sebaran bayangan di belakang teks.',
-      glowIntensity: 'Menambahkan pendar cahaya (glow) di sekitar teks atau outline.',
+      shadowDistance: 'Mengatur jarak pergeseran bayangan menjauh dari badan teks.',
+      shadowAngle: 'Mengatur arah sudut jatuh bayangan terhadap teks (-180° hingga 180°).',
+      glowIntensity: 'Mengatur kuat pendar cahaya bercahaya (glow) di sekitar teks.',
+      glowRadius: 'Mengatur luas sebaran pendar cahaya di sekeliling huruf.',
       blur: 'Memberikan efek kabur (blur) pada teks atau garis tepinya.',
       fontSize: 'Mengatur ukuran besar-kecil huruf secara keseluruhan.',
       fontWeight: 'Mengatur ketebalan huruf dari tipis hingga ekstra tebal.',
@@ -6173,7 +6207,11 @@ export class PanelsUI {
     const body = document.getElementById('stickersBody');
     if (!body) return;
     const prevActive = document.activeElement;
-    const preservedFocus = (prevActive && body.contains(prevActive) && (prevActive.id === 'inpNotoStickerQuery' || prevActive.id === 'inpGifStickerQuery'))
+    const preservedFocus = (prevActive && body.contains(prevActive) && (
+      prevActive.id === 'inpNotoStickerQuery' ||
+      prevActive.id === 'inpGifStickerQuery' ||
+      prevActive.id === 'inpStaticStickerQuery'
+    ))
       ? { id: prevActive.id, start: prevActive.selectionStart, end: prevActive.selectionEnd }
       : null;
 
@@ -6253,17 +6291,19 @@ export class PanelsUI {
         { q: 'arrow', label: 'Arrow' },
         { q: 'cute', label: 'Cute' }
       ];
+      const activeGifQ = String(gifState.query || '').trim().toLowerCase();
       contentHtml = `
         <form id="frmGifStickerSearch" class="d-flex align-items-center gap-1 mb-2">
           <div class="input-group input-group-sm flex-grow-1">
             <span class="input-group-text"><i class="bi bi-search"></i></span>
             <input id="inpGifStickerQuery" type="search" class="form-control form-control-sm" placeholder="Cari stiker GIF (sparkle, fire, cute)..." value="${this.esc(gifState.query || '')}" />
           </div>
+          ${gifState.query ? `<button id="btnClearGifQuery" type="button" class="btn btn-sm btn-outline-secondary px-2 flex-shrink-0" aria-label="Hapus pencarian"><i class="bi bi-x-lg"></i></button>` : ''}
           <button type="submit" class="btn btn-sm mf-btn-accent fw-semibold px-3 flex-shrink-0">Cari</button>
         </form>
         <div class="mf-cat-scroll pb-1 mb-2" data-scroll-key="stk_gif_tags">
           ${gifChips.map((c) => `
-            <button type="button" class="mf-media-filter-chip ${String(gifState.query || '').toLowerCase() === c.q ? 'is-active' : ''}" data-gif-quick-q="${this.esc(c.q)}">
+            <button type="button" class="mf-media-filter-chip ${activeGifQ === c.q ? 'is-active' : ''}" data-gif-quick-q="${this.esc(c.q)}">
               ${this.esc(c.label)}
             </button>
           `).join('')}
@@ -6278,15 +6318,22 @@ export class PanelsUI {
             <button id="btnRetryGifStickers" type="button" class="btn btn-xs btn-outline-info">Coba Lagi</button>
           </div>
         ` : gifState.items.length === 0 ? `
-          <div class="text-center py-3 small text-secondary">Belum ada stiker GIF ditemukan.</div>
+          <div class="text-center py-3 small text-secondary">
+            <div class="mb-2">Belum ada stiker GIF ditemukan untuk kata kunci ini.</div>
+            <button id="btnRetryGifStickers" type="button" class="btn btn-xs btn-outline-info">Muat Populer</button>
+          </div>
         ` : `
           <div class="mf-sticker-grid-4">
             ${gifState.items.map((item) => {
               const isDl = Boolean(stk?.isDownloading(item.id));
+              const rawUrl = String(item.url || '');
+              const thumbUrl = String(item.thumbnail || rawUrl);
+              const primaryPreview = (rawUrl.startsWith('http://') && thumbUrl.startsWith('https://')) ? thumbUrl : rawUrl;
+              const fallbackPreview = primaryPreview === thumbUrl ? rawUrl : thumbUrl;
               return `
                 <button type="button" class="mf-sticker-anim-tile ${isDl ? 'is-downloading' : ''}" data-add-gif-sticker="${this.esc(item.id)}" aria-label="${this.esc(item.name)}">
                   <div class="mf-sticker-anim-stage">
-                    <img class="mf-animated-sticker-img is-gif-cover" src="${this.esc(item.url)}" data-fallback-src="${this.esc(item.thumbnail || item.url)}" alt="${this.esc(item.name)}" loading="eager" decoding="async" />
+                    <img class="mf-animated-sticker-img is-gif-cover" src="${this.esc(primaryPreview)}" data-fallback-src="${this.esc(fallbackPreview)}" data-gif-fallback="1" referrerpolicy="no-referrer" alt="${this.esc(item.name)}" loading="eager" decoding="async" />
                     ${isDl ? `<div class="mf-sticker-dl-overlay"><span class="spinner-border spinner-border-sm"></span></div>` : ''}
                   </div>
                   <div class="mf-sticker-tile-label">${this.esc(item.name)}</div>
@@ -6304,20 +6351,92 @@ export class PanelsUI {
         `}
       `;
     } else {
+      const staticCats = [
+        { id: 'all', label: 'Semua' },
+        { id: 'favorites', label: 'Favorit' },
+        { id: 'emoji', label: 'Emoji' },
+        { id: 'badge', label: 'Badge' },
+        { id: 'overlay', label: 'Overlay' },
+        { id: 'social', label: 'Social' },
+        { id: 'doodle', label: 'Doodle Saya' }
+      ];
+      const activeStaticCat = this.activeStaticStickerCat || 'all';
+      const staticQ = String(this.staticStickerQuery || '').trim().toLowerCase();
+      const savedDoodles = (this.app?.mediaItems || []).filter((m) => {
+        if (!m || m.type !== 'image') return false;
+        const idStr = String(m.id || '');
+        if (!idStr.startsWith('draw_') && !idStr.startsWith('cutout_')) return false;
+        if (!staticQ) return true;
+        return `${m.name || ''} doodle cutout`.toLowerCase().includes(staticQ);
+      });
+      const filteredStickers = activeStaticCat === 'doodle'
+        ? []
+        : STICKER_PACK.filter((s) => {
+            if (activeStaticCat === 'favorites' && !this._isFavoriteItem('sticker', s.id)) return false;
+            if (activeStaticCat !== 'all' && activeStaticCat !== 'favorites' && (s.cat || 'emoji') !== activeStaticCat) return false;
+            if (!staticQ) return true;
+            return `${s.label || ''} ${s.categoryLabel || ''} ${s.sub || ''} ${s.badge || ''}`.toLowerCase().includes(staticQ);
+          });
+
       contentHtml = `
-        <div class="mf-sticker-grid-4">
-          ${STICKER_PACK.map((s) => `
-            <div role="button" tabindex="0" class="mf-preview-tile" data-add-sticker="${s.id}" aria-label="${this.esc(s.label)}">
-              <div class="mf-tile-stage">
-                ${s.badge
-                  ? `<span class="badge bg-dark border border-danger text-white px-2 py-1">🔴 ${s.badge}</span>`
-                  : `<span class="mf-sticker-box">${s.emoji}</span>`}
-                ${this._renderTileOverlaysHtml('sticker', s.id, { isPro: s.isPro })}
-              </div>
-              ${this._renderCardMetaHtml(s.categoryLabel || 'Sticker', s.label)}
-            </div>
+        <form id="frmStaticStickerSearch" class="d-flex align-items-center gap-1 mb-2">
+          <div class="input-group input-group-sm flex-grow-1">
+            <span class="input-group-text"><i class="bi bi-search"></i></span>
+            <input id="inpStaticStickerQuery" type="search" class="form-control form-control-sm" placeholder="Cari stiker, badge, atau doodle..." value="${this.esc(this.staticStickerQuery || '')}" />
+          </div>
+          ${this.staticStickerQuery ? `<button id="btnClearStaticQuery" type="button" class="btn btn-sm btn-outline-secondary px-2 flex-shrink-0" aria-label="Hapus pencarian"><i class="bi bi-x-lg"></i></button>` : ''}
+        </form>
+        <div class="mf-cat-scroll pb-1 mb-2" data-scroll-key="stk_static_cats">
+          ${staticCats.map((c) => `
+            <button type="button" class="mf-media-filter-chip ${activeStaticCat === c.id ? 'is-active' : ''}" data-static-cat="${this.esc(c.id)}">
+              ${this.esc(c.label)}
+            </button>
           `).join('')}
         </div>
+        ${(activeStaticCat === 'all' || activeStaticCat === 'doodle') ? `
+          <div class="mf-sticker-doodle-section mb-2">
+            <div class="d-flex align-items-center justify-content-between mb-1">
+              <span class="small fw-semibold text-secondary">Doodle &amp; Cutout (${savedDoodles.length})</span>
+              <button id="btnStaticCreateDoodle" type="button" class="btn btn-xs btn-outline-info px-2 py-0">+ Gambar Baru</button>
+            </div>
+            ${savedDoodles.length === 0 ? `
+              <div class="small text-secondary py-2 px-2 rounded border border-secondary border-opacity-25 d-flex align-items-center justify-content-between">
+                <span>Belum ada gambar doodle tersimpan.</span>
+                <button id="btnStaticEmptyDraw" type="button" class="btn btn-xs mf-btn-accent fw-semibold px-2">Buat Doodle</button>
+              </div>
+            ` : `
+              <div class="mf-sticker-grid-4">
+                ${savedDoodles.map((d) => `
+                  <button type="button" class="mf-sticker-anim-tile mf-sticker-static-tile" data-add-saved-doodle="${this.esc(d.id)}" aria-label="${this.esc(d.name)}">
+                    <div class="mf-sticker-anim-stage">
+                      <img class="mf-animated-sticker-img" src="${this.esc(d.thumbUrl || d.url)}" alt="${this.esc(d.name)}" loading="eager" decoding="async" />
+                    </div>
+                    <div class="mf-sticker-tile-label">${this.esc(d.name)}</div>
+                  </button>
+                `).join('')}
+              </div>
+            `}
+          </div>
+        ` : ''}
+        ${activeStaticCat !== 'doodle' ? (
+          filteredStickers.length === 0 ? `
+            <div class="text-center py-3 small text-secondary">Tidak ada stiker statis yang cocok.</div>
+          ` : `
+            <div class="mf-sticker-grid-4">
+              ${filteredStickers.map((s) => `
+                <div role="button" tabindex="0" class="mf-sticker-anim-tile mf-sticker-static-tile" data-add-sticker="${this.esc(s.id)}" aria-label="${this.esc(s.label)}">
+                  <div class="mf-sticker-anim-stage">
+                    ${s.badge
+                      ? `<span class="badge px-2 py-1 border" style="background:rgba(11,14,20,0.92);border-color:${this.esc(s.color || '#FF1744')} !important;color:#fff;font-size:0.72rem;letter-spacing:0.04em;"><span style="color:${this.esc(s.color || '#FF1744')};">●</span> ${this.esc(s.badge)}</span>`
+                      : `<span class="mf-sticker-box">${s.emoji}</span>`}
+                    ${this._renderTileOverlaysHtml('sticker', s.id, { isPro: s.isPro })}
+                  </div>
+                  <div class="mf-sticker-tile-label">${this.esc(s.label)}</div>
+                </div>
+              `).join('')}
+            </div>
+          `
+        ) : ''}
       `;
     }
 
@@ -6354,7 +6473,7 @@ export class PanelsUI {
     body.querySelectorAll('img.mf-animated-sticker-img').forEach((imgEl) => {
       imgEl.addEventListener('error', () => {
         const fb = imgEl.dataset.fallbackSrc;
-        if (fb && !imgEl.dataset.triedFallback) {
+        if (fb && !imgEl.dataset.triedFallback && fb !== imgEl.src) {
           imgEl.dataset.triedFallback = '1';
           imgEl.src = fb;
           return;
@@ -6366,6 +6485,14 @@ export class PanelsUI {
             const span = document.createElement('span');
             span.className = 'mf-sticker-fallback-emoji';
             span.textContent = emojiChar;
+            imgEl.parentElement.appendChild(span);
+          }
+        } else if (imgEl.dataset.gifFallback === '1' && imgEl.parentElement) {
+          imgEl.style.display = 'none';
+          if (!imgEl.parentElement.querySelector('.mf-sticker-fallback-gif')) {
+            const span = document.createElement('span');
+            span.className = 'mf-sticker-fallback-gif';
+            span.innerHTML = '<i class="bi bi-filetype-gif"></i><span>GIF</span>';
             imgEl.parentElement.appendChild(span);
           }
         }
@@ -6383,10 +6510,11 @@ export class PanelsUI {
       };
     });
 
-    body.querySelector('#btnStkOpenDraw')?.addEventListener('click', () => {
+    const openDraw = () => {
       this.app.hideOpenSheets();
       this.app.openDrawModal();
-    });
+    };
+    body.querySelector('#btnStkOpenDraw')?.addEventListener('click', openDraw);
 
     if (activeTab === 'noto' && stk) {
       const notoInput = body.querySelector('#inpNotoStickerQuery');
@@ -6433,6 +6561,9 @@ export class PanelsUI {
         e.preventDefault();
         stk.searchOpenverseGifs((gifInput?.value || '').trim(), { page: 1 });
       });
+      body.querySelector('#btnClearGifQuery')?.addEventListener('click', () => {
+        stk.searchOpenverseGifs('', { page: 1 });
+      });
       body.querySelectorAll('[data-gif-quick-q]').forEach((btn) => {
         btn.onclick = () => {
           stk.searchOpenverseGifs(btn.dataset.gifQuickQ || '', { page: 1 });
@@ -6451,12 +6582,47 @@ export class PanelsUI {
         };
       });
     } else {
-      this._bindFavoriteButtons(body);
+      const staticInput = body.querySelector('#inpStaticStickerQuery');
+      body.querySelector('#frmStaticStickerSearch')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        this.staticStickerQuery = (staticInput?.value || '').trim();
+        this.renderStickersPanel();
+      });
+      staticInput?.addEventListener('input', () => {
+        this.staticStickerQuery = staticInput.value;
+        this.renderStickersPanel();
+      });
+      body.querySelector('#btnClearStaticQuery')?.addEventListener('click', () => {
+        this.staticStickerQuery = '';
+        this.renderStickersPanel();
+      });
+      body.querySelectorAll('[data-static-cat]').forEach((btn) => {
+        btn.onclick = () => {
+          this.activeStaticStickerCat = btn.dataset.staticCat || 'all';
+          this.renderStickersPanel();
+        };
+      });
+      body.querySelector('#btnStaticCreateDoodle')?.addEventListener('click', openDraw);
+      body.querySelector('#btnStaticEmptyDraw')?.addEventListener('click', openDraw);
+      body.querySelectorAll('[data-add-saved-doodle]').forEach((btn) => {
+        btn.onclick = () => {
+          const media = (this.app?.mediaItems || []).find((m) => m && m.id === btn.dataset.addSavedDoodle);
+          if (media) this.app.insertSavedDoodleToTimeline(media);
+        };
+      });
+      this._bindFavoriteButtons(body, () => this.renderStickersPanel());
       body.querySelectorAll('[data-add-sticker]').forEach((btn) => {
-        btn.onclick = (e) => {
+        const triggerInsert = (e) => {
           if (e.target.closest('.mf-tile-fav-btn')) return;
           const sticker = STICKER_PACK.find((s) => s.id === btn.dataset.addSticker);
           if (sticker) this.app.insertSticker(sticker);
+        };
+        btn.onclick = triggerInsert;
+        btn.onkeydown = (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            triggerInsert(e);
+          }
         };
       });
     }
@@ -8041,41 +8207,95 @@ export class PanelsUI {
           {
             id: 'strokeWidth',
             prop: 'strokeWidth',
-            label: 'Stroke Width',
+            label: 'Ketebalan Outline',
             unit: 'px',
             min: 0,
             max: 40,
-            fineStep: 0.1,
+            fineStep: 0.5,
             decimals: 1,
             scrubSpan: 12,
             fixedTargetLabel: 'Outline',
             resetRaw: 0
           },
           {
+            id: 'shadowOpacity',
+            prop: 'shadowOpacity',
+            label: 'Opasitas Shadow',
+            unit: '%',
+            min: 0,
+            max: 100,
+            fineStep: 1,
+            decimals: 0,
+            scrubSpan: 45,
+            fixedTargetLabel: 'Shadow',
+            toUi: (raw) => roundDec((raw == null ? 0.65 : Number(raw)) * 100, 0),
+            toRaw: (ui) => roundDec(clamp(Number(ui) / 100, 0, 1), 3),
+            resetRaw: 0.65
+          },
+          {
             id: 'shadowBlur',
             prop: pickScopedProp('textShadowBlur', 'strokeShadowBlur', 'shadowBlur'),
-            label: 'Shadow Blur',
+            label: 'Blur Shadow',
             unit: 'px',
             min: 0,
             max: 80,
-            fineStep: 0.1,
+            fineStep: 0.5,
             decimals: 1,
-            scrubSpan: 20,
+            scrubSpan: 24,
             scopeable: true,
-            resetRaw: 0
+            resetRaw: 12
+          },
+          {
+            id: 'shadowDistance',
+            prop: 'shadowDistance',
+            label: 'Jarak Shadow',
+            unit: 'px',
+            min: 0,
+            max: 60,
+            fineStep: 0.5,
+            decimals: 1,
+            scrubSpan: 24,
+            fixedTargetLabel: 'Shadow',
+            resetRaw: 4
+          },
+          {
+            id: 'shadowAngle',
+            prop: 'shadowAngle',
+            label: 'Sudut Shadow',
+            unit: '°',
+            min: -180,
+            max: 180,
+            fineStep: 1,
+            decimals: 0,
+            scrubSpan: 120,
+            fixedTargetLabel: 'Shadow',
+            resetRaw: 90
           },
           {
             id: 'glowIntensity',
             prop: pickScopedProp('textGlow', 'strokeGlow', 'glowIntensity'),
-            label: 'Glow Intensity',
+            label: 'Intensitas Cahaya',
             unit: '%',
             min: 0,
             max: 100,
-            fineStep: 0.1,
-            decimals: 1,
+            fineStep: 1,
+            decimals: 0,
             scrubSpan: 35,
             scopeable: true,
             resetRaw: 0
+          },
+          {
+            id: 'glowRadius',
+            prop: 'glowRadius',
+            label: 'Ukuran Sebaran Cahaya',
+            unit: 'px',
+            min: 4,
+            max: 72,
+            fineStep: 1,
+            decimals: 0,
+            scrubSpan: 32,
+            fixedTargetLabel: 'Glow',
+            resetRaw: 24
           },
           {
             id: 'blur',
@@ -8267,60 +8487,84 @@ export class PanelsUI {
     return Number.isFinite(uiVal) ? uiVal : 0;
   }
 
-  _renderHsvColorCardHtml({
+  _renderColorPalette50GridHtml({ selectedHex = '#ffffff', prop = 'color', disabled = false }) {
+    const activeNorm = normalizeHexColor(String(selectedHex || '#ffffff'), '#ffffff').toUpperCase();
+    return `
+      <div class="mf-color-palette-50" role="listbox" aria-label="Palet 50 Warna">
+        ${TEXT_COLOR_PALETTE_50.map((hex) => {
+          const isSel = hex.toUpperCase() === activeNorm;
+          const upper = hex.toUpperCase();
+          return `
+            <button
+              type="button"
+              class="mf-palette50-swatch ${isSel ? 'active' : ''}"
+              data-palette-prop="${prop}"
+              data-palette-hex="${upper}"
+              style="--mf-swatch-bg:${upper};"
+              title="${upper}"
+              aria-label="Pilih warna ${upper}"
+              aria-selected="${isSel ? 'true' : 'false'}"
+              ${disabled ? 'disabled' : ''}
+            ></button>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  _renderPaletteColorCardHtml({
     cardId,
     title,
     colorProp,
     hexVal,
-    alphaProp = null,
-    alphaVal = 1,
     gradToggleProp = null,
     gradEnabled = false,
     gradColor2Prop = null,
     gradColor2Hex = '#A3FF12',
+    gradAngleProp = null,
+    gradAngle = 135,
     layer,
     frame,
     disabled = false,
     lockedReason = '',
-    enableBtnId = ''
+    enableBtnId = '',
+    compact = false
   }) {
-    const hsv = hexToHsv(hexVal || '#ffffff');
-    const satStart = hsvToHex(hsv.h, 0, hsv.v);
-    const satEnd = hsvToHex(hsv.h, 100, hsv.v);
-    const valEnd = hsvToHex(hsv.h, hsv.s, 100);
-    const safeAlpha = clamp(Number.isFinite(Number(alphaVal)) ? Number(alphaVal) : 1, 0, 1);
-    const transpPct = Math.round((1 - safeAlpha) * 100);
     const kfOpts = KeyframeEngine.getTimelineKeyframeFilterOpts(layer);
     const hasColorKf = Boolean(KeyframeEngine.getKeyframeAtFrame(layer, colorProp, frame, kfOpts));
-    const hasAlphaKf = alphaProp ? Boolean(KeyframeEngine.getKeyframeAtFrame(layer, alphaProp, frame, kfOpts)) : false;
-
-    const hsv2 = gradColor2Prop ? hexToHsv(gradColor2Hex || '#A3FF12') : null;
-    const sat2Start = hsv2 ? hsvToHex(hsv2.h, 0, hsv2.v) : '#ffffff';
-    const sat2End = hsv2 ? hsvToHex(hsv2.h, 100, hsv2.v) : '#a3ff12';
-    const val2End = hsv2 ? hsvToHex(hsv2.h, hsv2.s, 100) : '#a3ff12';
     const hasGrad2Kf = gradColor2Prop ? Boolean(KeyframeEngine.getKeyframeAtFrame(layer, gradColor2Prop, frame, kfOpts)) : false;
+    const activeStopIdx = (gradEnabled && gradColor2Prop && (this._textGradStopByTarget?.[colorProp] === 1)) ? 1 : 0;
+    const activeTargetProp = activeStopIdx === 1 ? gradColor2Prop : colorProp;
+    const activeTargetHex = activeStopIdx === 1 ? gradColor2Hex : hexVal;
+    const safeAngle = Number.isFinite(Number(gradAngle)) ? Number(gradAngle) : 135;
     const swatchBg = gradEnabled && gradColor2Prop
-      ? `linear-gradient(135deg, ${hexToRgbaCss(hexVal, safeAlpha)}, ${hexToRgbaCss(gradColor2Hex, safeAlpha)})`
-      : hexToRgbaCss(hexVal, safeAlpha);
+      ? `linear-gradient(${safeAngle}deg, ${hexVal}, ${gradColor2Hex})`
+      : hexVal;
+    const activeKfProp = activeStopIdx === 1 && gradColor2Prop ? gradColor2Prop : colorProp;
+    const hasActiveKf = activeStopIdx === 1 ? hasGrad2Kf : hasColorKf;
 
     return `
-      <div class="mf-text-kf-param-card ${hasColorKf || hasAlphaKf || hasGrad2Kf ? 'has-kf' : ''} ${disabled ? 'mf-outline-locked-card' : ''}" data-hsv-card="${cardId}">
+      <div class="mf-text-kf-param-card ${hasColorKf || hasGrad2Kf ? 'has-kf' : ''} ${disabled ? 'mf-outline-locked-card' : ''} ${compact ? 'mf-compact-style-card' : ''}" data-palette-card="${cardId}">
         <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
           <div class="d-flex align-items-center gap-2 min-w-0">
-            <span class="mf-hsv-swatch-lg" data-hsv-swatch="${colorProp}" style="background:${swatchBg};"></span>
+            <span class="mf-hsv-swatch-lg" style="background:${swatchBg};"></span>
             <div class="min-w-0">
               <div class="small fw-semibold text-truncate">${this.esc(title)}</div>
-              <div class="font-monospace text-info" style="font-size:0.62rem;" data-hsv-hex-lbl="${colorProp}">${String(hexVal).toUpperCase()}${alphaProp ? ` · Opasitas ${Math.round(safeAlpha * 100)}%` : ''}</div>
+              <div class="font-monospace text-info" style="font-size:0.62rem;">
+                ${gradEnabled && gradColor2Prop
+                  ? `${String(hexVal).toUpperCase()} → ${String(gradColor2Hex).toUpperCase()} (${Math.round(safeAngle)}°)`
+                  : String(hexVal).toUpperCase()}
+              </div>
             </div>
           </div>
           <div class="d-flex align-items-center gap-1 flex-shrink-0">
             ${disabled && enableBtnId ? `
               <button type="button" id="${enableBtnId}" class="btn btn-xs btn-warning text-dark fw-bold py-1 px-2">
-                <i class="bi bi-toggle-on me-1"></i>Aktifkan Outline
+                <i class="bi bi-toggle-on me-1"></i>Aktifkan
               </button>
             ` : `
-              <button type="button" class="btn btn-xs mf-prec-kf-btn ${hasColorKf ? 'btn-info text-dark' : 'btn-outline-info'}" data-tkf-diamond="${colorProp}" title="Toggle Keyframe Warna @ F${frame}">
-                <i class="bi ${hasColorKf ? 'bi-diamond-fill' : 'bi-diamond'}"></i>
+              <button type="button" class="btn btn-xs mf-prec-kf-btn ${hasActiveKf ? 'btn-info text-dark' : 'btn-outline-info'}" data-tkf-diamond="${activeKfProp}" title="Toggle Keyframe Warna @ F${frame}">
+                <i class="bi ${hasActiveKf ? 'bi-diamond-fill' : 'bi-diamond'}"></i>
               </button>
             `}
           </div>
@@ -8332,251 +8576,259 @@ export class PanelsUI {
           </div>
         ` : ''}
 
-        <div class="d-flex flex-column gap-2" data-hsv-group="${colorProp}">
-          <div>
-            <div class="mf-hsv-row-label">
-              <span>Pilih Warna (Hue)</span>
-              <span class="mf-slider-head-right"><span class="font-monospace" data-hsv-lbl="${colorProp}:h">${Math.round(hsv.h)}°</span>${this._sliderInfoBtnHtml('Pilih Warna (Hue)', 'Memilih spektrum warna utama (merah, kuning, hijau, biru, ungu) pada skala 0°–360°.')}</span>
-            </div>
-            <input type="range" class="form-range mf-hsv-form-range mf-hsv-slider-hue" min="0" max="360" step="1" value="${Math.round(hsv.h)}" data-hsv-prop="${colorProp}" data-hsv-axis="h" ${disabled ? 'disabled' : ''} aria-label="Pilih Warna ${title}" />
-          </div>
-          <div>
-            <div class="mf-hsv-row-label">
-              <span>Saturasi Warna</span>
-              <span class="mf-slider-head-right"><span class="font-monospace" data-hsv-lbl="${colorProp}:s">${Math.round(hsv.s)}%</span>${this._sliderInfoBtnHtml('Saturasi Warna', 'Mengatur kepekatan warna dari abu-abu netral (0%) hingga warna murni pekat (100%).')}</span>
-            </div>
-            <input type="range" class="form-range mf-hsv-form-range" min="0" max="100" step="1" value="${Math.round(hsv.s)}" data-hsv-prop="${colorProp}" data-hsv-axis="s" style="--mf-hsv-track:linear-gradient(90deg, ${satStart}, ${satEnd});" ${disabled ? 'disabled' : ''} aria-label="Saturasi ${title}" />
-          </div>
-          <div>
-            <div class="mf-hsv-row-label">
-              <span>Kecerahan</span>
-              <span class="mf-slider-head-right"><span class="font-monospace" data-hsv-lbl="${colorProp}:v">${Math.round(hsv.v)}%</span>${this._sliderInfoBtnHtml('Kecerahan Warna', 'Mengatur gelap-terangnya warna dari hitam pekat (0%) hingga terang maksimal (100%).')}</span>
-            </div>
-            <input type="range" class="form-range mf-hsv-form-range" min="0" max="100" step="1" value="${Math.round(hsv.v)}" data-hsv-prop="${colorProp}" data-hsv-axis="v" style="--mf-hsv-track:linear-gradient(90deg, #000000, ${valEnd});" ${disabled ? 'disabled' : ''} aria-label="Kecerahan ${title}" />
-          </div>
-          ${alphaProp ? `
-            <div>
-              <div class="mf-hsv-row-label">
-                <span class="d-flex align-items-center gap-1">
-                  <span>Transparansi</span>
-                  ${!disabled ? `
-                    <button type="button" class="btn btn-xs py-0 px-1 ${hasAlphaKf ? 'btn-info text-dark' : 'btn-outline-info'}" style="font-size:0.55rem;" data-tkf-diamond="${alphaProp}" title="Keyframe Transparansi">
-                      <i class="bi ${hasAlphaKf ? 'bi-diamond-fill' : 'bi-diamond'}"></i>
-                    </button>
-                  ` : ''}
-                </span>
-                <span class="mf-slider-head-right"><span class="font-monospace" data-alpha-lbl="${alphaProp}">${transpPct}%</span>${this._sliderInfoBtnHtml('Transparansi', 'Mengatur tingkat tembus pandang warna teks atau outline (0% = solid penuh, 100% = transparan penuh).')}</span>
-              </div>
-              <input type="range" class="form-range mf-hsv-form-range" min="0" max="100" step="1" value="${transpPct}" data-hsv-alpha="${alphaProp}" data-hsv-color-ref="${colorProp}" style="--mf-hsv-track:linear-gradient(90deg, ${hexVal}, rgba(15,23,42,0.15));" ${disabled ? 'disabled' : ''} aria-label="Transparansi ${title}" />
-            </div>
-          ` : ''}
-        </div>
-
         ${gradToggleProp && gradColor2Prop ? `
-          <div class="mt-2 pt-2">
-            <div class="d-flex align-items-center justify-content-between gap-2">
-              <div class="form-check form-switch mb-0">
-                <input class="form-check-input" type="checkbox" id="chk_${gradToggleProp}" data-tkf-bool="${gradToggleProp}" ${gradEnabled ? 'checked' : ''} ${disabled ? 'disabled' : ''} />
-                <label class="form-check-label small fw-semibold" for="chk_${gradToggleProp}">
-                  <i class="bi bi-rainbow me-1 text-info"></i>Gradient Color
-                </label>
-              </div>
-              ${gradEnabled && !disabled ? `
-                <div class="d-flex align-items-center gap-1">
-                  <span class="mf-hsv-swatch-lg" data-hsv-swatch="${gradColor2Prop}" style="background:${gradColor2Hex};width:22px;height:16px;"></span>
-                  <span class="font-monospace small text-info" style="font-size:0.62rem;" data-hsv-hex-lbl="${gradColor2Prop}">${String(gradColor2Hex).toUpperCase()}</span>
-                  <button type="button" class="btn btn-xs mf-prec-kf-btn ${hasGrad2Kf ? 'btn-info text-dark' : 'btn-outline-info'}" data-tkf-diamond="${gradColor2Prop}" title="Keyframe Gradient Stop 2 @ F${frame}">
-                    <i class="bi ${hasGrad2Kf ? 'bi-diamond-fill' : 'bi-diamond'}"></i>
-                  </button>
-                </div>
-              ` : ''}
+          <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap mb-2">
+            <div class="btn-group btn-group-sm mf-color-mode-switch" role="group" aria-label="Mode Warna">
+              <button type="button" class="btn btn-xs ${!gradEnabled ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'}" data-grad-mode="solid" data-grad-prop="${gradToggleProp}" ${disabled ? 'disabled' : ''}>Solid</button>
+              <button type="button" class="btn btn-xs ${gradEnabled ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'}" data-grad-mode="gradient" data-grad-prop="${gradToggleProp}" ${disabled ? 'disabled' : ''}>
+                <i class="bi bi-rainbow me-1"></i>Gradient
+              </button>
             </div>
-            ${gradEnabled && hsv2 ? `
-              <div class="d-flex flex-column gap-2 mt-2" data-hsv-group="${gradColor2Prop}">
-                <div>
-                  <div class="mf-hsv-row-label">
-                    <span>Gradient Warna 2 (Hue)</span>
-                    <span class="mf-slider-head-right"><span class="font-monospace" data-hsv-lbl="${gradColor2Prop}:h">${Math.round(hsv2.h)}°</span>${this._sliderInfoBtnHtml('Gradient Warna 2 (Hue)', 'Memilih spektrum warna kedua untuk gradasi teks atau outline.')}</span>
-                  </div>
-                  <input type="range" class="form-range mf-hsv-form-range mf-hsv-slider-hue" min="0" max="360" step="1" value="${Math.round(hsv2.h)}" data-hsv-prop="${gradColor2Prop}" data-hsv-axis="h" ${disabled ? 'disabled' : ''} aria-label="Hue Gradient 2" />
-                </div>
-                <div>
-                  <div class="mf-hsv-row-label">
-                    <span>Saturasi Gradient 2</span>
-                    <span class="mf-slider-head-right"><span class="font-monospace" data-hsv-lbl="${gradColor2Prop}:s">${Math.round(hsv2.s)}%</span>${this._sliderInfoBtnHtml('Saturasi Gradient 2', 'Mengatur kepekatan warna kedua pada gradasi.')}</span>
-                  </div>
-                  <input type="range" class="form-range mf-hsv-form-range" min="0" max="100" step="1" value="${Math.round(hsv2.s)}" data-hsv-prop="${gradColor2Prop}" data-hsv-axis="s" style="--mf-hsv-track:linear-gradient(90deg, ${sat2Start}, ${sat2End});" ${disabled ? 'disabled' : ''} aria-label="Saturasi Gradient 2" />
-                </div>
-                <div>
-                  <div class="mf-hsv-row-label">
-                    <span>Kecerahan Gradient 2</span>
-                    <span class="mf-slider-head-right"><span class="font-monospace" data-hsv-lbl="${gradColor2Prop}:v">${Math.round(hsv2.v)}%</span>${this._sliderInfoBtnHtml('Kecerahan Gradient 2', 'Mengatur gelap-terangnya warna kedua pada gradasi.')}</span>
-                  </div>
-                  <input type="range" class="form-range mf-hsv-form-range" min="0" max="100" step="1" value="${Math.round(hsv2.v)}" data-hsv-prop="${gradColor2Prop}" data-hsv-axis="v" style="--mf-hsv-track:linear-gradient(90deg, #000000, ${val2End});" ${disabled ? 'disabled' : ''} aria-label="Kecerahan Gradient 2" />
-                </div>
+            ${gradEnabled && !disabled ? `
+              <div class="d-flex align-items-center gap-1">
+                <button type="button" class="mf-grad-stop-chip ${activeStopIdx === 0 ? 'active' : ''}" data-grad-target="${colorProp}" data-grad-stop="0">
+                  <span class="mf-grad-stop-dot" style="background:${hexVal};"></span>
+                  <span>Warna 1</span>
+                </button>
+                <button type="button" class="mf-grad-stop-chip ${activeStopIdx === 1 ? 'active' : ''}" data-grad-target="${colorProp}" data-grad-stop="1">
+                  <span class="mf-grad-stop-dot" style="background:${gradColor2Hex};"></span>
+                  <span>Warna 2</span>
+                </button>
               </div>
             ` : ''}
           </div>
+          ${gradEnabled && gradAngleProp && !disabled ? `
+            <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+              <span class="small text-secondary" style="font-size:0.66rem;">Arah Gradient:</span>
+              <div class="btn-group btn-group-sm" role="group" aria-label="Arah Gradient">
+                ${[0, 45, 90, 135, 180].map((deg) => `
+                  <button type="button" class="btn btn-xs ${Math.round(safeAngle) === deg ? 'btn-info text-dark fw-bold' : 'btn-dark border-secondary-subtle'} py-0 px-2" data-grad-angle-prop="${gradAngleProp}" data-grad-angle="${deg}" style="font-size:0.64rem;">${deg}°</button>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
         ` : ''}
+
+        <div class="mf-palette50-label-row mb-1">
+          <span class="small text-secondary" style="font-size:0.66rem;">
+            ${gradEnabled && gradColor2Prop
+              ? `Pilih Warna ${activeStopIdx === 1 ? 'Gradient 2' : 'Gradient 1'} (50 Warna)`
+              : 'Pilih Warna (50 Warna)'}
+          </span>
+          <span class="font-monospace text-info" style="font-size:0.62rem;">${String(activeTargetHex).toUpperCase()}</span>
+        </div>
+        ${this._renderColorPalette50GridHtml({
+          selectedHex: activeTargetHex,
+          prop: activeTargetProp,
+          disabled
+        })}
       </div>
     `;
   }
 
-  _bindHsvColorCards(body, layer) {
-    const groups = new Map();
-    body.querySelectorAll('[data-hsv-prop]').forEach((inp) => {
-      const prop = inp.dataset.hsvProp;
-      const axis = inp.dataset.hsvAxis;
-      if (!groups.has(prop)) groups.set(prop, {});
-      groups.get(prop)[axis] = inp;
+  _renderCapCutShadowCardHtml({ layer, frame, ts, tp, specsById, renderSliderCardsHtml, compact = false }) {
+    const shadowEnabled = Boolean(ts.shadowEnabled);
+    const parsedShadow = parseColorHexAndAlpha(tp.shadowColor, '#000000', 0.65);
+    const shadowHex = ts.shadowColor || parsedShadow.hex;
+    const kfOpts = KeyframeEngine.getTimelineKeyframeFilterOpts(layer);
+    const hasShColorKf = Boolean(KeyframeEngine.getKeyframeAtFrame(layer, 'shadowColor', frame, kfOpts));
+    const shadowSpecs = ['shadowOpacity', 'shadowBlur', 'shadowDistance', 'shadowAngle']
+      .map((id) => specsById.get(id))
+      .filter(Boolean);
+
+    return `
+      <div class="mf-text-kf-param-card mf-capcut-shadow-card ${hasShColorKf ? 'has-kf' : ''} ${compact ? 'mf-compact-style-card' : ''}">
+        <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+          <div class="d-flex align-items-center gap-2 min-w-0">
+            <span class="mf-hsv-swatch-lg" style="background:${ts.shadowColorRgba || hexToRgbaCss(shadowHex, ts.shadowOpacity ?? 0.65)};"></span>
+            <div class="min-w-0">
+              <div class="small fw-semibold text-truncate"><i class="bi bi-shadows me-1 text-info"></i>Shadow Teks</div>
+              <div class="font-monospace text-info" style="font-size:0.62rem;">
+                ${shadowEnabled ? `${shadowHex.toUpperCase()} · Blur ${Math.round(ts.shadowBlur)} · Jarak ${Math.round(ts.shadowDistance)}` : 'OFF'}
+              </div>
+            </div>
+          </div>
+          <div class="d-flex align-items-center gap-2 flex-shrink-0">
+            <button type="button" class="btn btn-xs mf-prec-kf-btn ${hasShColorKf ? 'btn-info text-dark' : 'btn-outline-info'}" data-tkf-diamond="shadowColor" title="Toggle Keyframe Warna Shadow @ F${frame}" ${!shadowEnabled ? 'disabled' : ''}>
+              <i class="bi ${hasShColorKf ? 'bi-diamond-fill' : 'bi-diamond'}"></i>
+            </button>
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" id="chk_shadowEnabled_${compact ? 'c' : 'f'}" data-tkf-bool="shadowEnabled" ${shadowEnabled ? 'checked' : ''} aria-label="Aktifkan Shadow Teks" />
+            </div>
+          </div>
+        </div>
+
+        <div class="d-flex align-items-center gap-1 flex-wrap mb-2">
+          <span class="small text-secondary me-1" style="font-size:0.66rem;">Gaya CapCut:</span>
+          ${CAPCUT_SHADOW_PRESETS.map((sp) => `
+            <button type="button" class="btn btn-xs btn-dark border-secondary-subtle py-0 px-2" data-shadow-preset="${sp.id}" style="font-size:0.64rem;">${sp.label}</button>
+          `).join('')}
+        </div>
+
+        <div class="${!shadowEnabled ? 'mf-outline-locked-card' : ''}">
+          <div class="mf-palette50-label-row mb-1">
+            <span class="small text-secondary" style="font-size:0.66rem;">Warna Shadow (50 Warna)</span>
+            <span class="font-monospace text-info" style="font-size:0.62rem;">${shadowHex.toUpperCase()}</span>
+          </div>
+          ${this._renderColorPalette50GridHtml({
+            selectedHex: shadowHex,
+            prop: 'shadowColor',
+            disabled: !shadowEnabled
+          })}
+          ${shadowEnabled ? `
+            <div class="d-flex flex-column gap-2 mt-2">
+              ${renderSliderCardsHtml(shadowSpecs)}
+            </div>
+          ` : `
+            <div class="small text-secondary mt-2" style="font-size:0.68rem;">
+              Aktifkan switch Shadow di kanan atas untuk mengatur Opasitas, Blur, Jarak, dan Sudut bayangan.
+            </div>
+          `}
+        </div>
+      </div>
+    `;
+  }
+
+  _renderTextGlowCardHtml({ layer, frame, ts, tp, specsById, renderSliderCardsHtml, compact = false }) {
+    const glowEnabled = Boolean(ts.glowEnabled);
+    const glowHex = ts.glowColor || tp.glowColor || ts.color || '#A3FF12';
+    const kfOpts = KeyframeEngine.getTimelineKeyframeFilterOpts(layer);
+    const hasGlowColorKf = Boolean(KeyframeEngine.getKeyframeAtFrame(layer, 'glowColor', frame, kfOpts));
+    const glowSpecs = ['glowIntensity', 'glowRadius']
+      .map((id) => specsById.get(id))
+      .filter(Boolean);
+
+    return `
+      <div class="mf-text-kf-param-card mf-text-glow-card ${hasGlowColorKf ? 'has-kf' : ''} ${compact ? 'mf-compact-style-card' : ''}">
+        <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+          <div class="d-flex align-items-center gap-2 min-w-0">
+            <span class="mf-hsv-swatch-lg" style="background:${glowHex};box-shadow:${glowEnabled ? `0 0 12px ${glowHex}` : 'none'};"></span>
+            <div class="min-w-0">
+              <div class="small fw-semibold text-truncate"><i class="bi bi-brightness-high-fill me-1 text-info"></i>Efek Bercahaya (Glow)</div>
+              <div class="font-monospace text-info" style="font-size:0.62rem;">
+                ${glowEnabled ? `${glowHex.toUpperCase()} · ${Math.round(ts.glowIntensity)}% · ${Math.round(ts.glowRadius)}px` : 'OFF'}
+              </div>
+            </div>
+          </div>
+          <div class="d-flex align-items-center gap-2 flex-shrink-0">
+            <button type="button" class="btn btn-xs mf-prec-kf-btn ${hasGlowColorKf ? 'btn-info text-dark' : 'btn-outline-info'}" data-tkf-diamond="glowColor" title="Toggle Keyframe Warna Glow @ F${frame}" ${!glowEnabled ? 'disabled' : ''}>
+              <i class="bi ${hasGlowColorKf ? 'bi-diamond-fill' : 'bi-diamond'}"></i>
+            </button>
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" id="chk_glowEnabled_${compact ? 'c' : 'f'}" data-tkf-bool="glowEnabled" ${glowEnabled ? 'checked' : ''} aria-label="Aktifkan Efek Bercahaya Teks" />
+            </div>
+          </div>
+        </div>
+
+        <div class="d-flex align-items-center gap-1 flex-wrap mb-2">
+          <span class="small text-secondary me-1" style="font-size:0.66rem;">Preset Glow:</span>
+          ${TEXT_GLOW_PRESETS.map((gp) => `
+            <button type="button" class="btn btn-xs btn-dark border-secondary-subtle py-0 px-2" data-glow-preset="${gp.id}" style="font-size:0.64rem;">${gp.label}</button>
+          `).join('')}
+        </div>
+
+        <div class="${!glowEnabled ? 'mf-outline-locked-card' : ''}">
+          <div class="mf-palette50-label-row mb-1">
+            <span class="small text-secondary" style="font-size:0.66rem;">Warna Cahaya (50 Warna)</span>
+            <span class="font-monospace text-info" style="font-size:0.62rem;">${glowHex.toUpperCase()}</span>
+          </div>
+          ${this._renderColorPalette50GridHtml({
+            selectedHex: glowHex,
+            prop: 'glowColor',
+            disabled: !glowEnabled
+          })}
+          ${glowEnabled ? `
+            <div class="d-flex flex-column gap-2 mt-2">
+              ${renderSliderCardsHtml(glowSpecs)}
+            </div>
+          ` : `
+            <div class="small text-secondary mt-2" style="font-size:0.68rem;">
+              Aktifkan switch Efek Bercahaya atau pilih preset di atas untuk membuat teks bersinar neon.
+            </div>
+          `}
+        </div>
+      </div>
+    `;
+  }
+
+  _bindPaletteAndStyleCards(body, layer) {
+    body.querySelectorAll('[data-palette-prop]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const prop = btn.dataset.paletteProp;
+        const hex = btn.dataset.paletteHex;
+        if (!prop || !hex) return;
+        this.app.setTextInspectorProp(layer, prop, hex, true);
+        if (prop === 'shadowColor') this.app.setTextInspectorProp(layer, 'shadowEnabled', true, false);
+        if (prop === 'glowColor') this.app.setTextInspectorProp(layer, 'glowEnabled', true, false);
+        this.renderTextKeyframePanel({ force: true });
+      });
     });
 
-    const readHexFromGroup = (prop) => {
-      const axes = groups.get(prop);
-      if (!axes) return null;
-      return hsvToHex(
-        Number(axes.h?.value ?? 0),
-        Number(axes.s?.value ?? 100),
-        Number(axes.v?.value ?? 100)
-      );
-    };
-
-    const refreshCardComposite = (cardEl) => {
-      if (!cardEl) return;
-      const alphaInp = cardEl.querySelector('[data-hsv-alpha]');
-      const primaryProp = alphaInp?.dataset.hsvColorRef
-        || cardEl.querySelector('[data-hsv-group]')?.dataset.hsvGroup
-        || '';
-      if (!primaryProp) return;
-      const c1 = readHexFromGroup(primaryProp) || '#ffffff';
-      const transp = alphaInp ? clamp(Number(alphaInp.value) || 0, 0, 100) : 0;
-      const safeAlpha = Math.max(0, Math.min(1, 1 - transp / 100));
-      const gradChk = cardEl.querySelector('[data-tkf-bool]');
-      const gradColor2Swatch = cardEl.querySelector('[data-hsv-swatch][style*="width:22px"]');
-      const gradProp = gradColor2Swatch?.dataset.hsvSwatch || '';
-      const c2 = gradProp ? readHexFromGroup(gradProp) : null;
-      const gradOn = Boolean(gradChk?.checked && c2);
-
-      const mainSwatch = cardEl.querySelector(`[data-hsv-swatch="${primaryProp}"]`);
-      if (mainSwatch) {
-        mainSwatch.style.background = gradOn
-          ? `linear-gradient(135deg, ${hexToRgbaCss(c1, safeAlpha)}, ${hexToRgbaCss(c2, safeAlpha)})`
-          : hexToRgbaCss(c1, safeAlpha);
-      }
-      const hexLbl = cardEl.querySelector(`[data-hsv-hex-lbl="${primaryProp}"]`);
-      if (hexLbl) {
-        hexLbl.textContent = alphaInp
-          ? `${c1.toUpperCase()} · Opasitas ${Math.round(safeAlpha * 100)}%`
-          : c1.toUpperCase();
-      }
-      if (alphaInp) {
-        alphaInp.style.setProperty('--mf-hsv-track', `linear-gradient(90deg, ${c1}, rgba(15,23,42,0.15))`);
-      }
-    };
-
-    groups.forEach((axes, prop) => {
-      const refInp = axes.h || axes.s || axes.v;
-      const cardEl = refInp?.closest('[data-hsv-card]');
-      const readCurrentHsv = () => ({
-        h: Number(axes.h?.value ?? 0),
-        s: Number(axes.s?.value ?? 100),
-        v: Number(axes.v?.value ?? 100)
-      });
-      const updateVisuals = (hsv) => {
-        const hex = hsvToHex(hsv.h, hsv.s, hsv.v);
-        const lblH = body.querySelector(`[data-hsv-lbl="${prop}:h"]`);
-        const lblS = body.querySelector(`[data-hsv-lbl="${prop}:s"]`);
-        const lblV = body.querySelector(`[data-hsv-lbl="${prop}:v"]`);
-        if (lblH) lblH.textContent = `${Math.round(hsv.h)}°`;
-        if (lblS) lblS.textContent = `${Math.round(hsv.s)}%`;
-        if (lblV) lblV.textContent = `${Math.round(hsv.v)}%`;
-        if (axes.s) {
-          axes.s.style.setProperty('--mf-hsv-track', `linear-gradient(90deg, ${hsvToHex(hsv.h, 0, hsv.v)}, ${hsvToHex(hsv.h, 100, hsv.v)})`);
-        }
-        if (axes.v) {
-          axes.v.style.setProperty('--mf-hsv-track', `linear-gradient(90deg, #000000, ${hsvToHex(hsv.h, hsv.s, 100)})`);
-        }
-        const hexLbl = body.querySelector(`[data-hsv-hex-lbl="${prop}"]`);
-        if (hexLbl) hexLbl.textContent = hex.toUpperCase();
-        const swatch = body.querySelector(`[data-hsv-swatch="${prop}"]`);
-        if (swatch) swatch.style.background = hex;
-        refreshCardComposite(cardEl);
-        return hex;
-      };
-
-      ['h', 's', 'v'].forEach((axis) => {
-        const inp = axes[axis];
-        if (!inp) return;
-        let pushedUndo = false;
-        const beginScrub = () => {
-          if (!pushedUndo) {
-            this.app.pushUndo?.();
-            pushedUndo = true;
-          }
-          this._isScrubbingTextKf = true;
-        };
-        inp.addEventListener('pointerdown', beginScrub);
-        inp.addEventListener('touchstart', beginScrub, { passive: true });
-        inp.addEventListener('input', () => {
-          beginScrub();
-          const hex = updateVisuals(readCurrentHsv());
-          this.app.setTextInspectorProp(layer, prop, hex, false);
-        });
-        inp.addEventListener('change', () => {
-          this._isScrubbingTextKf = false;
-          const hex = updateVisuals(readCurrentHsv());
-          this.app.setTextInspectorProp(layer, prop, hex, !pushedUndo);
-          if (pushedUndo) {
-            pushedUndo = false;
-            this.app.commitWithoutHistory?.();
-          }
-        });
-        inp.addEventListener('pointercancel', () => {
-          this._isScrubbingTextKf = false;
-          pushedUndo = false;
-        });
+    body.querySelectorAll('[data-grad-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const prop = btn.dataset.gradProp;
+        const isGrad = btn.dataset.gradMode === 'gradient';
+        if (!prop) return;
+        this.app.setTextInspectorProp(layer, prop, isGrad, true);
+        this.renderTextKeyframePanel({ force: true });
       });
     });
 
-    body.querySelectorAll('[data-hsv-alpha]').forEach((inp) => {
-      const prop = inp.dataset.hsvAlpha;
-      const cardEl = inp.closest('[data-hsv-card]');
-      let pushedUndo = false;
-      const syncUi = (transpPct) => {
-        const lbl = body.querySelector(`[data-alpha-lbl="${prop}"]`);
-        if (lbl) lbl.textContent = `${Math.round(transpPct)}%`;
-        refreshCardComposite(cardEl);
-      };
-      const beginAlphaScrub = () => {
-        if (!pushedUndo) {
-          this.app.pushUndo?.();
-          pushedUndo = true;
-        }
-        this._isScrubbingTextKf = true;
-      };
-      inp.addEventListener('pointerdown', beginAlphaScrub);
-      inp.addEventListener('touchstart', beginAlphaScrub, { passive: true });
-      inp.addEventListener('input', () => {
-        beginAlphaScrub();
-        const transp = clamp(Number(inp.value) || 0, 0, 100);
-        syncUi(transp);
-        const opacityVal = Math.round((1 - transp / 100) * 1000) / 1000;
-        this.app.setTextInspectorProp(layer, prop, opacityVal, false);
+    body.querySelectorAll('[data-grad-stop]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.gradTarget || 'color';
+        const stopIdx = Number(btn.dataset.gradStop) === 1 ? 1 : 0;
+        if (!this._textGradStopByTarget) this._textGradStopByTarget = {};
+        this._textGradStopByTarget[target] = stopIdx;
+        this.renderTextKeyframePanel({ force: true });
       });
-      inp.addEventListener('change', () => {
-        this._isScrubbingTextKf = false;
-        const transp = clamp(Number(inp.value) || 0, 0, 100);
-        syncUi(transp);
-        const opacityVal = Math.round((1 - transp / 100) * 1000) / 1000;
-        this.app.setTextInspectorProp(layer, prop, opacityVal, !pushedUndo);
-        if (pushedUndo) {
-          pushedUndo = false;
-          this.app.commitWithoutHistory?.();
-        }
+    });
+
+    body.querySelectorAll('[data-grad-angle-prop]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const prop = btn.dataset.gradAngleProp;
+        const deg = Number(btn.dataset.gradAngle);
+        if (!prop || !Number.isFinite(deg)) return;
+        this.app.setTextInspectorProp(layer, prop, deg, true);
+        this.renderTextKeyframePanel({ force: true });
       });
-      inp.addEventListener('pointercancel', () => {
-        this._isScrubbingTextKf = false;
-        pushedUndo = false;
+    });
+
+    body.querySelectorAll('[data-shadow-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = CAPCUT_SHADOW_PRESETS.find((p) => p.id === btn.dataset.shadowPreset);
+        if (!preset) return;
+        this.app.mutateProject(() => {
+          if (!layer.textProps) layer.textProps = {};
+          const rad = (preset.angle * Math.PI) / 180;
+          layer.textProps.shadowEnabled = true;
+          layer.textProps.shadowColor = preset.color;
+          layer.textProps.shadowOpacity = preset.opacity;
+          layer.textProps.shadowBlur = preset.blur;
+          layer.textProps.shadowDistance = preset.distance;
+          layer.textProps.shadowAngle = preset.angle;
+          layer.textProps.shadowOffsetX = Math.round(Math.cos(rad) * preset.distance * 10) / 10;
+          layer.textProps.shadowOffsetY = Math.round(Math.sin(rad) * preset.distance * 10) / 10;
+        });
+        this.renderTextKeyframePanel({ force: true });
+      });
+    });
+
+    body.querySelectorAll('[data-glow-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = TEXT_GLOW_PRESETS.find((p) => p.id === btn.dataset.glowPreset);
+        if (!preset) return;
+        this.app.mutateProject(() => {
+          if (!layer.textProps) layer.textProps = {};
+          layer.textProps.glowEnabled = true;
+          if (!layer.textProps.glowColor) {
+            layer.textProps.glowColor = layer.textProps.color || '#A3FF12';
+          }
+          layer.textProps.glowIntensity = preset.intensity;
+          layer.textProps.lastGlowIntensity = preset.intensity;
+          layer.textProps.glowRadius = preset.radius;
+        });
+        this.renderTextKeyframePanel({ force: true });
       });
     });
   }
@@ -8653,6 +8905,17 @@ export class PanelsUI {
       `;
     }).join('');
 
+    const appearanceSpecs = specsBundle.paramsByTab.appearance || [];
+    const appearanceSpecById = new Map(appearanceSpecs.map((s) => [s.id, s]));
+    const fontColorHex = KeyframeEngine.getColorAtFrame(layer, frame, KeyframeEngine.getDefaultPropValue(layer, 'color'), 'color');
+    const strokeColorHex = KeyframeEngine.getColorAtFrame(layer, frame, KeyframeEngine.getDefaultPropValue(layer, 'strokeColor'), 'strokeColor');
+    const gradColor2Hex = KeyframeEngine.getColorAtFrame(layer, frame, KeyframeEngine.getDefaultPropValue(layer, 'gradientColor2'), 'gradientColor2');
+    const strokeGradColor2Hex = KeyframeEngine.getColorAtFrame(layer, frame, KeyframeEngine.getDefaultPropValue(layer, 'strokeGradientColor2'), 'strokeGradientColor2');
+    const fillSwatchPreview = ts.gradientEnabled
+      ? `linear-gradient(${Number(ts.gradientAngle ?? 135)}deg, ${fontColorHex}, ${gradColor2Hex})`
+      : fontColorHex;
+    const outlineRingColor = outlineActive ? strokeColorHex : 'rgba(148,163,184,0.45)';
+
     let tabBodyHtml = '';
     if (activeTab === 'typography') {
       const isBold = Number(ts.fontWeight || tp.fontWeight || 700) >= 600;
@@ -8669,6 +8932,75 @@ export class PanelsUI {
         const qOk = !q || f.label.toLowerCase().includes(q) || f.category.toLowerCase().includes(q) || f.sample.toLowerCase().includes(q);
         return catOk && qOk;
       });
+      const drawerOpen = Boolean(this._textColorDrawerOpen);
+      const drawerTab = ['fill', 'outline', 'shadow', 'glow'].includes(this._textColorDrawerTab)
+        ? this._textColorDrawerTab
+        : 'fill';
+      const strokeWidthSpec = appearanceSpecById.get('strokeWidth');
+
+      let drawerBodyHtml = '';
+      if (drawerOpen) {
+        if (drawerTab === 'fill') {
+          drawerBodyHtml = this._renderPaletteColorCardHtml({
+            cardId: 'drawer_font_color',
+            title: 'Warna Teks (50 Warna)',
+            colorProp: 'color',
+            hexVal: fontColorHex,
+            gradToggleProp: 'gradientEnabled',
+            gradEnabled: Boolean(ts.gradientEnabled),
+            gradColor2Prop: 'gradientColor2',
+            gradColor2Hex,
+            gradAngleProp: 'gradientAngle',
+            gradAngle: ts.gradientAngle ?? 135,
+            layer,
+            frame,
+            disabled: false,
+            compact: true
+          });
+        } else if (drawerTab === 'outline') {
+          drawerBodyHtml = `
+            ${this._renderPaletteColorCardHtml({
+              cardId: 'drawer_outline_color',
+              title: 'Warna Outline (50 Warna)',
+              colorProp: 'strokeColor',
+              hexVal: strokeColorHex,
+              gradToggleProp: 'strokeGradientEnabled',
+              gradEnabled: Boolean(ts.strokeGradientEnabled),
+              gradColor2Prop: 'strokeGradientColor2',
+              gradColor2Hex: strokeGradColor2Hex,
+              gradAngleProp: 'strokeGradientAngle',
+              gradAngle: ts.strokeGradientAngle ?? 135,
+              layer,
+              frame,
+              disabled: !outlineActive,
+              lockedReason: 'Outline sedang OFF. Tekan Aktifkan untuk memberi warna & gradient outline.',
+              enableBtnId: 'btnDrawerEnableOutline',
+              compact: true
+            })}
+            ${outlineActive && strokeWidthSpec ? `<div class="mt-2">${renderSliderCardsHtml([strokeWidthSpec])}</div>` : ''}
+          `;
+        } else if (drawerTab === 'shadow') {
+          drawerBodyHtml = this._renderCapCutShadowCardHtml({
+            layer,
+            frame,
+            ts,
+            tp,
+            specsById: appearanceSpecById,
+            renderSliderCardsHtml,
+            compact: true
+          });
+        } else {
+          drawerBodyHtml = this._renderTextGlowCardHtml({
+            layer,
+            frame,
+            ts,
+            tp,
+            specsById: appearanceSpecById,
+            renderSliderCardsHtml,
+            compact: true
+          });
+        }
+      }
 
       tabBodyHtml = `
         <div class="mf-text-kf-param-card mb-2">
@@ -8681,6 +9013,10 @@ export class PanelsUI {
             <button type="button" id="tkfBtnBold" class="mf-typo-fmt-btn fw-bold ${isBold ? 'active' : ''}" title="Bold" aria-label="Bold">B</button>
             <button type="button" id="tkfBtnItalic" class="mf-typo-fmt-btn fst-italic ${isItalic ? 'active' : ''}" title="Italic" aria-label="Italic">I</button>
             <button type="button" id="tkfBtnUnderline" class="mf-typo-fmt-btn text-decoration-underline ${isUnderline ? 'active' : ''}" title="Underline" aria-label="Underline">U</button>
+            <button type="button" id="tkfBtnColorTrigger" class="mf-typo-color-btn ${drawerOpen ? 'active' : ''}" title="Pilih Warna Teks, Outline, Shadow & Glow" aria-label="Pilih Warna Teks" aria-expanded="${drawerOpen ? 'true' : 'false'}">
+              <span class="mf-typo-color-chip" style="background:${fillSwatchPreview};box-shadow:0 0 0 2px ${outlineRingColor};"></span>
+              ${ts.glowEnabled ? `<span class="mf-typo-glow-dot" style="background:${ts.glowColor || '#A3FF12'};"></span>` : ''}
+            </button>
             <div class="btn-group btn-group-sm" role="group" aria-label="Text Case">
               <button type="button" class="btn btn-xs ${textCase === 'normal' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'}" data-tkf-case="normal" title="Normal Case">Aa</button>
               <button type="button" class="btn btn-xs ${textCase === 'upper' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'}" data-tkf-case="upper" title="UPPERCASE">AA</button>
@@ -8720,19 +9056,31 @@ export class PanelsUI {
                 </svg>
               </button>
             </div>
-          <div class="ms-auto d-flex align-items-center gap-2 px-2 py-1 rounded bg-dark">
+            <div class="ms-auto d-flex align-items-center gap-2 px-2 py-1 rounded bg-dark">
               <label class="small fw-semibold mb-0 ${outlineActive ? 'text-info' : 'text-secondary'}" for="tkfOutlineToggle" style="font-size:0.72rem;">Outline</label>
               <div class="form-check form-switch mb-0">
                 <input class="form-check-input" type="checkbox" id="tkfOutlineToggle" ${outlineActive ? 'checked' : ''} />
               </div>
             </div>
           </div>
+
+          ${drawerOpen ? `
+            <div id="tkfQuickColorDrawer" class="mf-quick-color-drawer mt-2 pt-2">
+              <div class="d-flex align-items-center justify-content-between gap-1 mb-2 flex-wrap">
+                <div class="btn-group btn-group-sm" role="group" aria-label="Target Warna dan Efek">
+                  <button type="button" class="btn btn-xs ${drawerTab === 'fill' ? 'btn-info text-dark fw-bold' : 'btn-dark border-secondary-subtle'}" data-color-drawer-tab="fill">Warna Teks</button>
+                  <button type="button" class="btn btn-xs ${drawerTab === 'outline' ? 'btn-info text-dark fw-bold' : 'btn-dark border-secondary-subtle'}" data-color-drawer-tab="outline">Outline</button>
+                  <button type="button" class="btn btn-xs ${drawerTab === 'shadow' ? 'btn-info text-dark fw-bold' : 'btn-dark border-secondary-subtle'}" data-color-drawer-tab="shadow">Shadow</button>
+                  <button type="button" class="btn btn-xs ${drawerTab === 'glow' ? 'btn-info text-dark fw-bold' : 'btn-dark border-secondary-subtle'}" data-color-drawer-tab="glow">Bercahaya</button>
+                </div>
+                <button type="button" id="tkfBtnCloseColorDrawer" class="btn btn-xs btn-outline-secondary py-0 px-2" title="Tutup Palet"><i class="bi bi-x-lg"></i></button>
+              </div>
+              ${drawerBodyHtml}
+            </div>
+          ` : ''}
         </div>
 
-        ${outlineActive && specsBundle.paramsByTab.appearance ? (() => {
-          const strokeSpec = specsBundle.paramsByTab.appearance.find((s) => s.id === 'strokeWidth');
-          return strokeSpec ? `<div class="mb-2">${renderSliderCardsHtml([strokeSpec])}</div>` : '';
-        })() : ''}
+        ${outlineActive && !drawerOpen && strokeWidthSpec ? `<div class="mb-2">${renderSliderCardsHtml([strokeWidthSpec])}</div>` : ''}
 
         <div class="p-2 rounded bg-dark mf-text-kf-section-box mb-2">
           <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
@@ -8783,47 +9131,58 @@ export class PanelsUI {
         </div>
       `;
     } else if (activeTab === 'appearance') {
-      const fontColorHex = KeyframeEngine.getColorAtFrame(layer, frame, KeyframeEngine.getDefaultPropValue(layer, 'color'), 'color');
-      const strokeColorHex = KeyframeEngine.getColorAtFrame(layer, frame, KeyframeEngine.getDefaultPropValue(layer, 'strokeColor'), 'strokeColor');
-      const gradColor2Hex = KeyframeEngine.getColorAtFrame(layer, frame, KeyframeEngine.getDefaultPropValue(layer, 'gradientColor2'), 'gradientColor2');
-      const strokeGradColor2Hex = KeyframeEngine.getColorAtFrame(layer, frame, KeyframeEngine.getDefaultPropValue(layer, 'strokeGradientColor2'), 'strokeGradientColor2');
-      const fillAlpha = ts.textFillOpacity ?? tp.textFillOpacity ?? 1;
-      const strokeAlpha = ts.strokeOpacity ?? tp.strokeOpacity ?? 1;
-      const sliderSpecs = params.filter((p) => p.type !== 'color');
+      const handledIds = new Set(['color', 'shadowOpacity', 'shadowBlur', 'shadowDistance', 'shadowAngle', 'glowIntensity', 'glowRadius']);
+      const sliderSpecs = params.filter((p) => p.type !== 'color' && !handledIds.has(p.id));
 
       tabBodyHtml = `
         <div class="d-flex flex-column gap-2" id="textKfParamsList">
-          ${this._renderHsvColorCardHtml({
+          ${this._renderPaletteColorCardHtml({
             cardId: 'font_color',
-            title: 'Warna Font & Transparansi',
+            title: 'Warna Teks (50 Warna)',
             colorProp: 'color',
             hexVal: fontColorHex,
-            alphaProp: 'textFillOpacity',
-            alphaVal: fillAlpha,
             gradToggleProp: 'gradientEnabled',
             gradEnabled: Boolean(ts.gradientEnabled),
             gradColor2Prop: 'gradientColor2',
             gradColor2Hex,
+            gradAngleProp: 'gradientAngle',
+            gradAngle: ts.gradientAngle ?? 135,
             layer,
             frame,
             disabled: false
           })}
-          ${this._renderHsvColorCardHtml({
+          ${this._renderPaletteColorCardHtml({
             cardId: 'outline_color',
-            title: 'Warna Outline & Transparansi',
+            title: 'Warna Outline (50 Warna)',
             colorProp: 'strokeColor',
             hexVal: strokeColorHex,
-            alphaProp: 'strokeOpacity',
-            alphaVal: strokeAlpha,
             gradToggleProp: 'strokeGradientEnabled',
             gradEnabled: Boolean(ts.strokeGradientEnabled),
             gradColor2Prop: 'strokeGradientColor2',
             gradColor2Hex: strokeGradColor2Hex,
+            gradAngleProp: 'strokeGradientAngle',
+            gradAngle: ts.strokeGradientAngle ?? 135,
             layer,
             frame,
             disabled: !outlineActive,
             lockedReason: 'Outline sedang OFF. Aktifkan toggle Outline di tab Typography (atau tekan tombol di kanan) untuk mengatur warna & gradient outline.',
             enableBtnId: 'btnSettEnableOutline'
+          })}
+          ${this._renderCapCutShadowCardHtml({
+            layer,
+            frame,
+            ts,
+            tp,
+            specsById: appearanceSpecById,
+            renderSliderCardsHtml
+          })}
+          ${this._renderTextGlowCardHtml({
+            layer,
+            frame,
+            ts,
+            tp,
+            specsById: appearanceSpecById,
+            renderSliderCardsHtml
           })}
           ${renderSliderCardsHtml(sliderSpecs)}
         </div>
@@ -8897,6 +9256,10 @@ export class PanelsUI {
       this.renderTextKeyframePanel({ force: true });
     });
     body.querySelector('#btnSettEnableOutline')?.addEventListener('click', () => {
+      this.app.setTextInspectorProp(layer, 'outlineEnabled', true, true);
+      this.renderTextKeyframePanel({ force: true });
+    });
+    body.querySelector('#btnDrawerEnableOutline')?.addEventListener('click', () => {
       this.app.setTextInspectorProp(layer, 'outlineEnabled', true, true);
       this.renderTextKeyframePanel({ force: true });
     });
@@ -8980,6 +9343,21 @@ export class PanelsUI {
           this.renderTextKeyframePanel({ force: true });
         });
       });
+      body.querySelector('#tkfBtnColorTrigger')?.addEventListener('click', () => {
+        this._textColorDrawerOpen = !this._textColorDrawerOpen;
+        this.renderTextKeyframePanel({ force: true });
+      });
+      body.querySelector('#tkfBtnCloseColorDrawer')?.addEventListener('click', () => {
+        this._textColorDrawerOpen = false;
+        this.renderTextKeyframePanel({ force: true });
+      });
+      body.querySelectorAll('[data-color-drawer-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this._textColorDrawerTab = btn.dataset.colorDrawerTab || 'fill';
+          this._textColorDrawerOpen = true;
+          this.renderTextKeyframePanel({ force: true });
+        });
+      });
       body.querySelector('#tkfOutlineToggle')?.addEventListener('change', (e) => {
         this.app.setTextInspectorProp(layer, 'outlineEnabled', e.target.checked, true);
         this.renderTextKeyframePanel({ force: true });
@@ -9060,16 +9438,14 @@ export class PanelsUI {
       });
     }
 
-    // Appearance HSV & gradient switch controls
-    if (activeTab === 'appearance') {
-      this._bindHsvColorCards(body, layer);
-      body.querySelectorAll('[data-tkf-bool]').forEach((chk) => {
-        chk.addEventListener('change', (e) => {
-          this.app.setTextInspectorProp(layer, chk.dataset.tkfBool, e.target.checked, true);
-          this.renderTextKeyframePanel({ force: true });
-        });
+    // 50-Color Palette, gradient mode/angle, CapCut shadow & glow controls (active in Typography drawer & Appearance tab)
+    this._bindPaletteAndStyleCards(body, layer);
+    body.querySelectorAll('[data-tkf-bool]').forEach((chk) => {
+      chk.addEventListener('change', (e) => {
+        this.app.setTextInspectorProp(layer, chk.dataset.tkfBool, e.target.checked, true);
+        this.renderTextKeyframePanel({ force: true });
       });
-    }
+    });
 
     // Individual keyframe diamond toggles
     body.querySelectorAll('[data-tkf-diamond]').forEach((btn) => {
@@ -9080,10 +9456,18 @@ export class PanelsUI {
     });
 
     // Precision sliders + steppers + direct numeric inputs
-    const extraTypoSpecs = (activeTab === 'typography' && outlineActive)
-      ? (specsBundle.paramsByTab.appearance || []).filter((p) => p.id === 'strokeWidth')
+    const extraDrawerSpecs = activeTab === 'typography'
+      ? (specsBundle.paramsByTab.appearance || []).filter((p) => (
+          p.id === 'strokeWidth' ||
+          p.id === 'shadowOpacity' ||
+          p.id === 'shadowBlur' ||
+          p.id === 'shadowDistance' ||
+          p.id === 'shadowAngle' ||
+          p.id === 'glowIntensity' ||
+          p.id === 'glowRadius'
+        ))
       : [];
-    const specById = new Map([...params, ...extraTypoSpecs].filter((p) => p.type !== 'color').map((p) => [p.id, p]));
+    const specById = new Map([...params, ...extraDrawerSpecs].filter((p) => p.type !== 'color').map((p) => [p.id, p]));
     const applySpecUiValue = (spec, nextUi, pushHistory = false) => {
       const clampedUi = clamp(Number(nextUi), spec.min, spec.max);
       const m = Math.pow(10, spec.decimals);

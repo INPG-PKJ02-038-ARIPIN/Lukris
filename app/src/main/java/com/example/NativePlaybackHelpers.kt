@@ -10,11 +10,20 @@ import kotlin.math.max
  */
 object NativePlaybackHelpers {
 
+    enum class VideoFrameScheduleAction {
+        RENDER_NOW,
+        HOLD_FUTURE,
+        DROP_LATE
+    }
+
     data class VideoFrameTimingDecision(
         val shouldRender: Boolean,
         val clearSeekInFlight: Boolean,
         val countAsDropped: Boolean,
-        val lateDropTolUs: Long
+        val lateDropTolUs: Long,
+        val shouldHold: Boolean = false,
+        val holdLeadUs: Long = 0L,
+        val action: VideoFrameScheduleAction = if (shouldRender) VideoFrameScheduleAction.RENDER_NOW else VideoFrameScheduleAction.DROP_LATE
     )
 
     enum class VideoDecoderBackendKind {
@@ -59,8 +68,9 @@ object NativePlaybackHelpers {
     }
 
     /**
-     * Computes frame presentation & seek pre-roll accounting without corrupting seekInFlightTargetUs
-     * on the very first keyframe (prevents bursty false dropped-frame counts after seeks/start).
+     * Computes timestamp-based frame presentation, holding future frames until their target PTS
+     * (enabling accurate 30/60/90/120 FPS master cadence without premature SurfaceTexture overwrites),
+     * seek pre-roll skipping, and late-frame drop accounting.
      */
     fun evaluateVideoFrameAction(
         ptsUs: Long,
@@ -70,35 +80,60 @@ object NativePlaybackHelpers {
         hasFrame: Boolean,
         isPlaying: Boolean,
         isEos: Boolean,
-        payloadSize: Int
+        payloadSize: Int,
+        isReversed: Boolean = false
     ): VideoFrameTimingDecision {
-        val safePeriodUs = framePeriodUs.coerceIn(8_000L, 100_000L)
-        // Allow ~2 source frames of VSync jitter tolerance during steady playback so 30fps on 60Hz VSync
-        // is not falsely dropped when JS RAF lands slightly past 16.7ms/33.3ms boundaries.
+        // Supports up to 240fps source intervals (e.g. 30/60/90/120fps) cleanly
+        val safePeriodUs = framePeriodUs.coerceIn(4_000L, 100_000L)
+        // Allow ~2 source frames of jitter tolerance during steady playback so fractional/off-cadence
+        // master timeline rates (e.g. 60fps source on 30fps/90fps timeline) are not falsely dropped.
         val lateDropTolUs = max(65_000L, safePeriodUs * 2L)
+        val holdLeadUs = max(6_000L, (safePeriodUs * 0.45).toLong())
         val seekArriveTolUs = max(35_000L, safePeriodUs)
         val inSeekPreroll = seekInFlightTargetUs >= 0L
         val seekArrived = !inSeekPreroll ||
             ptsUs >= seekInFlightTargetUs - seekArriveTolUs ||
             isEos
 
-        val shouldRender = if (inSeekPreroll) {
+        if (inSeekPreroll) {
             // Render the very first decoded frame immediately so TextureView isn't blank, or once seek target arrives.
-            (!hasFrame && payloadSize > 0) || seekArrived || isEos || payloadSize == 0
-        } else {
-            !hasFrame || ptsUs >= targetUs - lateDropTolUs || isEos || payloadSize == 0
+            val shouldRender = (!hasFrame && payloadSize > 0) || seekArrived || isEos || payloadSize == 0
+            return VideoFrameTimingDecision(
+                shouldRender = shouldRender,
+                clearSeekInFlight = seekArrived,
+                countAsDropped = false,
+                lateDropTolUs = lateDropTolUs,
+                shouldHold = false,
+                holdLeadUs = holdLeadUs,
+                action = if (shouldRender) VideoFrameScheduleAction.RENDER_NOW else VideoFrameScheduleAction.DROP_LATE
+            )
         }
 
-        val countAsDropped = isPlaying &&
-            payloadSize > 0 &&
-            !shouldRender &&
-            !inSeekPreroll
+        // Hold future decoded frames during active forward playback until target clock reaches PTS - holdLeadUs.
+        // While held, the existing OesSlot frame cleanly persists on GPU (frame duplication/selection).
+        if (isPlaying && !isReversed && hasFrame && !isEos && payloadSize > 0 && ptsUs > targetUs + holdLeadUs) {
+            return VideoFrameTimingDecision(
+                shouldRender = false,
+                clearSeekInFlight = false,
+                countAsDropped = false,
+                lateDropTolUs = lateDropTolUs,
+                shouldHold = true,
+                holdLeadUs = holdLeadUs,
+                action = VideoFrameScheduleAction.HOLD_FUTURE
+            )
+        }
+
+        val shouldRender = !hasFrame || ptsUs >= targetUs - lateDropTolUs || isEos || payloadSize == 0
+        val countAsDropped = isPlaying && payloadSize > 0 && !shouldRender
 
         return VideoFrameTimingDecision(
             shouldRender = shouldRender,
-            clearSeekInFlight = inSeekPreroll && seekArrived,
+            clearSeekInFlight = false,
             countAsDropped = countAsDropped,
-            lateDropTolUs = lateDropTolUs
+            lateDropTolUs = lateDropTolUs,
+            shouldHold = false,
+            holdLeadUs = holdLeadUs,
+            action = if (shouldRender) VideoFrameScheduleAction.RENDER_NOW else VideoFrameScheduleAction.DROP_LATE
         )
     }
 

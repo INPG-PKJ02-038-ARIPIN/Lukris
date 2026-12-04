@@ -315,6 +315,10 @@ class NativeGpuPreviewView(
         @Volatile var isProxyStream = fileName.startsWith("proxy_")
         private var worker: Thread? = null
 
+        fun resetSessionMetrics() {
+            droppedFrames = 0L
+        }
+
         fun isAlive(): Boolean = running.get() && (worker?.isAlive == true)
 
         fun start(initialTimeMs: Long, playing: Boolean, reversed: Boolean = false) {
@@ -335,7 +339,7 @@ class NativeGpuPreviewView(
             val prevRev = desiredReversed
             desiredPlaying = playing
             desiredReversed = reversed
-            val wakeTolUs = if (previewQuality == "low") 18_000L else 8_000L
+            val wakeTolUs = if (previewQuality == "low") 14_000L else 5_000L
             if (abs(nextUs - prevUs) > wakeTolUs || prevPlay != playing || prevRev != reversed) {
                 dirtyTarget = true
                 synchronized(lock) { lock.notifyAll() }
@@ -506,7 +510,7 @@ class NativeGpuPreviewView(
                     }
                 } else 0f
                 framePeriodUs = if (sourceFps > 1f) {
-                    (1_000_000f / sourceFps).toLong().coerceIn(8_000L, 100_000L)
+                    (1_000_000f / sourceFps).toLong().coerceIn(4_000L, 100_000L)
                 } else 33_333L
 
                 val c = startCodecWithFallback(mime, videoFormat) ?: return
@@ -515,160 +519,287 @@ class NativeGpuPreviewView(
                 val info = MediaCodec.BufferInfo()
                 var inputEos = false
                 var outputEos = false
+                var pendingOutIdx = -1
+                var pendingOutPtsUs = -1L
+                var pendingOutSize = 0
+                var pendingOutEos = false
+                var pendingStepStartNs = 0L
 
-                while (running.get()) {
-                    val targetUs = desiredTimeUs.get()
-                    val playing = desiredPlaying
-                    val rev = desiredReversed
+                // Early PTS-delta estimator when container omits KEY_FRAME_RATE (common on mobile HEVC recordings)
+                var lastDeltaMeasurePtsUs = -1L
+                var ptsDeltaSumUs = 0L
+                var ptsDeltaCount = 0
 
-                    if (!dirtyTarget && !playing && currentPtsUs >= 0L) {
-                        synchronized(lock) {
-                            if (running.get() && !dirtyTarget && !desiredPlaying) {
-                                lock.wait(120)
-                            }
-                        }
-                        continue
-                    }
-
-                    val backTol = if (rev) 18_000L else if (playing) 220_000L else 90_000L
-                    val fwdSeekThresholdUs = if (playing && !rev) 3_000_000L else 450_000L
-                    val catchingUpSeek = seekInFlightTargetUs >= 0L &&
-                        (currentPtsUs < 0L || (currentPtsUs < seekInFlightTargetUs - 18_000L && currentPtsUs <= targetUs)) &&
-                        targetUs >= seekInFlightTargetUs - 90_000L &&
-                        targetUs <= seekInFlightTargetUs + 2_500_000L
-                    val clampedAtEnd = outputEos &&
-                        currentPtsUs >= 0L &&
-                        !rev &&
-                        targetUs >= currentPtsUs - 18_000L
-
-                    val needSeek = !clampedAtEnd && !catchingUpSeek && (
-                        currentPtsUs < 0L ||
-                            targetUs < currentPtsUs - backTol ||
-                            targetUs > currentPtsUs + fwdSeekThresholdUs
-                        )
-
-                    if (needSeek && seekInFlightTargetUs != targetUs) {
+                fun releasePendingOutput(render: Boolean) {
+                    val idx = pendingOutIdx
+                    if (idx >= 0) {
+                        pendingOutIdx = -1
                         try {
-                            c.flush()
-                            extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                            inputEos = false
-                            outputEos = false
-                            currentPtsUs = -1L
-                            seekInFlightTargetUs = targetUs
+                            c.releaseOutputBuffer(idx, render)
                         } catch (_: Exception) {}
                     }
+                }
 
-                    if (clampedAtEnd && playing) {
-                        dirtyTarget = false
-                        synchronized(lock) {
-                            if (running.get() && desiredPlaying && desiredTimeUs.get() >= currentPtsUs - 18_000L) {
-                                lock.wait(16)
-                            }
-                        }
-                        continue
+                fun canCountDrop(): Boolean =
+                    playbackSessionActive &&
+                        desiredPlaying &&
+                        (SystemClock.uptimeMillis() - playbackSessionStartUptimeMs) >= 280L
+
+                fun recordDecodedPtsDelta(pts: Long, isInPreroll: Boolean) {
+                    if (sourceFps > 1f || isInPreroll || pts <= 0L) {
+                        if (isInPreroll) lastDeltaMeasurePtsUs = -1L
+                        return
                     }
-
-                    val lookaheadUs = max(48_000L, (framePeriodUs * 1.5f).toLong())
-                    val resumeBehindUs = max(28_000L, framePeriodUs)
-                    if (playing && currentPtsUs >= targetUs + lookaheadUs && !needSeek && !rev) {
-                        dirtyTarget = false
-                        synchronized(lock) {
-                            if (running.get() && desiredPlaying && currentPtsUs >= desiredTimeUs.get() + resumeBehindUs) {
-                                lock.wait(decodeAheadWaitMsForQuality())
-                            }
-                        }
-                        continue
-                    }
-
-                    val decodeStepStartNs = System.nanoTime()
-                    val firstFramePending = !oesSlot.hasFrame
-                    if (!inputEos) {
-                        val inIdx = c.dequeueInputBuffer(if (firstFramePending) 8_000 else 4_000)
-                        if (inIdx >= 0) {
-                            val buf = c.getInputBuffer(inIdx)
-                            if (buf != null) {
-                                val size = extractor.readSampleData(buf, 0)
-                                if (size < 0) {
-                                    c.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                    inputEos = true
-                                } else {
-                                    val pts = extractor.sampleTime
-                                    c.queueInputBuffer(inIdx, 0, size, pts, 0)
-                                    extractor.advance()
+                    val prev = lastDeltaMeasurePtsUs
+                    lastDeltaMeasurePtsUs = pts
+                    if (prev >= 0L) {
+                        val dt = pts - prev
+                        if (dt in 4_000L..100_000L) {
+                            ptsDeltaSumUs += dt
+                            ptsDeltaCount++
+                            if (ptsDeltaCount >= 4) {
+                                val avgDt = ptsDeltaSumUs.toDouble() / ptsDeltaCount.toDouble()
+                                if (avgDt > 1000.0) {
+                                    val estFps = (1_000_000.0 / avgDt).roundToInt().toFloat().coerceIn(10f, 240f)
+                                    sourceFps = estFps
+                                    framePeriodUs = (1_000_000f / estFps).toLong().coerceIn(4_000L, 100_000L)
                                 }
                             }
-                        }
-                    }
-
-                    val outIdx = c.dequeueOutputBuffer(info, if (firstFramePending) 12_000 else 6_000)
-                    if (outIdx >= 0) {
-                        val pts = info.presentationTimeUs
-                        val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                        if (isEos) outputEos = true
-                        val curTarget = desiredTimeUs.get()
-                        val decision = NativePlaybackHelpers.evaluateVideoFrameAction(
-                            ptsUs = pts,
-                            targetUs = curTarget,
-                            framePeriodUs = framePeriodUs,
-                            seekInFlightTargetUs = seekInFlightTargetUs,
-                            hasFrame = oesSlot.hasFrame,
-                            isPlaying = playing,
-                            isEos = outputEos,
-                            payloadSize = info.size
-                        )
-                        if (decision.shouldRender && info.size > 0) {
-                            currentPtsUs = pts
-                            if (decision.clearSeekInFlight) {
-                                seekInFlightTargetUs = -1L
-                            }
-                            dirtyTarget = false
-                            c.releaseOutputBuffer(outIdx, true)
-                            val decodeMs = (System.nanoTime() - decodeStepStartNs) / 1_000_000f
-                            avgDecodeMs = if (avgDecodeMs < 0f) decodeMs else (avgDecodeMs * 0.75f + decodeMs * 0.25f)
-                        } else {
-                            c.releaseOutputBuffer(outIdx, false)
-                            if (info.size > 0) {
-                                currentPtsUs = pts
-                                if (decision.countAsDropped) {
-                                    droppedFrames++
-                                    totalDroppedFrames.incrementAndGet()
-                                }
-                            }
-                            if (decision.clearSeekInFlight) {
-                                seekInFlightTargetUs = -1L
-                            }
-                        }
-
-                        if (outputEos && !playing) {
-                            dirtyTarget = false
-                        }
-                    } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        try {
-                            val outFmt = c.outputFormat
-                            if (sourceWidth <= 0 && outFmt.containsKey(MediaFormat.KEY_WIDTH)) {
-                                sourceWidth = outFmt.getInteger(MediaFormat.KEY_WIDTH)
-                            }
-                            if (sourceHeight <= 0 && outFmt.containsKey(MediaFormat.KEY_HEIGHT)) {
-                                sourceHeight = outFmt.getInteger(MediaFormat.KEY_HEIGHT)
-                            }
-                            if (sourceFps <= 0f && outFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                                sourceFps = try { outFmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() } catch (_: Exception) {
-                                    try { outFmt.getFloat(MediaFormat.KEY_FRAME_RATE) } catch (_: Exception) { 0f }
-                                }
-                                if (sourceFps > 1f) {
-                                    framePeriodUs = (1_000_000f / sourceFps).toLong().coerceIn(8_000L, 100_000L)
-                                }
-                            }
-                        } catch (_: Exception) {}
-                    } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && outputEos) {
-                        seekInFlightTargetUs = -1L
-                        dirtyTarget = false
-                        synchronized(lock) {
-                            if (running.get() && !dirtyTarget) lock.wait(60)
                         }
                     }
                 }
-            } catch (_: Exception) {
+
+                fun feedInputPackets(maxPackets: Int, allowWaitFirst: Boolean) {
+                    var fed = 0
+                    while (!inputEos && fed < maxPackets && running.get()) {
+                        val timeoutUs = if (fed == 0 && allowWaitFirst) 8_000L else 0L
+                        val inIdx = c.dequeueInputBuffer(timeoutUs)
+                        if (inIdx < 0) break
+                        val buf = c.getInputBuffer(inIdx)
+                        if (buf != null) {
+                            val size = extractor.readSampleData(buf, 0)
+                            if (size < 0) {
+                                c.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputEos = true
+                            } else {
+                                val pts = extractor.sampleTime
+                                c.queueInputBuffer(inIdx, 0, size, pts, 0)
+                                extractor.advance()
+                            }
+                        }
+                        fed++
+                    }
+                }
+
+                try {
+                    while (running.get()) {
+                        val targetUs = desiredTimeUs.get()
+                        val playing = desiredPlaying
+                        val rev = desiredReversed
+
+                        if (!dirtyTarget && !playing && currentPtsUs >= 0L && pendingOutIdx < 0) {
+                            synchronized(lock) {
+                                if (running.get() && !dirtyTarget && !desiredPlaying) {
+                                    lock.wait(120)
+                                }
+                            }
+                            continue
+                        }
+
+                        val backTol = if (rev) 18_000L else if (playing) 220_000L else 90_000L
+                        val fwdSeekThresholdUs = if (playing && !rev) 3_000_000L else 450_000L
+                        val refPtsUs = if (pendingOutIdx >= 0) max(currentPtsUs, pendingOutPtsUs) else currentPtsUs
+                        val catchingUpSeek = seekInFlightTargetUs >= 0L &&
+                            (currentPtsUs < 0L || (currentPtsUs < seekInFlightTargetUs - 18_000L && currentPtsUs <= targetUs)) &&
+                            targetUs >= seekInFlightTargetUs - 90_000L &&
+                            targetUs <= seekInFlightTargetUs + 2_500_000L
+                        val clampedAtEnd = outputEos &&
+                            refPtsUs >= 0L &&
+                            !rev &&
+                            targetUs >= refPtsUs - 18_000L &&
+                            pendingOutIdx < 0
+
+                        val needSeek = !clampedAtEnd && !catchingUpSeek && (
+                            currentPtsUs < 0L && pendingOutIdx < 0 ||
+                                (refPtsUs >= 0L && (targetUs < refPtsUs - backTol || targetUs > refPtsUs + fwdSeekThresholdUs))
+                            )
+
+                        val shouldIssueSeek = needSeek && (
+                            seekInFlightTargetUs < 0L ||
+                                abs(targetUs - seekInFlightTargetUs) > 250_000L ||
+                                (rev && targetUs < seekInFlightTargetUs - 50_000L)
+                            )
+
+                        if (shouldIssueSeek) {
+                            try {
+                                releasePendingOutput(render = false)
+                                c.flush()
+                                extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                                inputEos = false
+                                outputEos = false
+                                currentPtsUs = -1L
+                                seekInFlightTargetUs = targetUs
+                            } catch (_: Exception) {}
+                        }
+
+                        if (clampedAtEnd && playing) {
+                            dirtyTarget = false
+                            synchronized(lock) {
+                                if (running.get() && desiredPlaying && desiredTimeUs.get() >= currentPtsUs - 18_000L) {
+                                    lock.wait(16)
+                                }
+                            }
+                            continue
+                        }
+
+                        // If a future decoded frame is already held pending its exact presentation timestamp,
+                        // evaluate against current playback clock before polling MediaCodec for more outputs.
+                        if (pendingOutIdx >= 0) {
+                            val curTarget = desiredTimeUs.get()
+                            val heldDecision = NativePlaybackHelpers.evaluateVideoFrameAction(
+                                ptsUs = pendingOutPtsUs,
+                                targetUs = curTarget,
+                                framePeriodUs = framePeriodUs,
+                                seekInFlightTargetUs = seekInFlightTargetUs,
+                                hasFrame = oesSlot.hasFrame,
+                                isPlaying = playing,
+                                isEos = pendingOutEos,
+                                payloadSize = pendingOutSize,
+                                isReversed = rev
+                            )
+                            if (heldDecision.shouldRender) {
+                                currentPtsUs = pendingOutPtsUs
+                                if (heldDecision.clearSeekInFlight) {
+                                    seekInFlightTargetUs = -1L
+                                }
+                                dirtyTarget = false
+                                releasePendingOutput(render = true)
+                                if (pendingStepStartNs > 0L) {
+                                    val decodeMs = (System.nanoTime() - pendingStepStartNs) / 1_000_000f
+                                    avgDecodeMs = if (avgDecodeMs < 0f) decodeMs else (avgDecodeMs * 0.75f + decodeMs * 0.25f)
+                                    pendingStepStartNs = 0L
+                                }
+                                continue
+                            } else if (heldDecision.shouldHold) {
+                                // Keep HEVC/H.264 input DPB fed while waiting cleanly for target timestamp.
+                                feedInputPackets(maxPackets = 4, allowWaitFirst = false)
+                                val deltaUs = pendingOutPtsUs - desiredTimeUs.get() - heldDecision.holdLeadUs
+                                val waitMs = (deltaUs / 1000L).coerceIn(1L, 12L)
+                                synchronized(lock) {
+                                    if (running.get() && desiredPlaying &&
+                                        pendingOutPtsUs > desiredTimeUs.get() + heldDecision.holdLeadUs
+                                    ) {
+                                        lock.wait(waitMs)
+                                    }
+                                }
+                                continue
+                            } else {
+                                // Held frame is now stale (e.g. target jumped forward): discard without SurfaceTexture blitz.
+                                if (pendingOutSize > 0) {
+                                    currentPtsUs = pendingOutPtsUs
+                                    if (heldDecision.countAsDropped && canCountDrop()) {
+                                        droppedFrames++
+                                        totalDroppedFrames.incrementAndGet()
+                                    }
+                                }
+                                if (heldDecision.clearSeekInFlight) {
+                                    seekInFlightTargetUs = -1L
+                                }
+                                releasePendingOutput(render = false)
+                                pendingStepStartNs = 0L
+                            }
+                        }
+
+                        val decodeStepStartNs = System.nanoTime()
+                        val firstFramePending = !oesSlot.hasFrame
+                        feedInputPackets(maxPackets = 6, allowWaitFirst = firstFramePending)
+
+                        val outIdx = c.dequeueOutputBuffer(info, if (firstFramePending) 10_000 else 4_000)
+                        if (outIdx >= 0) {
+                            val pts = info.presentationTimeUs
+                            val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            if (isEos) outputEos = true
+                            val curTarget = desiredTimeUs.get()
+                            recordDecodedPtsDelta(pts, seekInFlightTargetUs >= 0L)
+                            val decision = NativePlaybackHelpers.evaluateVideoFrameAction(
+                                ptsUs = pts,
+                                targetUs = curTarget,
+                                framePeriodUs = framePeriodUs,
+                                seekInFlightTargetUs = seekInFlightTargetUs,
+                                hasFrame = oesSlot.hasFrame,
+                                isPlaying = playing,
+                                isEos = outputEos,
+                                payloadSize = info.size,
+                                isReversed = rev
+                            )
+                            if (decision.shouldHold && !isEos && info.size > 0) {
+                                pendingOutIdx = outIdx
+                                pendingOutPtsUs = pts
+                                pendingOutSize = info.size
+                                pendingOutEos = outputEos
+                                pendingStepStartNs = decodeStepStartNs
+                            } else if (decision.shouldRender && info.size > 0) {
+                                currentPtsUs = pts
+                                if (decision.clearSeekInFlight) {
+                                    seekInFlightTargetUs = -1L
+                                }
+                                dirtyTarget = false
+                                c.releaseOutputBuffer(outIdx, true)
+                                val decodeMs = (System.nanoTime() - decodeStepStartNs) / 1_000_000f
+                                avgDecodeMs = if (avgDecodeMs < 0f) decodeMs else (avgDecodeMs * 0.75f + decodeMs * 0.25f)
+                            } else {
+                                c.releaseOutputBuffer(outIdx, false)
+                                if (info.size > 0) {
+                                    currentPtsUs = pts
+                                    if (decision.countAsDropped && canCountDrop()) {
+                                        droppedFrames++
+                                        totalDroppedFrames.incrementAndGet()
+                                    }
+                                }
+                                if (decision.clearSeekInFlight) {
+                                    seekInFlightTargetUs = -1L
+                                }
+                            }
+
+                            if (outputEos && !playing) {
+                                dirtyTarget = false
+                            }
+                        } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            try {
+                                val outFmt = c.outputFormat
+                                if (sourceWidth <= 0 && outFmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                                    sourceWidth = outFmt.getInteger(MediaFormat.KEY_WIDTH)
+                                }
+                                if (sourceHeight <= 0 && outFmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                                    sourceHeight = outFmt.getInteger(MediaFormat.KEY_HEIGHT)
+                                }
+                                if (sourceFps <= 0f && outFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                                    sourceFps = try { outFmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() } catch (_: Exception) {
+                                        try { outFmt.getFloat(MediaFormat.KEY_FRAME_RATE) } catch (_: Exception) { 0f }
+                                    }
+                                    if (sourceFps > 1f) {
+                                        framePeriodUs = (1_000_000f / sourceFps).toLong().coerceIn(4_000L, 100_000L)
+                                    }
+                                }
+                            } catch (_: Exception) {}
+                        } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && outputEos) {
+                            seekInFlightTargetUs = -1L
+                            dirtyTarget = false
+                            synchronized(lock) {
+                                if (running.get() && !dirtyTarget) lock.wait(60)
+                            }
+                        }
+                    }
+                } finally {
+                    releasePendingOutput(render = false)
+                }
+            } catch (t: Throwable) {
+                NativeRuntimeLogStore.log(
+                    "gpu",
+                    "error",
+                    "VideoDecoderSlot($mediaId) gagal: ${t.message ?: t.javaClass.simpleName}",
+                    "NativeGpuPreview"
+                )
             } finally {
                 running.set(false)
                 try { codec?.stop() } catch (_: Exception) {}
@@ -703,6 +834,8 @@ class NativeGpuPreviewView(
     @Volatile private var actualRenderFps: Float = 0f
     @Volatile private var lastFrameEndNs: Long = 0L
     private val totalDroppedFrames = AtomicLong(0L)
+    @Volatile private var playbackSessionActive = false
+    @Volatile private var playbackSessionStartUptimeMs = 0L
     @Volatile private var cachedHwVideoDecoders: Int = -1
     @Volatile private var cachedSwVideoDecoders: Int = -1
     @Volatile private var lastRenderedSceneJson: String? = null
@@ -1073,9 +1206,27 @@ class NativeGpuPreviewView(
             if (enabled && hasValidBounds && alpha == 0f) alpha = 1f
         }
         if (!enabled) {
+            setPlaybackSessionActive(false)
             pauseAndReleaseDecoders()
         } else if (changedMode) {
             pauseAndReleaseDecoders()
+        }
+    }
+
+    fun setPlaybackSessionActive(active: Boolean) {
+        if (active) {
+            totalDroppedFrames.set(0L)
+            try {
+                for (slot in videoSlots.values) {
+                    slot.resetSessionMetrics()
+                }
+            } catch (_: Exception) {}
+            actualRenderFps = 0f
+            lastFrameEndNs = 0L
+            playbackSessionStartUptimeMs = SystemClock.uptimeMillis()
+            playbackSessionActive = true
+        } else {
+            playbackSessionActive = false
         }
     }
 
@@ -1725,6 +1876,7 @@ class NativeGpuPreviewView(
         var primarySourceRes = ""
         var primarySourceFps = 0f
         var primaryProxyRes = ""
+        val slotDetails = JSONArray()
         try {
             for (slot in videoSlots.values) {
                 if (slot.isHardwareCodec) hwActiveDecoders++ else swActiveDecoders++
@@ -1751,6 +1903,15 @@ class NativeGpuPreviewView(
                 if (primarySourceFps <= 0f && slot.sourceFps > 0f) {
                     primarySourceFps = slot.sourceFps
                 }
+                slotDetails.put(
+                    JSONObject()
+                        .put("mediaId", slot.mediaId)
+                        .put("sourceCodec", slot.sourceCodecLabel)
+                        .put("sourceRes", if (slot.sourceWidth > 0 && slot.sourceHeight > 0) "${slot.sourceWidth}×${slot.sourceHeight}" else "")
+                        .put("sourceFps", if (slot.sourceFps > 0f) String.format(java.util.Locale.US, "%.1f", slot.sourceFps).toDouble() else JSONObject.NULL)
+                        .put("droppedFrames", slot.droppedFrames)
+                        .put("isHardware", slot.isHardwareCodec)
+                )
             }
         } catch (_: Exception) {}
         val uploadedCount = try { uploadedTextures.size } catch (_: Exception) { 0 }
@@ -1771,6 +1932,7 @@ class NativeGpuPreviewView(
             put("preferGpu", preferGpu)
             put("previewQuality", previewQuality)
             put("surfaceReady", surfaceReady)
+            put("playbackSessionActive", playbackSessionActive)
             put("isIdle", !isRecent)
             put("glRenderer", glRendererName)
             put("glVersion", glVersionString)
@@ -1788,6 +1950,7 @@ class NativeGpuPreviewView(
             put("sourceCodec", primarySourceCodec.ifEmpty { JSONObject.NULL })
             put("sourceRes", primarySourceRes.ifEmpty { JSONObject.NULL })
             put("sourceFps", if (primarySourceFps > 0f) String.format(java.util.Locale.US, "%.1f", primarySourceFps).toDouble() else JSONObject.NULL)
+            put("videoSlotsInfo", slotDetails)
             put("activeProxyStreams", activeProxyStreams)
             put("proxyRes", primaryProxyRes.ifEmpty { JSONObject.NULL })
             put("maxVideoDecoders", maxActiveVideoDecoders)
@@ -2171,7 +2334,9 @@ class NativeGpuPreviewView(
         if (oldestActive != null) {
             val oldId = oldestActive.boundMediaId
             if (oldId != null) {
-                videoSlots.remove(oldId)?.releaseAsync()
+                videoSlots.remove(oldId)?.release()
+            } else {
+                oldestActive.inUseByDecoder = false
             }
             val cleanFree = oesPool.firstOrNull { it.boundMediaId == null && !it.inUseByDecoder }
             if (cleanFree != null) {
@@ -3242,6 +3407,8 @@ class NativeGpuPreviewView(
         val linkStatus = IntArray(1)
         GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linkStatus, 0)
         if (linkStatus[0] == 0) {
+            val log = GLES20.glGetProgramInfoLog(prog)
+            NativeRuntimeLogStore.log("gpu", "error", "FastShader link gagal (oes=$isOes): $log", "NativeGpuPreview")
             GLES20.glDeleteProgram(prog)
             return 0
         }
@@ -3256,6 +3423,8 @@ class NativeGpuPreviewView(
         val compiled = IntArray(1)
         GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, compiled, 0)
         if (compiled[0] == 0) {
+            val log = GLES20.glGetShaderInfoLog(s)
+            NativeRuntimeLogStore.log("gpu", "error", "Shader compile gagal (type=$type): $log", "NativeGpuPreview")
             GLES20.glDeleteShader(s)
             return 0
         }

@@ -165,9 +165,9 @@ export class HomeDialogs {
             </select>
           </div>
           <div class="col-12 col-sm-6">
-            <label class="form-label lk-muted-xs">Default Frame Rate</label>
+            <label class="form-label lk-muted-xs">Default Master FPS</label>
             <select class="form-select form-select-sm lk-input" data-setting="general.defaultFps" data-type="number">
-              ${[24, 30, 60, 120].map((f) =>
+              ${[30, 60, 90, 120].map((f) =>
                 `<option value="${f}" ${Number(s.general.defaultFps) === f ? 'selected' : ''}>${f} FPS</option>`
               ).join('')}
             </select>
@@ -222,9 +222,15 @@ export class HomeDialogs {
             ${THEME_PALETTES.map((p) => {
               const activePalette = normalizeThemePalette(s.appearance.accentColor);
               const isActive = activePalette === p.id;
+              const chipBg = p.id === 'sunlit_iron'
+                ? 'linear-gradient(135deg,#2d313b 0%,#121317 55%,#4f4331 100%)'
+                : p.dark.surface;
+              const dotBg = p.id === 'sunlit_iron'
+                ? 'linear-gradient(135deg,#fff0cc 0%,#e5c17d 50%,#9a7438 100%)'
+                : p.dark.accent;
               return `
                 <button type="button" class="lk-theme-swatch-card ${isActive ? 'active' : ''}" data-set-accent="${p.id}" aria-label="Tema ${escapeHtml(p.label)}">
-                  <span class="lk-theme-swatch-chip" style="background:${p.dark.surface};"><span class="lk-theme-swatch-dot" style="background:${p.dark.accent};color:${p.dark.accent};"></span></span>
+                  <span class="lk-theme-swatch-chip" style="background:${chipBg};"><span class="lk-theme-swatch-dot" style="background:${dotBg};color:${p.dark.accent};"></span></span>
                   <span class="min-w-0 flex-grow-1">
                     <span class="lk-theme-swatch-name text-truncate">${escapeHtml(p.label)}</span>
                     <span class="lk-theme-swatch-sub text-truncate">${escapeHtml(p.sublabel)}</span>
@@ -245,52 +251,29 @@ export class HomeDialogs {
         </div>
       `;
     } else if (activeTab === 'performance') {
-      const curEngine = s.performance.playerEngine === 'webview' ? 'webview' : 'native_gpu';
-      let nativeCapText = 'WebGL High-Performance · Webview Rendering Recommended';
-      let recEngine = 'webview';
+      let nativeCapText = 'Native OpenGL ES 2.0 + MediaCodec Zero-Copy Pipeline Active';
+      let hasHwCodec = false;
       try {
         if (window.AndroidBridge?.getNativePlayerCapabilities) {
           const cap = JSON.parse(window.AndroidBridge.getNativePlayerCapabilities() || '{}');
-          if (cap.hardwareCodecAvailable) {
+          hasHwCodec = Boolean(cap.hardwareCodecAvailable);
+          if (hasHwCodec) {
             const gpuLabel = cap.gpuRenderer ? `${cap.gpuRenderer} · ` : '';
-            nativeCapText = `GPU Hardware Ready (${gpuLabel}${cap.hwVideoDecoders || 1} codec · ${cap.glesVersion || 'OpenGL ES'})`;
-            recEngine = 'native_gpu';
+            nativeCapText = `GPU Hardware Ready (${gpuLabel}${cap.hwVideoDecoders || 1} HW codec · ${cap.glesVersion || 'OpenGL ES'})`;
           } else {
-            nativeCapText = 'Limited Hardware Codec · Webview Rendering Recommended';
+            nativeCapText = `Native GLES Software Codec Fallback (${cap.swVideoDecoders || 1} codec · ${cap.glesVersion || 'OpenGL ES'})`;
           }
         }
       } catch {}
-      const recBadgeText = recEngine === 'native_gpu' ? 'Native GPU Recommended' : 'Webview Recommended';
+      const recBadgeText = hasHwCodec ? 'Native GPU GLES Active' : 'Native GLES SW Fallback';
       paneHtml = `
-        <h6 class="fw-semibold mb-3">Performance Mode &amp; Engine</h6>
+        <h6 class="fw-semibold mb-3">Native GPU Performance Engine</h6>
         <div class="lk-info-box mb-3">
           <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
-            <div class="small fw-semibold text-info"><i class="bi bi-speedometer2 me-2"></i>Device Capability Status</div>
-            <span class="badge rounded-pill lk-perf-rec-badge ${recEngine === 'native_gpu' ? 'is-native-rec' : ''}">${escapeHtml(recBadgeText)}</span>
+            <div class="small fw-semibold text-info"><i class="bi bi-gpu-card me-2"></i>Native GPU GLES Compositor</div>
+            <span class="badge rounded-pill lk-perf-rec-badge is-native-rec">${escapeHtml(recBadgeText)}</span>
           </div>
-          <div class="lk-muted-xs mt-1">${escapeHtml(nativeCapText)} · Video engine stays idle on Home screen.</div>
-        </div>
-        <div class="lk-setting-row flex-column align-items-stretch">
-          <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
-            <div>
-              <div class="small fw-semibold">Performance Mode</div>
-              <div class="lk-muted-xs">Toggle between Native GPU and Webview Rendering to optimize playback smoothness</div>
-            </div>
-          </div>
-          <div class="lk-perf-mode-grid" role="radiogroup" aria-label="Performance Mode">
-            <button type="button" class="lk-perf-option ${curEngine === 'native_gpu' ? 'active' : ''}" data-perf-toggle="native_gpu" role="radio" aria-checked="${curEngine === 'native_gpu' ? 'true' : 'false'}">
-              <span class="lk-perf-opt-title"><i class="bi bi-gpu-card me-1"></i>Native GPU</span>
-              <span class="lk-perf-opt-sub">MediaCodec + GLES Surface</span>
-            </button>
-            <button type="button" class="lk-perf-option ${curEngine === 'webview' ? 'active' : ''}" data-perf-toggle="webview" role="radio" aria-checked="${curEngine === 'webview' ? 'true' : 'false'}">
-              <span class="lk-perf-opt-title"><i class="bi bi-globe2 me-1"></i>Webview Rendering</span>
-              <span class="lk-perf-opt-sub">HTML5 Video + WebGL</span>
-            </button>
-          </div>
-          <select id="selHomePlayerEngine" class="d-none" data-setting="performance.playerEngine" aria-hidden="true">
-            <option value="native_gpu" ${curEngine === 'native_gpu' ? 'selected' : ''}>Native GPU</option>
-            <option value="webview" ${curEngine === 'webview' ? 'selected' : ''}>Webview Rendering</option>
-          </select>
+          <div class="lk-muted-xs mt-1">${escapeHtml(nativeCapText)} · Engine stays idle on Home screen.</div>
         </div>
         <div class="lk-setting-row">
           <div>
@@ -475,19 +458,6 @@ export class HomeDialogs {
       };
     });
 
-    body.querySelectorAll('[data-perf-toggle]').forEach((btn) => {
-      btn.onclick = () => {
-        const chosen = btn.dataset.perfToggle === 'webview' ? 'webview' : 'native_gpu';
-        const selEl = body.querySelector('#selHomePlayerEngine');
-        if (selEl) selEl.value = chosen;
-        this.app.core.updateSettings({ performance: { playerEngine: chosen } });
-        this._renderSettingsBody();
-        this.app.core.showToast(
-          `Performance Mode: ${chosen === 'native_gpu' ? 'Native GPU' : 'Webview Rendering'}`,
-          'success'
-        );
-      };
-    });
 
     body.querySelectorAll('[data-set-theme]').forEach((btn) => {
       btn.onclick = () => {

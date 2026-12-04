@@ -10,7 +10,7 @@
         var raw = localStorage.getItem('lukris_settings_v1');
         var parsed = raw ? JSON.parse(raw) : null;
         var mode = localStorage.getItem('mf_theme_mode') || (parsed && parsed.appearance && parsed.appearance.theme) || 'dark';
-        var palette = localStorage.getItem('mf_theme_palette') || (parsed && parsed.appearance && parsed.appearance.accentColor) || 'lime';
+        var palette = localStorage.getItem('mf_theme_palette') || (parsed && parsed.appearance && parsed.appearance.accentColor) || 'sunlit_iron';
         document.documentElement.setAttribute('data-bs-theme', mode === 'light' ? 'light' : 'dark');
         if (mode === 'light') document.documentElement.classList.add('lk-theme-light');
         if (palette) document.documentElement.setAttribute('data-lk-accent', String(palette).trim().toLowerCase());
@@ -91,11 +91,11 @@
           </div>
           <div class="row g-2">
             <div class="col-6">
-              <label class="form-label lk-muted-xs" for="selLkNewFps">Frame Rate</label>
+              <label class="form-label lk-muted-xs" for="selLkNewFps">Master Timeline FPS</label>
               <select id="selLkNewFps" class="form-select form-select-sm lk-input">
-                <option value="24">24 FPS</option>
                 <option value="30">30 FPS</option>
                 <option value="60" selected>60 FPS</option>
+                <option value="90">90 FPS</option>
                 <option value="120">120 FPS</option>
               </select>
             </div>

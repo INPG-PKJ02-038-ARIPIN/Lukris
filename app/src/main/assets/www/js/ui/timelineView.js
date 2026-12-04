@@ -445,6 +445,7 @@ export class TimelineView {
     this.checkedLayerIds = new Set();
     this.selectedLayerIds = new Set();
     this.multiSelectMode = false;
+    this.copyStylePickSourceId = null;
     this.selectedKfs = []; // Array<{ layerId, laneKey, frame }>
     this.kfMultiMode = false;
     this.copiedKfGroup = null;
@@ -1854,8 +1855,10 @@ export class TimelineView {
     }
 
     const clip = document.createElement('div');
-    clip.className = `mf-clip mf-clip-${layer.type} ${adjClass} ${isSelected ? 'selected' : ''} ${isMulti ? 'multi-selected' : ''} ${layer.locked ? 'locked' : ''}`.trim().replace(/\s+/g, ' ');
+    const isGrouped = Boolean(layer.groupId);
+    clip.className = `mf-clip mf-clip-${layer.type} ${adjClass} ${isSelected ? 'selected' : ''} ${isMulti ? 'multi-selected' : ''} ${isGrouped ? 'is-timeline-grouped' : ''} ${layer.locked ? 'locked' : ''}`.trim().replace(/\s+/g, ' ');
     clip.dataset.layerId = layer.id;
+    if (isGrouped) clip.dataset.groupId = layer.groupId;
     clip.style.left = `${leftPx}px`;
     clip.style.width = `${widthPx}px`;
 
@@ -1936,6 +1939,14 @@ export class TimelineView {
     label.className = 'mf-clip-label';
     label.textContent = layer.name || 'Clip';
     contentRow.appendChild(label);
+
+    if (isGrouped) {
+      const grpPill = document.createElement('span');
+      grpPill.className = 'mf-clip-group-pill';
+      grpPill.title = 'Tergabung dalam Grup Timeline';
+      grpPill.innerHTML = `<i class="bi bi-link-45deg"></i>`;
+      contentRow.appendChild(grpPill);
+    }
 
     if (isMediaMissing) {
       const relocateBtn = document.createElement('button');
@@ -4017,6 +4028,11 @@ export class TimelineView {
       detachWindowListeners();
       releaseClipPointerCapture();
 
+      if (this.copyStylePickSourceId) {
+        this.cb.onPickCopyStyleTarget?.(layer.id);
+        return;
+      }
+
       const isToggleMulti = Boolean(e.ctrlKey || e.metaKey || this.multiSelectMode);
       this._updateModifierHeld(Boolean(e.altKey || e.shiftKey), true);
 
@@ -4062,11 +4078,14 @@ export class TimelineView {
       prevStepX = 0;
       prevStepMs = downTimeMs;
 
-      if (hitMode === 'move' && this.selectedLayerIds.size > 1 && this.selectedLayerIds.has(layer.id)) {
-        multiGroupSnapshot = [...this.selectedLayerIds]
-          .map((id) => project.layers.find((l) => l.id === id))
-          .filter((l) => l && !l.locked)
-          .map((l) => ({
+      if (hitMode === 'move') {
+        const baseMoveIds = (this.selectedLayerIds.size > 1 && this.selectedLayerIds.has(layer.id))
+          ? [...this.selectedLayerIds]
+          : [layer.id];
+        const expandedLayers = TimelineEngine.getTimelineGroupSiblings(project, baseMoveIds)
+          .filter((l) => l && !l.locked);
+        if (expandedLayers.length > 1) {
+          multiGroupSnapshot = expandedLayers.map((l) => ({
             layer: l,
             clipEl: this.lanesList.querySelector(`.mf-clip[data-layer-id="${l.id}"]`),
             origStart: l.startFrame,
@@ -4075,6 +4094,9 @@ export class TimelineView {
             endFrame: l.endFrame,
             keyframes: cloneKeyframesMap(l.keyframes || {})
           }));
+        } else {
+          multiGroupSnapshot = null;
+        }
       } else {
         multiGroupSnapshot = null;
       }

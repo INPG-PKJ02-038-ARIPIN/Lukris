@@ -15,7 +15,7 @@
         var raw = localStorage.getItem('lukris_settings_v1');
         var parsed = raw ? JSON.parse(raw) : null;
         var mode = localStorage.getItem('mf_theme_mode') || (parsed && parsed.appearance && parsed.appearance.theme) || 'dark';
-        var palette = localStorage.getItem('mf_theme_palette') || (parsed && parsed.appearance && parsed.appearance.accentColor) || 'lime';
+        var palette = localStorage.getItem('mf_theme_palette') || (parsed && parsed.appearance && parsed.appearance.accentColor) || 'sunlit_iron';
         document.documentElement.setAttribute('data-bs-theme', mode === 'light' ? 'light' : 'dark');
         if (mode === 'light') document.documentElement.classList.add('mf-theme-light');
         if (palette) document.documentElement.setAttribute('data-lk-accent', String(palette).trim().toLowerCase());
@@ -43,8 +43,10 @@
         <i class="bi bi-arrow-left"></i>
       </button>
       <span id="badgeSaveState" class="mf-save-dot is-saved flex-shrink-0 ms-1" role="status" title="Saved" aria-label="Saved"></span>
-      <button id="btnRenameQuick" class="btn btn-sm btn-dark text-truncate mf-project-pill min-w-0" title="Project Name">
-        <span id="lblProjectName">Untitled Project</span>
+      <button id="btnRenameQuick" class="btn btn-sm btn-dark mf-project-pill min-w-0" title="Project Name">
+        <span id="lblProjectName" class="mf-project-name-viewport">
+          <span class="mf-project-name-track"><span class="mf-project-name-text">Untitled Project</span></span>
+        </span>
       </button>
     </div>
 
@@ -352,27 +354,17 @@
             </button>
           </div>
 
-          <div class="mf-dropdown-section-label px-1 pb-1 d-flex align-items-center justify-content-between">
-            <span><i class="bi bi-palette2 me-1 text-info"></i>Copy Style</span>
-            <span id="lblCopiedStyleType" class="text-info fw-semibold" style="font-size:0.62rem;"></span>
-          </div>
-          <div class="mf-copy-style-grid mb-2" role="group" aria-label="Pilihan Copy Style">
-            <button type="button" class="btn btn-xs mf-hud-btn mf-copy-style-btn" data-copy-style-type="text" title="Copy Style Text">
-              <i class="bi bi-fonts"></i><span>Text</span>
-            </button>
-            <button type="button" class="btn btn-xs mf-hud-btn mf-copy-style-btn" data-copy-style-type="image" title="Copy Style Gambar">
-              <i class="bi bi-image"></i><span>Gambar</span>
-            </button>
-            <button type="button" class="btn btn-xs mf-hud-btn mf-copy-style-btn" data-copy-style-type="video" title="Copy Style Video">
-              <i class="bi bi-camera-video"></i><span>Video</span>
-            </button>
-            <button type="button" class="btn btn-xs mf-hud-btn mf-copy-style-btn" data-copy-style-type="shape" title="Copy Style Shape">
-              <i class="bi bi-shapes"></i><span>Shape</span>
-            </button>
-          </div>
-          <button id="btnPlayPasteStyle" type="button" class="dropdown-item mf-dropdown-item mf-play-action-item rounded d-flex align-items-center justify-content-between gap-2 mb-2 d-none" title="Tempel style yang disalin ke klip terpilih">
-            <span class="d-inline-flex align-items-center gap-2"><i class="bi bi-clipboard-check text-warning"></i><span id="lblPlayPasteStyle">Paste Style</span></span>
+          <button id="btnPlayGroupLayers" type="button" class="dropdown-item mf-dropdown-item mf-play-action-item rounded d-flex align-items-center justify-content-between gap-2 mb-2" title="Grup atau lepas grup item terpilih di timeline agar bisa digeser sekaligus">
+            <span class="d-inline-flex align-items-center gap-2"><i id="iconPlayGroupLayers" class="bi bi-collection text-info"></i><span id="lblPlayGroupLayers">Grup</span></span>
+            <span id="badgePlayGroupState" class="badge bg-info-subtle text-info d-none"></span>
           </button>
+
+          <div id="playCopyStyleSection" class="d-none mb-2">
+            <button id="btnPlayCopyStyle" type="button" class="dropdown-item mf-dropdown-item mf-play-action-item mf-play-copystyle-btn rounded d-flex align-items-center justify-content-between gap-2" title="Copy Style dari item terpilih lalu klik item lain di timeline">
+              <span class="d-inline-flex align-items-center gap-2"><i class="bi bi-palette2 text-info"></i><span id="lblPlayCopyStyle">Copy Style</span></span>
+              <i class="bi bi-arrow-right-short text-secondary"></i>
+            </button>
+          </div>
 
           <div class="border-top border-secondary-subtle pt-2 d-flex align-items-center gap-1 mf-play-bottom-actions">
             <button id="btnPlayDuplicateClip" type="button" class="dropdown-item mf-dropdown-item mf-hamburger-half-btn rounded d-flex align-items-center justify-content-center gap-1 flex-fill" title="Duplikat klip terpilih">
@@ -421,8 +413,18 @@
     <div id="multiSelectFloatingBar" class="mf-multi-select-bar d-none" role="toolbar" aria-label="Mode Pilih Beberapa">
       <i class="bi bi-check2-square text-info"></i>
       <span id="lblMultiSelectBarCount" class="mf-multi-select-count">Pilih klip: 0</span>
+      <button id="btnMultiSelectBarGroup" type="button" class="btn btn-xs btn-outline-info fw-semibold px-2 py-0 d-none" title="Grup / Lepas Grup klip terpilih">
+        <i class="bi bi-collection me-1"></i><span>Grup</span>
+      </button>
       <button id="btnMultiSelectBarDone" type="button" class="btn btn-xs mf-btn-accent fw-bold px-2 py-0">
         <i class="bi bi-check-lg me-1"></i>Selesai
+      </button>
+    </div>
+    <div id="copyStylePickBanner" class="mf-multi-select-bar mf-copystyle-pick-bar d-none" role="status" aria-label="Mode Copy Style">
+      <i class="bi bi-palette2 text-info"></i>
+      <span id="lblCopyStylePickBanner" class="mf-multi-select-count">Copy Style · Klik item tujuan</span>
+      <button id="btnCopyStylePickCancel" type="button" class="btn btn-xs btn-outline-secondary fw-semibold px-2 py-0">
+        Batal
       </button>
     </div>
     <div id="timelineKfBar" class="mf-kf-floating-bar d-none" role="toolbar" aria-label="Keyframe Controls"></div>
@@ -1064,9 +1066,8 @@
                 </select>
               </div>
               <div class="col-6">
-                <label class="form-label small text-secondary mb-1" for="selProjectFps">Timeline FPS</label>
+                <label class="form-label small text-secondary mb-1" for="selProjectFps">Master Timeline FPS</label>
                 <select id="selProjectFps" class="form-select form-select-sm">
-                  <option value="24">24 FPS (Cinema)</option>
                   <option value="30">30 FPS (Standard)</option>
                   <option value="60" selected>60 FPS (Default)</option>
                   <option value="90">90 FPS (High)</option>
@@ -1110,12 +1111,12 @@
               <div class="pt-2 pb-1">
                 <div class="d-flex align-items-center justify-content-between mb-2">
                   <span class="small fw-semibold"><i class="bi bi-palette-fill me-2 text-info"></i>Warna Tema Studio</span>
-                  <span id="lblProjectAccentName" class="badge bg-info-subtle text-info">Saat Ini</span>
+                  <span id="lblProjectAccentName" class="badge bg-info-subtle text-info">Forged Iron</span>
                 </div>
                 <div id="themePaletteGrid" class="mf-theme-palette-grid" role="radiogroup" aria-label="Warna Tema Studio">
-                  <button type="button" class="mf-theme-swatch-card active" data-theme-palette-opt="lime" aria-label="Tema Saat Ini">
+                  <button type="button" class="mf-theme-swatch-card" data-theme-palette-opt="lime" aria-label="Tema Neon Lime">
                     <span class="mf-theme-swatch-chip" style="background:#10141d;"><span class="mf-theme-swatch-dot" style="background:#a3ff12;box-shadow:0 0 6px #a3ff12;"></span></span>
-                    <span class="mf-theme-swatch-meta"><span class="mf-theme-swatch-name">Saat Ini</span><span class="mf-theme-swatch-sub">Neon Lime</span></span>
+                    <span class="mf-theme-swatch-meta"><span class="mf-theme-swatch-name">Neon Lime</span><span class="mf-theme-swatch-sub">Electric Green</span></span>
                   </button>
                   <button type="button" class="mf-theme-swatch-card" data-theme-palette-opt="purple_night" aria-label="Tema Purple Night">
                     <span class="mf-theme-swatch-chip" style="background:#130d22;"><span class="mf-theme-swatch-dot" style="background:#b366ff;box-shadow:0 0 6px #b366ff;"></span></span>
@@ -1145,8 +1146,12 @@
                     <span class="mf-theme-swatch-chip" style="background:#09130f;"><span class="mf-theme-swatch-dot" style="background:#10b981;box-shadow:0 0 6px #10b981;"></span></span>
                     <span class="mf-theme-swatch-meta"><span class="mf-theme-swatch-name">Emerald Black</span><span class="mf-theme-swatch-sub">Pitch Emerald</span></span>
                   </button>
+                  <button type="button" class="mf-theme-swatch-card active" data-theme-palette-opt="sunlit_iron" aria-label="Tema Forged Iron">
+                    <span class="mf-theme-swatch-chip" style="background:linear-gradient(135deg,#2e323c 0%,#121317 56%,#564732 100%);border-color:rgba(229,193,125,0.45);"><span class="mf-theme-swatch-dot" style="background:linear-gradient(135deg,#fff0cc 0%,#e5c17d 52%,#9a7438 100%);box-shadow:0 0 6px rgba(229,193,125,0.85);"></span></span>
+                    <span class="mf-theme-swatch-meta"><span class="mf-theme-swatch-name">Forged Iron</span><span class="mf-theme-swatch-sub">Sunlit Steel</span></span>
+                  </button>
                 </div>
-                <input type="hidden" id="selProjectThemePalette" value="lime" />
+                <input type="hidden" id="selProjectThemePalette" value="sunlit_iron" />
               </div>
             </div>
           </div>
@@ -1189,28 +1194,19 @@
             <div class="mf-settings-group">
               <div class="pb-3 border-bottom border-secondary-subtle">
                 <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
-                  <label class="small mb-0 fw-semibold" for="selSettingPlayerEngine"><i class="bi bi-speedometer2 me-2 text-info"></i>Performance Mode</label>
-                  <span id="lblSettingEngineStatus" class="mf-helper-text text-truncate">Native GPU vs Webview Rendering</span>
+                  <label class="small mb-0 fw-semibold" for="selSettingPlayerEngine"><i class="bi bi-speedometer2 me-2 text-info"></i>Render Engine</label>
+                  <span id="lblSettingEngineStatus" class="mf-helper-text text-truncate">Native GPU GLES Active</span>
                 </div>
-                <div class="row g-2 mt-1" role="radiogroup" aria-label="Performance Mode">
-                  <div class="col-6">
-                    <button type="button" id="btnPerfNativeGpu" class="btn btn-sm w-100 mf-perf-mode-card active" data-perf-mode-opt="native_gpu">
-                      <span class="d-flex align-items-center justify-content-center gap-1 fw-bold"><i class="bi bi-gpu-card text-info"></i>Native GPU</span>
-                      <span class="mf-quality-sub">MediaCodec + GLES</span>
-                    </button>
-                  </div>
-                  <div class="col-6">
-                    <button type="button" id="btnPerfWebview" class="btn btn-sm w-100 mf-perf-mode-card" data-perf-mode-opt="webview">
-                      <span class="d-flex align-items-center justify-content-center gap-1 fw-bold"><i class="bi bi-window-stack text-warning"></i>Webview Rendering</span>
-                      <span class="mf-quality-sub">HTML5 + WebGL2</span>
+                <div class="row g-2 mt-1" role="radiogroup" aria-label="Render Engine">
+                  <div class="col-12">
+                    <button type="button" id="btnPerfNativeGpu" class="btn btn-sm w-100 mf-perf-mode-card active" data-perf-mode-opt="native_gpu" aria-checked="true">
+                      <span class="d-flex align-items-center justify-content-center gap-1 fw-bold"><i class="bi bi-gpu-card text-info"></i>Native GPU GLES</span>
+                      <span class="mf-quality-sub">MediaCodec Hardware + OpenGL ES 2.0 Surface Compositor</span>
                     </button>
                   </div>
                 </div>
                 <select id="selSettingPlayerEngine" class="d-none" aria-hidden="true">
-                  <option value="native_gpu">Native GPU (MediaCodec + GLES)</option>
-                  <option value="webview">WebView Rendering (HTML5 + WebGL)</option>
-                  <option value="dynamic">Dinamis (Auto Native GPU + WebGL)</option>
-                  <option value="alternating">Gantian (Native GPU ↔ WebGL)</option>
+                  <option value="native_gpu" selected>Native GPU (MediaCodec + GLES)</option>
                 </select>
               </div>
               <div class="mf-settings-row">
@@ -1774,6 +1770,50 @@
           </button>
           <button type="button" id="btnRelocateConfirm" class="btn btn-sm mf-btn-accent fw-bold ms-auto">
             <i class="bi bi-link-45deg me-1"></i>Hubungkan Kembali
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CAPCUT PC-STYLE COPY STYLE DIALOG -->
+  <div class="modal fade" id="modalCopyStyle" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+      <div class="modal-content mf-copystyle-modal border-secondary-subtle">
+        <div class="modal-header py-2 px-3 border-bottom border-secondary-subtle">
+          <div class="d-flex align-items-center gap-2 min-w-0">
+            <i class="bi bi-palette2 text-info flex-shrink-0"></i>
+            <h6 class="modal-title mb-0 fw-bold">Copy Style</h6>
+          </div>
+          <button type="button" class="btn-close flex-shrink-0" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body p-3">
+          <div class="mf-copystyle-route-bar mb-3">
+            <div class="mf-copystyle-node">
+              <span class="mf-copystyle-kicker">Sumber</span>
+              <span id="copyStyleSourceLabel" class="mf-copystyle-chip text-truncate">-</span>
+            </div>
+            <i class="bi bi-arrow-right text-info flex-shrink-0"></i>
+            <div class="mf-copystyle-node">
+              <span class="mf-copystyle-kicker">Tujuan</span>
+              <span id="copyStyleTargetLabel" class="mf-copystyle-chip is-target text-truncate">-</span>
+            </div>
+          </div>
+
+          <div class="d-flex align-items-center justify-content-between gap-2 pb-2 mb-2 border-bottom border-secondary-subtle">
+            <label class="form-check d-inline-flex align-items-center gap-2 mb-0 mf-copystyle-selectall" for="chkCopyStyleSelectAll">
+              <input id="chkCopyStyleSelectAll" class="form-check-input m-0" type="checkbox" checked />
+              <span class="small fw-bold">Pilih Semua Grup Style</span>
+            </label>
+            <span id="lblCopyStyleCheckedCount" class="badge bg-info-subtle text-info">0 / 0</span>
+          </div>
+
+          <div id="copyStyleGroupsList" class="mf-copystyle-groups-list"></div>
+        </div>
+        <div class="modal-footer py-2 px-3 border-top border-secondary-subtle d-flex align-items-center gap-2">
+          <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">Batal</button>
+          <button type="button" id="btnApplyCopyStyle" class="btn btn-sm mf-btn-accent fw-bold ms-auto">
+            <i class="bi bi-check2-circle me-1"></i>Terapkan Style
           </button>
         </div>
       </div>

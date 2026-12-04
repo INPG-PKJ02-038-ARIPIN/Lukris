@@ -23,7 +23,8 @@ export function createBaseLayer(type, name, project, overrides = {}) {
     adjustmentKind: overrides.adjustmentKind || null, // 'filter' | 'effect' | 'adjust' | null
     trackRole: overrides.trackRole ?? null, // 'main' | 'overlay' | null
     colorMatch: overrides.colorMatch || null,
-    parentId: null,
+    parentId: overrides.parentId || null,
+    groupId: overrides.groupId || null,
     startFrame: overrides.startFrame ?? 0,
     endFrame: overrides.endFrame ?? defaultLen,
     mediaOffsetFrames: 0,
@@ -425,6 +426,7 @@ export const TimelineEngine = {
         textFillOpacity: 1,
         gradientEnabled: false,
         gradientColor2: '#A3FF12',
+        gradientAngle: 135,
         align: 'center',
         margin: { top: 8, right: 18, bottom: 8, left: 18 },
         outlineEnabled: false,
@@ -434,10 +436,20 @@ export const TimelineEngine = {
         strokeOpacity: 1,
         strokeGradientEnabled: false,
         strokeGradientColor2: '#7C4DFF',
-        shadowColor: 'rgba(0,0,0,0.65)',
+        strokeGradientAngle: 135,
+        shadowEnabled: true,
+        shadowColor: '#000000',
+        shadowOpacity: 0.65,
         shadowBlur: 12,
+        shadowDistance: 4,
+        shadowAngle: 90,
         shadowOffsetX: 0,
         shadowOffsetY: 4,
+        glowEnabled: false,
+        glowColor: '#A3FF12',
+        glowIntensity: 0,
+        lastGlowIntensity: 65,
+        glowRadius: 24,
         bgEnabled: false,
         bgColor: '#0B0E14',
         bgOpacity: 0.78,
@@ -953,11 +965,9 @@ export const TimelineEngine = {
     return Math.round(clamped);
   },
 
-  shouldAutoMatchFirstVideoFps(project, existingLayersSnapshot = null) {
-    if (!project) return false;
-    if (project.settings?.fpsLockedByUser === true) return false;
-    const layers = Array.isArray(existingLayersSnapshot) ? existingLayersSnapshot : (project.layers || []);
-    return !layers.some((l) => l && l.type === 'video');
+  shouldAutoMatchFirstVideoFps() {
+    // Master Timeline FPS (30/60/90/120) stands alone and must not be altered based on video count.
+    return false;
   },
 
   rescaleProjectFps(project, nextFps) {
@@ -1048,7 +1058,8 @@ export const TimelineEngine = {
   applyAutoFpsFromVideo(project, mediaFps, force = false) {
     if (!project) return { changed: false, prevFps: 60, fps: 60 };
     const prevFps = Math.max(1, Number(project.fps) || 60);
-    if (!force && project.settings?.fpsLockedByUser === true) {
+    if (!force) {
+      // Every video preserves its own Source FPS; Master Timeline FPS remains independent.
       return { changed: false, prevFps, fps: prevFps };
     }
     const targetFps = this.normalizeVideoFps(mediaFps);
@@ -1056,11 +1067,6 @@ export const TimelineEngine = {
       return { changed: false, prevFps, fps: prevFps };
     }
     const changed = this.rescaleProjectFps(project, targetFps);
-    if (!project.settings) project.settings = {};
-    project.settings.autoMatchedFps = targetFps;
-    if (project.exportPrefs && project.settings.exportFpsLockedByUser !== true) {
-      project.exportPrefs.fps = targetFps;
-    }
     return { changed, prevFps, fps: targetFps };
   },
 
@@ -1145,6 +1151,69 @@ export const TimelineEngine = {
     project.layers.forEach((l) => {
       if (l.parentId === groupId) l.parentId = null;
     });
+  },
+
+  _cleanupOrphanTimelineGroups(project) {
+    if (!Array.isArray(project?.layers)) return;
+    const counts = new Map();
+    for (const l of project.layers) {
+      if (l?.groupId) {
+        counts.set(l.groupId, (counts.get(l.groupId) || 0) + 1);
+      }
+    }
+    for (const l of project.layers) {
+      if (l?.groupId && (counts.get(l.groupId) || 0) < 2) {
+        l.groupId = null;
+      }
+    }
+  },
+
+  groupTimelineLayers(project, layerIds) {
+    if (!project || !Array.isArray(project.layers) || !Array.isArray(layerIds)) return null;
+    const idSet = new Set(layerIds);
+    const valid = project.layers.filter((l) => idSet.has(l.id) && l.type !== 'group');
+    if (valid.length < 2) return null;
+    const groupId = uid('tgrp');
+    for (const l of valid) {
+      l.groupId = groupId;
+    }
+    this._cleanupOrphanTimelineGroups(project);
+    return {
+      groupId,
+      count: valid.length,
+      layerIds: valid.map((l) => l.id)
+    };
+  },
+
+  ungroupTimelineLayers(project, layerIds) {
+    if (!project || !Array.isArray(project.layers) || !Array.isArray(layerIds)) return 0;
+    const idSet = new Set(layerIds);
+    const touchedGroups = new Set();
+    let count = 0;
+    for (const l of project.layers) {
+      if (idSet.has(l.id) && l.groupId) {
+        touchedGroups.add(l.groupId);
+        l.groupId = null;
+        count++;
+      }
+    }
+    if (touchedGroups.size > 0) {
+      this._cleanupOrphanTimelineGroups(project);
+    }
+    return count;
+  },
+
+  getTimelineGroupSiblings(project, layerIds) {
+    if (!project || !Array.isArray(project.layers)) return [];
+    const ids = Array.isArray(layerIds) ? layerIds : [...(layerIds || [])];
+    const idSet = new Set(ids);
+    const groupIds = new Set();
+    for (const l of project.layers) {
+      if (idSet.has(l.id) && l.groupId) {
+        groupIds.add(l.groupId);
+      }
+    }
+    return project.layers.filter((l) => idSet.has(l.id) || (l.groupId && groupIds.has(l.groupId)));
   },
 
   detachAudioFromVideo(project, videoLayerId) {
@@ -2104,6 +2173,253 @@ export const TimelineEngine = {
       layer.shapeProps = { ...layer.shapeProps, ...deepClone(attrs.shapeStyle), shapeType: preservedShapeType };
     }
     return true;
+  },
+
+  getCopyStyleGroups(sourceLayer, targetLayer) {
+    if (!sourceLayer || !targetLayer) return [];
+    const isVisual = (l) => l && l.type !== 'audio' && l.type !== 'group' && l.type !== 'camera';
+    const isMedia = (l) => l && (l.type === 'video' || l.type === 'image');
+    const hasAudio = (l) => l && (l.type === 'video' || l.type === 'audio');
+    const bothVisual = isVisual(sourceLayer) && isVisual(targetLayer);
+    const groups = [];
+
+    if (bothVisual) {
+      groups.push({
+        id: 'transform',
+        title: 'Transformasi & Tata Letak',
+        desc: 'Posisi, Skala, Rotasi, Opasitas, Flip, Crop & Blending',
+        icon: 'bi-arrows-move',
+        defaultChecked: true
+      });
+    }
+
+    if (sourceLayer.type === 'text' && targetLayer.type === 'text') {
+      groups.push(
+        {
+          id: 'text_typo',
+          title: 'Tipografi & Format Teks',
+          desc: 'Font, Ukuran, Tebal/Miring/Garis Bawah, Rata Teks & Spasi',
+          icon: 'bi-fonts',
+          defaultChecked: true
+        },
+        {
+          id: 'text_style',
+          title: 'Warna, Outline, Shadow & Glow Teks',
+          desc: 'Warna/Gradien, Outline, Shadow, Efek Bercahaya & Background',
+          icon: 'bi-palette2',
+          defaultChecked: true
+        }
+      );
+    }
+
+    if (sourceLayer.type === 'shape' && targetLayer.type === 'shape') {
+      groups.push({
+        id: 'shape_style',
+        title: 'Warna & Gaya Shape',
+        desc: 'Warna Isi, Warna & Ketebalan Garis Tepi, Sudut Lengkung',
+        icon: 'bi-shapes',
+        defaultChecked: true
+      });
+    }
+
+    if (bothVisual) {
+      groups.push(
+        {
+          id: 'color_filter',
+          title: 'Filter & Penyesuaian Warna',
+          desc: 'Filter Preset, Kecerahan, Kontras, Saturasi, HSL, LUT & Color Match',
+          icon: 'bi-sliders2',
+          defaultChecked: true
+        },
+        {
+          id: 'mask_cutout',
+          title: 'Mask & Cutout',
+          desc: 'Bentuk Mask, Feather, Chroma Key & Hapus Latar Belakang',
+          icon: 'bi-mask',
+          defaultChecked: true
+        },
+        {
+          id: 'vfx_anim',
+          title: 'Efek VFX, Transisi & Animasi',
+          desc: 'Efek VFX, Animasi Masuk/Keluar/Kombo, Transisi & Motion Blur',
+          icon: 'bi-stars',
+          defaultChecked: true
+        }
+      );
+    }
+
+    if ((hasAudio(sourceLayer) && hasAudio(targetLayer)) || (isMedia(sourceLayer) && isMedia(targetLayer))) {
+      const bothAudio = hasAudio(sourceLayer) && hasAudio(targetLayer);
+      groups.push({
+        id: 'audio_speed',
+        title: bothAudio ? 'Audio & Kecepatan' : 'Kecepatan Klip',
+        desc: bothAudio ? 'Volume, Mute, Fade In/Out Audio & Speed Curve' : 'Kecepatan Putar & Speed Curve',
+        icon: bothAudio ? 'bi-volume-up' : 'bi-speedometer2',
+        defaultChecked: true
+      });
+    }
+
+    return groups;
+  },
+
+  applyCopyStyleGroups(sourceLayer, targetLayer, groupIds = []) {
+    if (!sourceLayer || !targetLayer || sourceLayer.id === targetLayer.id) return [];
+    const selected = new Set(Array.isArray(groupIds) ? groupIds : []);
+    if (selected.size === 0) return [];
+    const applied = [];
+
+    if (selected.has('transform') && sourceLayer.type !== 'audio' && targetLayer.type !== 'audio') {
+      if (sourceLayer.transform && targetLayer.transform) {
+        targetLayer.transform = {
+          ...targetLayer.transform,
+          ...deepClone(sourceLayer.transform)
+        };
+      }
+      targetLayer.flipX = Boolean(sourceLayer.flipX);
+      targetLayer.flipY = Boolean(sourceLayer.flipY);
+      targetLayer.blendMode = sourceLayer.blendMode || 'normal';
+      if (sourceLayer.crop && (targetLayer.type === 'video' || targetLayer.type === 'image')) {
+        targetLayer.crop = deepClone(sourceLayer.crop);
+      }
+      applied.push('transform');
+    }
+
+    if (selected.has('text_typo') && sourceLayer.type === 'text' && targetLayer.type === 'text' && sourceLayer.textProps && targetLayer.textProps) {
+      const typoKeys = [
+        'fontFamily', 'fontFallback', 'fontSize', 'fontWeight',
+        'italic', 'underline', 'textCase', 'align',
+        'letterSpacing', 'wordSpacing', 'lineHeight', 'baselineShift', 'curve'
+      ];
+      for (const k of typoKeys) {
+        if (sourceLayer.textProps[k] !== undefined) {
+          targetLayer.textProps[k] = deepClone(sourceLayer.textProps[k]);
+        }
+      }
+      if (sourceLayer.textProps.margin) {
+        targetLayer.textProps.margin = deepClone(sourceLayer.textProps.margin);
+      }
+      applied.push('text_typo');
+    }
+
+    if (selected.has('text_style') && sourceLayer.type === 'text' && targetLayer.type === 'text' && sourceLayer.textProps && targetLayer.textProps) {
+      const styleKeys = [
+        'color', 'textFillOpacity', 'gradientEnabled', 'gradientColor2', 'gradientAngle',
+        'outlineEnabled', 'strokeColor', 'strokeWidth', 'lastStrokeWidth', 'strokeOpacity',
+        'strokeGradientEnabled', 'strokeGradientColor2', 'strokeGradientAngle',
+        'shadowEnabled', 'shadowColor', 'shadowOpacity', 'shadowBlur', 'shadowDistance',
+        'shadowAngle', 'shadowOffsetX', 'shadowOffsetY',
+        'glowEnabled', 'glowColor', 'glowIntensity', 'lastGlowIntensity', 'glowRadius',
+        'bgEnabled', 'bgColor', 'bgOpacity', 'bgRadius', 'bgPadding', 'bgStrokeColor', 'bgStrokeWidth',
+        'highlightColor'
+      ];
+      for (const k of styleKeys) {
+        if (sourceLayer.textProps[k] !== undefined) {
+          targetLayer.textProps[k] = deepClone(sourceLayer.textProps[k]);
+        }
+      }
+      if (sourceLayer.extrudeColor !== undefined) {
+        targetLayer.extrudeColor = sourceLayer.extrudeColor;
+      }
+      applied.push('text_style');
+    }
+
+    if (selected.has('shape_style') && sourceLayer.type === 'shape' && targetLayer.type === 'shape' && sourceLayer.shapeProps && targetLayer.shapeProps) {
+      const shapeKeys = ['fillColor', 'strokeColor', 'strokeWidth', 'cornerRadius'];
+      for (const k of shapeKeys) {
+        if (sourceLayer.shapeProps[k] !== undefined) {
+          targetLayer.shapeProps[k] = deepClone(sourceLayer.shapeProps[k]);
+        }
+      }
+      applied.push('shape_style');
+    }
+
+    if (selected.has('color_filter') && sourceLayer.type !== 'audio' && targetLayer.type !== 'audio') {
+      targetLayer.filterId = sourceLayer.filterId || 'normal';
+      targetLayer.filterIntensity = sourceLayer.filterIntensity ?? 1;
+      targetLayer.colorMatch = sourceLayer.colorMatch ? deepClone(sourceLayer.colorMatch) : null;
+      const srcFx = sourceLayer.fx || {};
+      if (!targetLayer.fx) targetLayer.fx = {};
+      const colorFxKeys = [
+        'brightness', 'contrast', 'saturation', 'temperature', 'tint', 'exposure',
+        'highlights', 'shadows', 'fade', 'sharpen', 'superResolution', 'blur',
+        'vignette', 'grain', 'lutKey', 'lutIntensity', 'lutCubeText', 'hsl',
+        'outlineWidth', 'outlineColor'
+      ];
+      for (const k of colorFxKeys) {
+        if (srcFx[k] !== undefined) {
+          targetLayer.fx[k] = deepClone(srcFx[k]);
+        }
+      }
+      applied.push('color_filter');
+    }
+
+    if (selected.has('mask_cutout') && sourceLayer.type !== 'audio' && targetLayer.type !== 'audio') {
+      if (sourceLayer.mask) {
+        targetLayer.mask = deepClone(sourceLayer.mask);
+      }
+      const srcFx = sourceLayer.fx || {};
+      if (!targetLayer.fx) targetLayer.fx = {};
+      const cutoutFxKeys = [
+        'chromaEnabled', 'chromaColor', 'chromaSimilarity', 'chromaSmoothness', 'chromaSpill',
+        'removeBgMode', 'autoBgSensitivity', 'autoBgFeather', 'autoBgInvert'
+      ];
+      for (const k of cutoutFxKeys) {
+        if (srcFx[k] !== undefined) {
+          targetLayer.fx[k] = deepClone(srcFx[k]);
+        }
+      }
+      applied.push('mask_cutout');
+    }
+
+    if (selected.has('vfx_anim') && sourceLayer.type !== 'audio' && targetLayer.type !== 'audio') {
+      this.normalizeLayerVfxStack(sourceLayer);
+      targetLayer.vfx = deepClone(sourceLayer.vfx || { type: 'none', intensity: 0.65, speed: 1 });
+      targetLayer.vfxStack = deepClone(sourceLayer.vfxStack || []);
+      targetLayer._vfxStackExplicit = Boolean(sourceLayer.vfxStack && sourceLayer.vfxStack.length);
+      this.normalizeLayerVfxStack(targetLayer);
+      if (sourceLayer.transitions) {
+        targetLayer.transitions = deepClone(sourceLayer.transitions);
+      }
+      targetLayer.presetInId = sourceLayer.presetInId || null;
+      targetLayer.presetInDurFrames = sourceLayer.presetInDurFrames ?? 24;
+      targetLayer.presetOutId = sourceLayer.presetOutId || null;
+      targetLayer.presetOutDurFrames = sourceLayer.presetOutDurFrames ?? 24;
+      targetLayer.presetComboId = sourceLayer.presetComboId || null;
+      targetLayer.presetComboDurFrames = sourceLayer.presetComboDurFrames ?? 30;
+      if (sourceLayer.type === 'text' && targetLayer.type === 'text' && sourceLayer.textAnimUnit !== undefined) {
+        targetLayer.textAnimUnit = sourceLayer.textAnimUnit;
+      }
+      if (sourceLayer.motionBlur) {
+        targetLayer.motionBlur = {
+          enabled: Boolean(sourceLayer.motionBlur.enabled),
+          strength: Number.isFinite(Number(sourceLayer.motionBlur.strength))
+            ? Math.max(0.1, Math.min(1.5, Number(sourceLayer.motionBlur.strength)))
+            : 0.7
+        };
+      }
+      applied.push('vfx_anim');
+    }
+
+    if (selected.has('audio_speed')) {
+      const hasAudio = (l) => l && (l.type === 'video' || l.type === 'audio');
+      const isSpeedable = (l) => l && (l.type === 'video' || l.type === 'audio' || l.type === 'image');
+      if (hasAudio(sourceLayer) && hasAudio(targetLayer) && sourceLayer.audioProps) {
+        targetLayer.audioProps = {
+          ...(targetLayer.audioProps || {}),
+          ...deepClone(sourceLayer.audioProps)
+        };
+      }
+      if (isSpeedable(sourceLayer) && isSpeedable(targetLayer)) {
+        targetLayer.speed = sourceLayer.speed ?? 1.0;
+        targetLayer.speedCurve = sourceLayer.speedCurve || 'none';
+        targetLayer.customSpeedCurve = Array.isArray(sourceLayer.customSpeedCurve)
+          ? deepClone(sourceLayer.customSpeedCurve)
+          : null;
+      }
+      applied.push('audio_speed');
+    }
+
+    return applied;
   },
 
   applyFilterAndAdjustToAll(project, sourceLayer) {

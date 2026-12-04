@@ -90,15 +90,8 @@ export function buildTelemetrySnapshotLogs(logStore, m, appState = {}) {
   const activeTaskTitles = Array.isArray(appState.activeTaskTitles) ? appState.activeTaskTitles : [];
   const cacheItemsCount = Math.max(0, Number(appState.cacheItemsCount ?? 0));
 
-  const modeRaw = String(appState.playerEngineMode || (m.usingNativeGpu ? 'native_gpu' : 'webview'));
-  const modeTag = modeRaw === 'dynamic'
-    ? 'Dinamis'
-    : modeRaw === 'alternating'
-      ? 'Gantian'
-      : '';
-
   // 1. Video & GPU Live Status Log (frame timing + decoder + proxy — never faked as HW GPU %)
-  const engineName = `${m.usingNativeGpu ? 'Native GPU (OpenGL ES)' : 'WebView WebGL'}${modeTag ? ` [${modeTag}]` : ''}`;
+  const engineName = 'Native GPU (OpenGL ES)';
   const rendererShort = String(m.gpuRendererName || 'N/A').slice(0, 64);
   const lastActiveMs = toFiniteNumOrNull(m.gpuLastActiveMs);
   if (m.gpuIsIdle && !isPlaying) {
@@ -221,10 +214,10 @@ export function buildTelemetryDiagnosis(category, m, appState = {}) {
     if (is3D) {
       tips.push('Mode Preview 3D sedang aktif; kembalikan ke 2D saat menyusun klip dasar untuk mengurangi pass rendering.');
     }
-    if (!m?.usingNativeGpu) {
-      tips.push('WebView Renderer aktif. Browser HTML5 <video> tidak mengekspos waktu decode MediaCodec per-frame (ditampilkan N/A).');
+    if (m?.usingNativeGpu) {
+      tips.push(`Native GPU GLES aktif (${m?.hwDecoders || 0} HW video codec di perangkat). Codec aktif: ${m?.activeCodecNames || 'Idle'}.`);
     } else {
-      tips.push(`Native GPU aktif (${m?.hwDecoders || 0} HW video codec di perangkat). Codec aktif: ${m?.activeCodecNames || 'Idle'}.`);
+      tips.push('Native GPU GLES menanti Surface siap.');
     }
     if (layerCount === 0) {
       tips.push('Belum ada klip di timeline.');
@@ -453,7 +446,7 @@ export function buildDiagnosticReportText(m, appState = {}, history = [], merged
   lines.push('LUKRIS STUDIO (MOTIONFLOW) - DIAGNOSTIC REPORT (P0)');
   lines.push(`Generated At   : ${new Date().toISOString()}`);
   lines.push(`Device         : ${m?.deviceModel || 'Unknown'}`);
-  lines.push(`Engine Mode    : ${appState?.playerEngineMode || 'unknown'} (${m?.usingNativeGpu ? 'Native GPU GLES' : 'WebView WebGL'})`);
+  lines.push(`Engine Mode    : Native GPU GLES (MediaCodec + OpenGL ES)`);
   lines.push(`Project        : ${appState?.projectName || 'Untitled'} (${appState?.resolution || 'N/A'} @ ${appState?.targetFps || 'N/A'} FPS)`);
   lines.push(`Timeline       : ${appState?.layerCount ?? 0} layers · ${appState?.mediaCount ?? 0} media · Playing=${Boolean(appState?.isPlaying)}`);
   lines.push('------------------------------------------------------------');

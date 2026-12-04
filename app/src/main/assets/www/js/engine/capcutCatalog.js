@@ -3383,19 +3383,42 @@ export const TRANSITION_PRESETS = [
 ];
 
 export const STICKER_PACK = [
-  { id: 'fire', categoryLabel: 'Emoji', label: 'Hot', emoji: '🔥', sub: 'TRENDING', color: '#FF6D00' },
-  { id: 'bolt', categoryLabel: 'Emoji', label: 'Energy', emoji: '⚡', sub: 'FAST', color: '#FFD600' },
-  { id: 'heart', categoryLabel: 'Social', label: 'Like', emoji: '❤️', sub: 'LOVE', color: '#FF1744' },
-  { id: 'star', categoryLabel: 'Highlight', label: 'Top', emoji: '⭐', sub: 'VIP', color: '#FFC400' },
-  { id: 'arrow', categoryLabel: 'Pointer', label: 'Point', emoji: '👉', sub: 'LOOK', color: '#A3FF12' },
-  { id: 'pin', categoryLabel: 'Travel', label: 'Loc', emoji: '📍', sub: 'SPOT', color: '#FF5252' },
-  { id: 'rec', categoryLabel: 'Overlay', isPro: true, label: 'REC', emoji: '🔴', sub: 'REC', color: '#FF1744', badge: 'REC' },
-  { id: 'crown', categoryLabel: 'VIP', isPro: true, label: 'King', emoji: '👑', sub: 'PRO', color: '#FFD740' },
-  { id: 'boom', categoryLabel: 'Comic', isPro: true, label: 'Boom', emoji: '💥', sub: 'POW', color: '#FF9100' },
-  { id: 'check', categoryLabel: 'Badge', label: 'Verified', emoji: '✅', sub: 'OK', color: '#00E676' },
-  { id: 'music', categoryLabel: 'Music', label: 'Vibe', emoji: '🎵', sub: 'BEAT', color: '#D500F9' },
-  { id: 'sparkle', categoryLabel: 'FX', isPro: true, label: 'Magic', emoji: '✨', sub: 'FX', color: '#BEFF52' }
+  { id: 'fire', cat: 'emoji', categoryLabel: 'Emoji', label: 'Hot', emoji: '🔥', sub: 'TRENDING', color: '#FF6D00' },
+  { id: 'bolt', cat: 'emoji', categoryLabel: 'Emoji', label: 'Energy', emoji: '⚡', sub: 'FAST', color: '#FFD600' },
+  { id: 'heart', cat: 'social', categoryLabel: 'Social', label: 'Like', emoji: '❤️', sub: 'LOVE', color: '#FF1744' },
+  { id: 'star', cat: 'emoji', categoryLabel: 'Highlight', label: 'Top', emoji: '⭐', sub: 'VIP', color: '#FFC400' },
+  { id: 'arrow', cat: 'overlay', categoryLabel: 'Pointer', label: 'Point', emoji: '👉', sub: 'LOOK', color: '#A3FF12' },
+  { id: 'pin', cat: 'social', categoryLabel: 'Travel', label: 'Loc', emoji: '📍', sub: 'SPOT', color: '#FF5252' },
+  { id: 'rec', cat: 'overlay', categoryLabel: 'Overlay', isPro: true, label: 'REC', emoji: '🔴', sub: 'REC', color: '#FF1744', badge: 'REC' },
+  { id: 'live', cat: 'overlay', categoryLabel: 'Overlay', label: 'LIVE', emoji: '📡', sub: 'LIVE', color: '#EF4444', badge: 'LIVE' },
+  { id: 'new_badge', cat: 'badge', categoryLabel: 'Badge', label: 'NEW', emoji: '🆕', sub: 'NEW', color: '#22C55E', badge: 'NEW' },
+  { id: 'hot_badge', cat: 'badge', categoryLabel: 'Badge', label: 'HOT', emoji: '🔥', sub: 'HOT', color: '#F97316', badge: 'HOT' },
+  { id: 'crown', cat: 'badge', categoryLabel: 'VIP', isPro: true, label: 'King', emoji: '👑', sub: 'PRO', color: '#FFD740' },
+  { id: 'boom', cat: 'overlay', categoryLabel: 'Comic', isPro: true, label: 'Boom', emoji: '💥', sub: 'POW', color: '#FF9100' },
+  { id: 'check', cat: 'badge', categoryLabel: 'Badge', label: 'Verified', emoji: '✅', sub: 'OK', color: '#00E676' },
+  { id: 'music', cat: 'social', categoryLabel: 'Music', label: 'Vibe', emoji: '🎵', sub: 'BEAT', color: '#D500F9' },
+  { id: 'sparkle', cat: 'overlay', categoryLabel: 'FX', isPro: true, label: 'Magic', emoji: '✨', sub: 'FX', color: '#BEFF52' },
+  { id: 'camera', cat: 'overlay', categoryLabel: 'Creator', label: 'Snap', emoji: '📸', sub: 'SHOT', color: '#38BDF8' },
+  { id: 'trophy', cat: 'badge', categoryLabel: 'Award', label: 'Win', emoji: '🏆', sub: 'TOP', color: '#FACC15' },
+  { id: 'hundred', cat: 'social', categoryLabel: 'Reaction', label: '100%', emoji: '💯', sub: 'REAL', color: '#F43F5E' },
+  { id: 'clap', cat: 'social', categoryLabel: 'Reaction', label: 'Clap', emoji: '👏', sub: 'GG', color: '#FBBF24' },
+  { id: 'rocket', cat: 'emoji', categoryLabel: 'Boost', label: 'Launch', emoji: '🚀', sub: 'UP', color: '#60A5FA' }
 ];
+
+function drawSafeRoundRect(ctx, x, y, w, h, r) {
+  const rad = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
 
 export function renderStickerPngDataUrl(sticker) {
   const size = 256;
@@ -3406,24 +3429,24 @@ export function renderStickerPngDataUrl(sticker) {
   ctx.clearRect(0, 0, size, size);
 
   if (sticker.badge) {
-    ctx.fillStyle = 'rgba(11, 14, 20, 0.85)';
+    ctx.fillStyle = 'rgba(11, 14, 20, 0.9)';
     ctx.strokeStyle = sticker.color || '#FF1744';
     ctx.lineWidth = 8;
-    ctx.beginPath();
-    ctx.roundRect(18, 66, size - 36, size - 132, 28);
+    drawSafeRoundRect(ctx, 16, 66, size - 32, size - 132, 28);
     ctx.fill();
     ctx.stroke();
 
     ctx.fillStyle = sticker.color || '#FF1744';
     ctx.beginPath();
-    ctx.arc(62, size / 2, 18, 0, Math.PI * 2);
+    ctx.arc(54, size / 2, 14, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.fillStyle = '#FFFFFF';
-    ctx.font = '900 58px system-ui, sans-serif';
+    const fontSize = sticker.badge.length >= 4 ? 46 : 56;
+    ctx.font = `900 ${fontSize}px system-ui, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(sticker.badge, size / 2 + 24, size / 2 + 3);
+    ctx.fillText(sticker.badge, size / 2 + 18, size / 2 + 2);
   } else {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';

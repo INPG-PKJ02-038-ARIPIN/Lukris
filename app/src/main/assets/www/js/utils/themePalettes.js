@@ -3,13 +3,13 @@
  * Single source of truth shared between Home, Editor Settings, CSS variables, and Canvas renderers.
  */
 
-export const DEFAULT_THEME_PALETTE = 'lime';
+export const DEFAULT_THEME_PALETTE = 'sunlit_iron';
 
 export const THEME_PALETTES = Object.freeze([
   {
     id: 'lime',
-    label: 'Saat Ini',
-    sublabel: 'Neon Lime',
+    label: 'Neon Lime',
+    sublabel: 'Electric Green',
     dark: {
       accent: '#a3ff12',
       hover: '#beff52',
@@ -285,6 +285,41 @@ export const THEME_PALETTES = Object.freeze([
       border: '#bde2d2',
       borderStrong: '#82c2a7'
     }
+  },
+  {
+    id: 'sunlit_iron',
+    label: 'Forged Iron',
+    sublabel: 'Sunlit Steel',
+    dark: {
+      accent: '#e5c17d',
+      hover: '#f4d9a2',
+      accent2: '#b68f4c',
+      rgb: '229, 193, 125',
+      emphasis: '#fae6bc',
+      ink: '#14110b',
+      bg: '#0d0e11',
+      surface: '#14161b',
+      surface2: '#1b1e25',
+      card: '#17191f',
+      cardHover: '#22262f',
+      border: '#353a45',
+      borderStrong: '#7a6d56'
+    },
+    light: {
+      accent: '#8c5e1a',
+      hover: '#704910',
+      accent2: '#b57f2c',
+      rgb: '140, 94, 26',
+      emphasis: '#52340a',
+      ink: '#ffffff',
+      bg: '#e6e8ed',
+      surface: '#f4f5f8',
+      surface2: '#e1e4eb',
+      card: '#f8f9fb',
+      cardHover: '#eceff4',
+      border: '#b8becb',
+      borderStrong: '#7e7463'
+    }
   }
 ]);
 
@@ -298,6 +333,7 @@ export function normalizeThemePalette(rawId, fallback = DEFAULT_THEME_PALETTE) {
   if (key === 'indigo') return 'indigo_shadow';
   if (key === 'emerald') return 'emerald_black';
   if (key === 'cyan') return 'cyan_classic';
+  if (key === 'iron' || key === 'arang_besi' || key === 'sunlit-iron' || key === 'forged_iron' || key === 'forged-iron') return 'sunlit_iron';
   if (PALETTE_MAP.has(fallback)) return fallback;
   return DEFAULT_THEME_PALETTE;
 }

@@ -4000,6 +4000,7 @@ export class RendererEngine {
   }
 
   resetVideoPlayTransientState() {
+    this.droppedFrames = 0;
     this.maxVideoDecoders = Math.max(3, this.maxVideoDecoders || 3);
     for (const vid of this.videoCache.values()) {
       vid._pendingSeekTime = null;
@@ -4470,16 +4471,18 @@ export class RendererEngine {
       cctx.clearRect(0, 0, w, h);
 
       if (glowPct >= 0.1) {
-        const gBlur = Math.max(4, Math.min(48, glowPct * 0.34));
-        const gAlpha = Math.min(1, 0.35 + glowPct * 0.0085);
-        const passes = glowPct > 55 ? 2 : 1;
+        const gRadius = Math.max(4, Number(opts.glowRadius) || 24);
+        const gBlur = Math.max(4, Math.min(72, gRadius * (0.4 + (glowPct / 100) * 0.9)));
+        const gAlpha = Math.min(1, 0.28 + glowPct * 0.0085);
+        const passes = glowPct > 45 ? 3 : 2;
         cctx.save();
         cctx.shadowColor = opts.glowColor || '#A3FF12';
         cctx.shadowOffsetX = 0;
         cctx.shadowOffsetY = 0;
         for (let p = 0; p < passes; p++) {
-          cctx.shadowBlur = gBlur * (p === 0 ? 1 : 1.75);
-          cctx.globalAlpha = gAlpha * (p === 0 ? 1 : 0.65);
+          const mul = p === 0 ? 0.55 : (p === 1 ? 1.15 : 1.9);
+          cctx.shadowBlur = gBlur * mul;
+          cctx.globalAlpha = gAlpha * (p === 0 ? 1 : (p === 1 ? 0.72 : 0.45));
           cctx.drawImage(tmp, 0, 0);
         }
         cctx.restore();
@@ -4612,14 +4615,17 @@ export class RendererEngine {
     const strokeOpacity = Math.max(0, Math.min(1, Number(tp.strokeOpacity ?? 1)));
     const gradOn = Boolean(tp.gradientEnabled);
     const gradCol2 = tp.gradientColor2 || '#A3FF12';
+    const gradAngle = Number(tp.gradientAngle ?? 135);
     const sGradOn = Boolean(tp.strokeGradientEnabled);
     const sGradCol2 = tp.strokeGradientColor2 || '#7C4DFF';
-    const shBlur = Number(tp.shadowBlur) || 0;
-    const shOffX = Number(tp.shadowOffsetX) || 0;
-    const shOffY = Number(tp.shadowOffsetY ?? 3);
+    const sGradAngle = Number(tp.strokeGradientAngle ?? 135);
+    const shActive = tp.shadowEnabled !== undefined ? Boolean(tp.shadowEnabled) : ((Number(tp.shadowBlur) || 0) > 0 || (Number(tp.shadowOffsetX) || 0) !== 0 || (Number(tp.shadowOffsetY) || 0) !== 0);
+    const shBlur = shActive ? (Number(tp.shadowBlur) || 0) : 0;
+    const shOffX = shActive ? (Number(tp.shadowOffsetX) || 0) : 0;
+    const shOffY = shActive ? (Number(tp.shadowOffsetY ?? 3)) : 0;
     const shCol = tp.shadowColor || 'rgba(0,0,0,0.6)';
     const align = tp.align || 'center';
-    const sig = `${lines.join('\n')}|${w}|${h}|${fontSpec}|${resolvedTextColor}|${fillOpacity}|${gradOn ? gradCol2 : ''}|${align}|${align === 'justify' ? justifyW : 0}|${strokeActive ? 1 : 0}|${strokeW}|${strokeCol}|${strokeOpacity}|${sGradOn ? sGradCol2 : ''}|${shBlur}|${shOffX}|${shOffY}|${shCol}|${letterSpacing}|${wordSpacing}|${startY}|${xOffset}|${curveDeg}|${tp.underline ? 1 : 0}`;
+    const sig = `${lines.join('\n')}|${w}|${h}|${fontSpec}|${resolvedTextColor}|${fillOpacity}|${gradOn ? `${gradCol2}@${gradAngle}` : ''}|${align}|${align === 'justify' ? justifyW : 0}|${strokeActive ? 1 : 0}|${strokeW}|${strokeCol}|${strokeOpacity}|${sGradOn ? `${sGradCol2}@${sGradAngle}` : ''}|${shActive ? 1 : 0}|${shBlur}|${shOffX}|${shOffY}|${shCol}|${letterSpacing}|${wordSpacing}|${startY}|${xOffset}|${curveDeg}|${tp.underline ? 1 : 0}`;
 
     let entry = this._charGlyphCache.get(layer.id);
     if (!entry || entry.sig !== sig) {
@@ -4709,7 +4715,10 @@ export class RendererEngine {
           spCtx.globalAlpha = strokeOpacity;
           spCtx.lineWidth = strokeW;
           if (sGradOn) {
-            const sg = spCtx.createLinearGradient(cx - chW * 0.5, cy - fontSize * 0.45, cx + chW * 0.5, cy + fontSize * 0.45);
+            const sRad = (sGradAngle * Math.PI) / 180;
+            const sdx = Math.cos(sRad) * chW * 0.55;
+            const sdy = Math.sin(sRad) * fontSize * 0.48;
+            const sg = spCtx.createLinearGradient(cx - sdx, cy - sdy, cx + sdx, cy + sdy);
             sg.addColorStop(0, strokeCol);
             sg.addColorStop(1, sGradCol2);
             spCtx.strokeStyle = sg;
@@ -4723,7 +4732,10 @@ export class RendererEngine {
           spCtx.save();
           spCtx.globalAlpha = fillOpacity;
           if (gradOn) {
-            const fg = spCtx.createLinearGradient(cx - chW * 0.5, cy - fontSize * 0.45, cx + chW * 0.5, cy + fontSize * 0.45);
+            const fRad = (gradAngle * Math.PI) / 180;
+            const fdx = Math.cos(fRad) * chW * 0.55;
+            const fdy = Math.sin(fRad) * fontSize * 0.48;
+            const fg = spCtx.createLinearGradient(cx - fdx, cy - fdy, cx + fdx, cy + fdy);
             fg.addColorStop(0, resolvedTextColor);
             fg.addColorStop(1, gradCol2);
             spCtx.fillStyle = fg;
@@ -4770,11 +4782,17 @@ export class RendererEngine {
           strokeOpacity: ts.strokeOpacity,
           strokeGradientEnabled: ts.strokeGradientEnabled,
           strokeGradientColor2: ts.strokeGradientColor2,
+          strokeGradientAngle: ts.strokeGradientAngle,
           gradientEnabled: ts.gradientEnabled,
           gradientColor2: ts.gradientColor2,
+          gradientAngle: ts.gradientAngle,
           color: ts.color,
           textFillOpacity: ts.textFillOpacity,
-          shadowBlur: ts.shadowBlur
+          shadowEnabled: ts.shadowEnabled,
+          shadowColor: ts.shadowColorRgba,
+          shadowBlur: ts.shadowBlur,
+          shadowOffsetX: ts.shadowOffsetX,
+          shadowOffsetY: ts.shadowOffsetY
         }
       : baseTp;
     if (resolvedTp.bgEnabled) return null;
@@ -5033,12 +5051,12 @@ export class RendererEngine {
 
     let key = `${layer.type}|${w}|${h}|${rasterScale}|${animColor || ''}|${fxSubFrame}`;
     if (ts) {
-      key += `|ts:${ts.fontSize},${ts.fontWeight},${ts.letterSpacing},${ts.wordSpacing},${ts.lineHeight},${ts.baselineShift},${ts.outlineEnabled ? 1 : 0},${ts.strokeWidth},${ts.strokeColor},${ts.strokeOpacity},${ts.strokeBlur},${ts.strokeGlow},${ts.strokeGradientEnabled ? 1 : 0},${ts.strokeGradientColor2},${ts.gradientEnabled ? 1 : 0},${ts.gradientColor2},${ts.color},${ts.textFillOpacity},${ts.textBlur},${ts.textGlow},${ts.shadowBlur},${ts.textShadowBlur},${ts.strokeShadowBlur},${ts.fxTextGlow},${ts.fxStrokeGlow},${ts.fxTextMotionBlur},${ts.fxStrokeMotionBlur},${ts.fxTextRgbSplit},${ts.fxStrokeRgbSplit},${ts.fxTextDisplacement},${ts.fxStrokeDisplacement},${ts.fxTextWave},${ts.fxStrokeWave}`;
+      key += `|ts:${ts.fontSize},${ts.fontWeight},${ts.letterSpacing},${ts.wordSpacing},${ts.lineHeight},${ts.baselineShift},${ts.outlineEnabled ? 1 : 0},${ts.strokeWidth},${ts.strokeColor},${ts.strokeOpacity},${ts.strokeBlur},${ts.strokeGlow},${ts.strokeGradientEnabled ? 1 : 0},${ts.strokeGradientColor2},${ts.strokeGradientAngle},${ts.gradientEnabled ? 1 : 0},${ts.gradientColor2},${ts.gradientAngle},${ts.color},${ts.textFillOpacity},${ts.textBlur},${ts.textGlow},${ts.glowEnabled ? 1 : 0},${ts.glowColor},${ts.glowRadius},${ts.shadowEnabled ? 1 : 0},${ts.shadowColorRgba},${ts.shadowBlur},${ts.shadowOffsetX},${ts.shadowOffsetY},${ts.textShadowBlur},${ts.strokeShadowBlur},${ts.fxTextGlow},${ts.fxStrokeGlow},${ts.fxTextMotionBlur},${ts.fxStrokeMotionBlur},${ts.fxTextRgbSplit},${ts.fxStrokeRgbSplit},${ts.fxTextDisplacement},${ts.fxStrokeDisplacement},${ts.fxTextWave},${ts.fxStrokeWave}`;
     }
     if (layer.textProps) {
       const tp = layer.textProps;
       const m = tp.margin || {};
-      key += `|tp:${tp.text || ''}|${tp.fontFamily || ''}|${tp.fontFallback || ''}|${tp.fontSize || ''}|${tp.fontWeight || ''}|${tp.italic ? 1 : 0}|${tp.underline ? 1 : 0}|${tp.align || ''}|${tp.textCase || ''}|${tp.color || ''}|${tp.gradientEnabled ? 1 : 0}|${tp.gradientColor2 || ''}|${tp.outlineEnabled !== false ? 1 : 0}|${tp.strokeWidth || 0}|${tp.strokeColor || ''}|${tp.strokeGradientEnabled ? 1 : 0}|${tp.strokeGradientColor2 || ''}|${tp.letterSpacing || 0}|${tp.wordSpacing || 0}|${tp.lineHeight || ''}|${tp.baselineShift || 0}|${tp.curve || 0}|${tp.bgEnabled ? 1 : 0}|${tp.bgColor || ''}|${tp.bgOpacity ?? ''}|${tp.bgPadding ?? ''}|${tp.bgRadius ?? ''}|${tp.bgStrokeWidth || 0}|${tp.bgStrokeColor || ''}|${tp.shadowBlur || 0}|${tp.shadowColor || ''}|${tp.shadowOffsetX || 0}|${tp.shadowOffsetY ?? ''}|${m.top ?? 0},${m.right ?? 0},${m.bottom ?? 0},${m.left ?? 0}|${tp._rev || 0}`;
+      key += `|tp:${tp.text || ''}|${tp.fontFamily || ''}|${tp.fontFallback || ''}|${tp.fontSize || ''}|${tp.fontWeight || ''}|${tp.italic ? 1 : 0}|${tp.underline ? 1 : 0}|${tp.align || ''}|${tp.textCase || ''}|${tp.color || ''}|${tp.gradientEnabled ? 1 : 0}|${tp.gradientColor2 || ''}|${tp.gradientAngle ?? 135}|${tp.outlineEnabled !== false ? 1 : 0}|${tp.strokeWidth || 0}|${tp.strokeColor || ''}|${tp.strokeGradientEnabled ? 1 : 0}|${tp.strokeGradientColor2 || ''}|${tp.strokeGradientAngle ?? 135}|${tp.letterSpacing || 0}|${tp.wordSpacing || 0}|${tp.lineHeight || ''}|${tp.baselineShift || 0}|${tp.curve || 0}|${tp.bgEnabled ? 1 : 0}|${tp.bgColor || ''}|${tp.bgOpacity ?? ''}|${tp.bgPadding ?? ''}|${tp.bgRadius ?? ''}|${tp.bgStrokeWidth || 0}|${tp.bgStrokeColor || ''}|${tp.shadowEnabled !== false ? 1 : 0}|${tp.shadowBlur || 0}|${tp.shadowColor || ''}|${tp.shadowOpacity ?? ''}|${tp.shadowDistance ?? ''}|${tp.shadowAngle ?? ''}|${tp.shadowOffsetX || 0}|${tp.shadowOffsetY ?? ''}|${tp.glowEnabled ? 1 : 0}|${tp.glowColor || ''}|${tp.glowIntensity || 0}|${tp.glowRadius || 24}|${m.top ?? 0},${m.right ?? 0},${m.bottom ?? 0},${m.left ?? 0}|${tp._rev || 0}`;
     }
     if (layer.shapeProps) {
       const sp = layer.shapeProps;
@@ -5052,10 +5070,12 @@ export class RendererEngine {
 
     const extraFxPad = ts
       ? Math.min(
-          96,
+          140,
           Math.ceil(
             Math.max(ts.textBlur, ts.strokeBlur) * 1.5 +
-            Math.max(ts.textGlow, ts.strokeGlow, ts.fxTextGlow, ts.fxStrokeGlow) * 0.25 +
+            Math.max(ts.textGlow, ts.strokeGlow, ts.fxTextGlow, ts.fxStrokeGlow) * 0.45 +
+            (ts.glowEnabled ? (ts.glowRadius || 24) * 0.9 : 0) +
+            (ts.shadowEnabled ? (Math.max(ts.shadowBlur, ts.textShadowBlur, ts.strokeShadowBlur) * 1.35 + Math.abs(ts.shadowDistance || 0)) : 0) +
             Math.max(ts.fxTextRgbSplit, ts.fxStrokeRgbSplit, ts.fxTextDisplacement, ts.fxStrokeDisplacement, ts.fxTextWave, ts.fxStrokeWave) * 0.3 +
             Math.max(ts.fxTextMotionBlur, ts.fxStrokeMotionBlur) * 0.2
           )
@@ -5095,10 +5115,19 @@ export class RendererEngine {
             strokeColor: ts.strokeColor,
             strokeGradientEnabled: ts.strokeGradientEnabled,
             strokeGradientColor2: ts.strokeGradientColor2,
+            strokeGradientAngle: ts.strokeGradientAngle,
             gradientEnabled: ts.gradientEnabled,
             gradientColor2: ts.gradientColor2,
+            gradientAngle: ts.gradientAngle,
             color: ts.color,
-            shadowBlur: ts.shadowBlur
+            shadowEnabled: ts.shadowEnabled,
+            shadowColor: ts.shadowColorRgba,
+            shadowBlur: ts.shadowBlur,
+            shadowOffsetX: ts.shadowOffsetX,
+            shadowOffsetY: ts.shadowOffsetY,
+            glowEnabled: ts.glowEnabled,
+            glowColor: ts.glowColor,
+            glowRadius: ts.glowRadius
           }
         : baseTp;
       fontSize = resolvedTp.fontSize || 64;
@@ -5183,13 +5212,23 @@ export class RendererEngine {
           : bgPadShiftX;
       const justifyW = tp.align === 'justify' ? Math.max(20, w - padLeft - padRight) : 0;
 
+      const computeGradEndpoints = (angleDeg = 135) => {
+        const rad = (Number(angleDeg) * Math.PI) / 180;
+        const dx = Math.cos(rad) * w * 0.45;
+        const dy = Math.sin(rad) * h * 0.45;
+        return [-dx, -dy, dx, dy];
+      };
+
       const drawTextGeometryPass = (tCtx, { drawStroke = true, drawFill = true, shadowVal = tp.shadowBlur || 0 }) => {
         tCtx.save();
         tCtx.font = fontSpec;
         tCtx.textAlign = tp.align === 'justify' ? 'left' : (tp.align || 'center');
         tCtx.textBaseline = 'middle';
         tCtx.lineJoin = 'round';
-        if ((shadowVal || 0) > 0 || (tp.shadowOffsetX || 0) !== 0 || (tp.shadowOffsetY || 0) !== 0) {
+        const shEnabled = tp.shadowEnabled !== undefined
+          ? Boolean(tp.shadowEnabled)
+          : ((shadowVal || 0) > 0 || (tp.shadowOffsetX || 0) !== 0 || (tp.shadowOffsetY || 0) !== 0);
+        if (shEnabled && ((shadowVal || 0) > 0 || (tp.shadowOffsetX || 0) !== 0 || (tp.shadowOffsetY || 0) !== 0)) {
           tCtx.shadowColor = tp.shadowColor || 'rgba(0,0,0,0.6)';
           tCtx.shadowBlur = Number(shadowVal) || 0;
           tCtx.shadowOffsetX = Number(tp.shadowOffsetX) || 0;
@@ -5199,26 +5238,29 @@ export class RendererEngine {
         const strokeActive = (tp.outlineEnabled !== false) && (tp.strokeWidth || 0) > 0;
         let fillPaint = resolvedTextColor;
         if (tp.gradientEnabled) {
-          const grad = tCtx.createLinearGradient(-w * 0.4, -h * 0.3, w * 0.4, h * 0.3);
+          const [gx0, gy0, gx1, gy1] = computeGradEndpoints(tp.gradientAngle ?? 135);
+          const grad = tCtx.createLinearGradient(gx0, gy0, gx1, gy1);
           grad.addColorStop(0, resolvedTextColor);
           grad.addColorStop(1, tp.gradientColor2 || '#A3FF12');
           fillPaint = grad;
         }
         let strokePaint = tp.strokeColor || '#A3FF12';
         if (tp.strokeGradientEnabled) {
-          const sGrad = tCtx.createLinearGradient(-w * 0.4, -h * 0.3, w * 0.4, h * 0.3);
+          const [sx0, sy0, sx1, sy1] = computeGradEndpoints(tp.strokeGradientAngle ?? 135);
+          const sGrad = tCtx.createLinearGradient(sx0, sy0, sx1, sy1);
           sGrad.addColorStop(0, tp.strokeColor || '#A3FF12');
           sGrad.addColorStop(1, tp.strokeGradientColor2 || '#7C4DFF');
           strokePaint = sGrad;
         }
 
-        const createGlyphLocalGradient = (gx, gy, theta, c0, c1) => {
+        const createGlyphLocalGradient = (gx, gy, theta, c0, c1, gradAngleDeg = 135) => {
           const cos = Math.cos(theta);
           const sin = Math.sin(theta);
-          const x0g = -w * 0.4 - gx;
-          const y0g = -h * 0.3 - gy;
-          const x1g = w * 0.4 - gx;
-          const y1g = h * 0.3 - gy;
+          const [ex0, ey0, ex1, ey1] = computeGradEndpoints(gradAngleDeg);
+          const x0g = ex0 - gx;
+          const y0g = ey0 - gy;
+          const x1g = ex1 - gx;
+          const y1g = ey1 - gy;
           const g = tCtx.createLinearGradient(
             x0g * cos + y0g * sin,
             -x0g * sin + y0g * cos,
@@ -5298,7 +5340,8 @@ export class RendererEngine {
                   gy + d.dy,
                   totalRot,
                   tp.strokeColor || '#A3FF12',
-                  tp.strokeGradientColor2 || '#7C4DFF'
+                  tp.strokeGradientColor2 || '#7C4DFF',
+                  tp.strokeGradientAngle ?? 135
                 );
               } else {
                 tCtx.strokeStyle = strokePaint;
@@ -5312,7 +5355,8 @@ export class RendererEngine {
                   gy + d.dy,
                   totalRot,
                   resolvedTextColor,
-                  tp.gradientColor2 || '#A3FF12'
+                  tp.gradientColor2 || '#A3FF12',
+                  tp.gradientAngle ?? 135
                 );
               } else {
                 tCtx.fillStyle = fillPaint;
@@ -5390,13 +5434,13 @@ export class RendererEngine {
               if (drawStroke && strokeActive) {
                 tCtx.lineWidth = tp.strokeWidth;
                 tCtx.strokeStyle = tp.strokeGradientEnabled
-                  ? createGlyphLocalGradient(gx, gy, theta, tp.strokeColor || '#A3FF12', tp.strokeGradientColor2 || '#7C4DFF')
+                  ? createGlyphLocalGradient(gx, gy, theta, tp.strokeColor || '#A3FF12', tp.strokeGradientColor2 || '#7C4DFF', tp.strokeGradientAngle ?? 135)
                   : strokePaint;
                 tCtx.strokeText(chStr, 0, 0);
               }
               if (drawFill) {
                 tCtx.fillStyle = tp.gradientEnabled
-                  ? createGlyphLocalGradient(gx, gy, theta, resolvedTextColor, tp.gradientColor2 || '#A3FF12')
+                  ? createGlyphLocalGradient(gx, gy, theta, resolvedTextColor, tp.gradientColor2 || '#A3FF12', tp.gradientAngle ?? 135)
                   : fillPaint;
                 tCtx.fillText(chStr, 0, 0);
                 if (tp.underline && chW > 1 && !/\s/.test(chStr)) {
@@ -5494,7 +5538,8 @@ export class RendererEngine {
           this._applyCanvasPassEffects(oc, {
             blur: ts.strokeBlur,
             glow: Math.max(ts.strokeGlow, ts.fxStrokeGlow),
-            glowColor: ts.strokeColor || '#A3FF12',
+            glowColor: ts.glowEnabled ? (ts.glowColor || ts.strokeColor || '#A3FF12') : (ts.strokeColor || '#A3FF12'),
+            glowRadius: ts.glowRadius,
             motionBlur: ts.fxStrokeMotionBlur,
             rgbSplit: ts.fxStrokeRgbSplit,
             displacement: ts.fxStrokeDisplacement,
@@ -5521,7 +5566,8 @@ export class RendererEngine {
           this._applyCanvasPassEffects(fc, {
             blur: ts.textBlur,
             glow: Math.max(ts.textGlow, ts.fxTextGlow),
-            glowColor: ts.color || '#FFFFFF',
+            glowColor: ts.glowEnabled ? (ts.glowColor || ts.color || '#A3FF12') : (ts.color || '#FFFFFF'),
+            glowRadius: ts.glowRadius,
             motionBlur: ts.fxTextMotionBlur,
             rgbSplit: ts.fxTextRgbSplit,
             displacement: ts.fxTextDisplacement,

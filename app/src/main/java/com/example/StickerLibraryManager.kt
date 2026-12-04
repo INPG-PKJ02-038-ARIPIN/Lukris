@@ -203,7 +203,14 @@ class StickerLibraryManager(
                 val id = r.optString("id", "").trim()
                 val url = r.optString("url", "").trim()
                 if (id.isEmpty() || url.isEmpty()) continue
-                val thumb = r.optString("thumbnail", "").trim().ifEmpty { url }
+                val rawThumb = r.optString("thumbnail", "").trim()
+                val safeThumb = when {
+                    rawThumb.startsWith("https://", ignoreCase = true) -> rawThumb
+                    rawThumb.startsWith("http://api.openverse.org/", ignoreCase = true) ->
+                        "https://" + rawThumb.removePrefix("http://")
+                    rawThumb.isNotEmpty() -> rawThumb
+                    else -> "${OPENVERSE_IMAGES_ENDPOINT}${URLEncoder.encode(id, "UTF-8")}/thumb/"
+                }
                 val rawTitle = r.optString("title", "").trim().ifEmpty { "Stiker GIF" }
                 val creator = r.optString("creator", "").trim().ifEmpty { "Creator" }
                 val license = r.optString("license", "cc0").trim().uppercase(Locale.US)
@@ -219,7 +226,7 @@ class StickerLibraryManager(
                     put("license", license)
                     put("url", url)
                     put("gifUrl", url)
-                    put("thumbnail", thumb)
+                    put("thumbnail", safeThumb)
                     put("width", w)
                     put("height", h)
                 })
@@ -299,7 +306,7 @@ class StickerLibraryManager(
         } catch (_: Exception) {
             "sticker"
         }
-        val endpoint = "$OPENVERSE_IMAGES_ENDPOINT?q=$encodedQ&extension=gif&page=$cleanPage&page_size=24"
+        val endpoint = "$OPENVERSE_IMAGES_ENDPOINT?q=$encodedQ&extension=gif&page=$cleanPage&page_size=20"
         return try {
             val raw = httpGetString(endpoint)
             parseOpenverseImagesJson(raw, cleanPage)

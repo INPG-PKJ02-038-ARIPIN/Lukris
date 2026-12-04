@@ -286,6 +286,23 @@ export function hexToRgbaCss(hex, alpha = 1) {
   return `rgba(${r}, ${g}, ${b}, ${Number(a.toFixed(3))})`;
 }
 
+export function parseColorHexAndAlpha(val, fallbackHex = '#000000', fallbackAlpha = 1) {
+  const safeFbAlpha = clamp(Number.isFinite(Number(fallbackAlpha)) ? Number(fallbackAlpha) : 1, 0, 1);
+  const safeFbHex = normalizeHexColor(fallbackHex, '#000000');
+  if (typeof val !== 'string') return { hex: safeFbHex, alpha: safeFbAlpha };
+  const s = val.trim();
+  const rgbaMatch = s.match(/^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$/i);
+  if (rgbaMatch) {
+    const toHex = (n) => clamp(Math.round(Number(n) || 0), 0, 255).toString(16).padStart(2, '0');
+    const hex = `#${toHex(rgbaMatch[1])}${toHex(rgbaMatch[2])}${toHex(rgbaMatch[3])}`;
+    const alpha = rgbaMatch[4] !== undefined
+      ? clamp(Number.isFinite(Number(rgbaMatch[4])) ? Number(rgbaMatch[4]) : safeFbAlpha, 0, 1)
+      : safeFbAlpha;
+    return { hex, alpha };
+  }
+  return { hex: normalizeHexColor(s, safeFbHex), alpha: safeFbAlpha };
+}
+
 export function normalizePreviewQuality(val, fallback = 'good') {
   const raw = String(val || '').trim().toLowerCase();
   if (raw === 'original' || raw === 'asli' || raw === 'full' || raw === 'high') return 'original';

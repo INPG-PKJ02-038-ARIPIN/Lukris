@@ -50,6 +50,7 @@ import {
 import {
   DEFAULT_THEME_PALETTE,
   getActiveDocumentAccentColors,
+  getThemePaletteColors,
   getThemePaletteEntry,
   normalizeThemePalette
 } from './utils/themePalettes.js';
@@ -147,10 +148,6 @@ class MotionFlowApp {
     this._nativeTexTokens = new Map();
     this._lastNativeViewportSig = '';
     this._previewResizeObserver = null;
-    this._dynEngineUseNative = true;
-    this._dynLastSwitchMs = 0;
-    this._alternatingEngineUseNative = true;
-    this._alternatingLastSwitchMs = 0;
     this._activePreviewEngineEffective = 'native_gpu';
     this.exportLocation = { uri: '', displayName: '', webHandle: null };
     this._bottomNavModeKey = null;
@@ -174,7 +171,7 @@ class MotionFlowApp {
     );
     this.renderer.onMediaFrameReady = (mediaItem) => {
       if (this._mediaRafId) return;
-      if (this.isPlaying && mediaItem?.type !== 'video') return;
+      if (this.isPlaying && mediaItem?.type !== 'video' && !mediaItem?.isGif) return;
       if (this.isPlaying && (performance.now() - (this._lastPlaybackRenderPerfMs || 0)) < 20) return;
       this._mediaRafId = requestAnimationFrame(() => {
         this._mediaRafId = null;
@@ -251,6 +248,8 @@ class MotionFlowApp {
       webRecorder: null,
       webChunks: []
     };
+    this.copyStylePickSourceId = null;
+    this._copyStyleModalContext = null;
     this.openverseAudio = new OpenverseAudioController(this);
     this.stickerLibrary = new StickerLibraryController(this);
     this.panels = new PanelsUI(this);
@@ -385,6 +384,7 @@ class MotionFlowApp {
       },
       onClickMarker: (markerObj, x, y) => this.openMarkerColorPopover(markerObj, x, y),
       onRelocateMissingMedia: (mediaId) => this.startRelocateMissingMedia(mediaId),
+      onPickCopyStyleTarget: (layerId) => this.handlePickCopyStyleTarget(layerId),
       getPlayheadFrame: () => this.currentFrame
     });
 
@@ -1048,10 +1048,8 @@ class MotionFlowApp {
     try {
       const raw = JSON.parse(localStorage.getItem('lukris_settings_v1') || '{}');
       const perf = raw?.performance || {};
-      const validEngines = ['native_gpu', 'webview', 'dynamic', 'alternating'];
-      const playerEngine = validEngines.includes(perf.playerEngine) ? perf.playerEngine : 'native_gpu';
       return {
-        playerEngine,
+        playerEngine: 'native_gpu',
         hardwareAccel: perf.hardwareAccel !== false,
         proxyMode: perf.proxyMode || 'auto',
         previewQuality: normalizePreviewQuality(perf.previewQuality, 'good')
@@ -1073,7 +1071,8 @@ class MotionFlowApp {
         lazyThumbnails: true,
         maxCacheMb: 512,
         ...(base.performance || {}),
-        ...perfPatch
+        ...perfPatch,
+        playerEngine: 'native_gpu'
       };
       merged.previewQuality = normalizePreviewQuality(merged.previewQuality, 'good');
       base.performance = merged;
@@ -1142,90 +1141,30 @@ class MotionFlowApp {
   }
 
   _resolveEffectiveEngineState(activeProject = this.project, activeFrame = this.currentFrame, perf = null) {
-    const cfg = perf || this._loadGlobalPerfSettings();
     const bridgeAvailable = Boolean(
       typeof window !== 'undefined' &&
       window.AndroidBridge?.setNativePreviewConfig &&
       window.AndroidBridge?.renderNativePreviewScene
     );
-    if (!bridgeAvailable || cfg.playerEngine === 'webview') {
-      return { mode: cfg.playerEngine, useNative: false, bridgeAvailable };
+    if (!bridgeAvailable) {
+      return { mode: 'native_gpu', useNative: false, bridgeAvailable: false };
     }
-    const layers = Array.isArray(activeProject?.layers) ? activeProject.layers : [];
-    let visibleCount = 0;
-    let activeVideoCount = 0;
-    let hasExtrude3D = false;
-    let hasHeavyFxOr3D = Boolean(this.viewport3D?.enabled);
-    for (const l of layers) {
-      if (!l || l.visible === false || l.hidden) continue;
-      if (activeFrame < (l.startFrame || 0) || activeFrame > (l.endFrame || 0)) continue;
-      visibleCount += 1;
-      if (l.type === 'video') activeVideoCount += 1;
-      const tf = l.transform || {};
-      const edStatic = Number(tf.extrudeDepth || 0);
-      const edKf = (l.keyframes?.extrudeDepth?.length || 0) > 0
-        ? Number(KeyframeEngine.getValueAtFrame(l, 'extrudeDepth', activeFrame, edStatic) || 0)
-        : edStatic;
-      if (edKf > 0.5) hasExtrude3D = true;
-      if (
-        edKf > 0.5 ||
-        Math.abs(Number(tf.rotX || 0)) > 0.05 ||
-        Math.abs(Number(tf.rotY || 0)) > 0.05 ||
-        Math.abs(Number(tf.z || 0)) > 0.05 ||
-        Math.abs(Number(tf.scaleZ ?? 1) - 1) > 0.01 ||
-        l.type === 'adjustment' ||
-        l.type === 'environment' ||
-        (Array.isArray(l.effects) && l.effects.length > 0)
-      ) {
-        hasHeavyFxOr3D = true;
-      }
-    }
-    if (hasExtrude3D) {
-      return { mode: cfg.playerEngine, useNative: false, bridgeAvailable };
-    }
-    if (cfg.playerEngine === 'native_gpu') {
-      return { mode: 'native_gpu', useNative: true, bridgeAvailable };
-    }
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (cfg.playerEngine === 'alternating') {
-      if (!this._alternatingLastSwitchMs) {
-        this._alternatingLastSwitchMs = now;
-        this._alternatingEngineUseNative = true;
-      } else if (now - this._alternatingLastSwitchMs >= 4000) {
-        this._alternatingEngineUseNative = !this._alternatingEngineUseNative;
-        this._alternatingLastSwitchMs = now;
-      }
-      return {
-        mode: 'alternating',
-        useNative: Boolean(this._alternatingEngineUseNative),
-        bridgeAvailable
-      };
-    }
-    // Dynamic hybrid mode: combine WebGL for lightweight flat 2D edits and Native GPU when heavy load is detected
-    const slowFrameMs = Number(this.renderer?.lastRenderDurationMs || 0);
-    const shouldOffloadNative = visibleCount >= 3 || activeVideoCount >= 2 || hasHeavyFxOr3D || slowFrameMs > 26;
-    if (!this._dynLastSwitchMs || (now - this._dynLastSwitchMs >= 2200 && this._dynEngineUseNative !== shouldOffloadNative)) {
-      this._dynEngineUseNative = shouldOffloadNative;
-      this._dynLastSwitchMs = now;
-    }
-    return {
-      mode: 'dynamic',
-      useNative: Boolean(this._dynEngineUseNative),
-      bridgeAvailable
-    };
+    return { mode: 'native_gpu', useNative: true, bridgeAvailable: true };
   }
 
   _syncRuntimePreviewEngineState(nativeGpuEnabled, perf, logSwitch = true) {
     const fullNativeCapable = nativeGpuEnabled && Boolean(window.AndroidBridge?.uploadNativeTexture);
     const prevActive = Boolean(this.isNativeGpuPreviewActive);
     this.isNativeGpuPreviewActive = nativeGpuEnabled;
-    this._activePreviewEngineEffective = nativeGpuEnabled ? 'native_gpu' : 'webview';
+    this._activePreviewEngineEffective = 'native_gpu';
     if (typeof document !== 'undefined') {
       document.documentElement.classList.toggle('mf-native-gpu-active', nativeGpuEnabled);
       document.documentElement.classList.toggle('mf-native-gpu-full', fullNativeCapable);
     }
     const theme = this._getStoredThemeMode() || this.project?.settings?.themeMode || 'dark';
-    const backdropHex = theme === 'light' ? '#F1F5F9' : '#0B0E14';
+    const activePalette = this._getStoredThemePalette() || this.project?.settings?.themePalette || DEFAULT_THEME_PALETTE;
+    const paletteCols = getThemePaletteColors(activePalette, theme);
+    const backdropHex = paletteCols?.bg || (theme === 'light' ? '#F1F5F9' : '#0B0E14');
     try {
       window.AndroidBridge?.setNativePreviewQuality?.(perf.previewQuality);
       window.AndroidBridge?.setNativePreviewConfig?.(nativeGpuEnabled, Boolean(perf.hardwareAccel), backdropHex);
@@ -1248,27 +1187,21 @@ class MotionFlowApp {
     }
     if (logSwitch && prevActive !== nativeGpuEnabled) {
       this._lastNativeSceneJsonSent = '';
-      const modeTag = perf.playerEngine === 'dynamic'
-        ? 'Dinamis'
-        : perf.playerEngine === 'alternating'
-          ? 'Gantian'
-          : (nativeGpuEnabled ? 'Native GPU' : 'WebView');
       this._telemetryLogStore?.record(
         'gpu',
-        `${modeTag} → ${nativeGpuEnabled ? 'Native GLES' : 'WebView WebGL'}`,
+        'Native GPU GLES Aktif',
         'info',
-        `engine_switch_${perf.playerEngine}_${nativeGpuEnabled}`
+        `engine_switch_native_${nativeGpuEnabled}`
       );
     }
   }
 
-  _syncPerfModeCardsUI(engineMode) {
+  _syncPerfModeCardsUI() {
     if (typeof document === 'undefined') return;
-    const mode = ['native_gpu', 'webview', 'dynamic', 'alternating'].includes(engineMode) ? engineMode : 'native_gpu';
     const selEngine = document.getElementById('selSettingPlayerEngine');
-    if (selEngine && selEngine.value !== mode) selEngine.value = mode;
+    if (selEngine && selEngine.value !== 'native_gpu') selEngine.value = 'native_gpu';
     document.querySelectorAll('[data-perf-mode-opt]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.perfModeOpt === mode);
+      btn.classList.toggle('active', btn.dataset.perfModeOpt === 'native_gpu');
     });
   }
 
@@ -1276,23 +1209,17 @@ class MotionFlowApp {
     const perf = this._loadGlobalPerfSettings();
     this.renderer?.setGpuPreference?.(perf.hardwareAccel, perf.proxyMode, perf.previewQuality);
     this._syncPreviewQualityUI(perf.previewQuality);
-    this._syncPerfModeCardsUI(perf.playerEngine);
+    this._syncPerfModeCardsUI();
     const resolved = this._resolveEffectiveEngineState(this.project, this.currentFrame, perf);
     const nativeGpuEnabled = resolved.useNative;
     this._syncRuntimePreviewEngineState(nativeGpuEnabled, perf, false);
     this._lastNativeSceneJsonSent = '';
-    const modeDesc = perf.playerEngine === 'dynamic'
-      ? `Mode Dinamis (Aktif: ${nativeGpuEnabled ? 'Native GLES' : 'WebView WebGL'})`
-      : perf.playerEngine === 'alternating'
-        ? `Mode Gantian Native ⇄ WebGL (Aktif: ${nativeGpuEnabled ? 'Native GLES' : 'WebView WebGL'})`
-        : nativeGpuEnabled
-          ? `Native GPU GLES (${perf.previewQuality.toUpperCase()} · Proxy ${String(perf.proxyMode || 'auto').toUpperCase()} · Akselerasi ${perf.hardwareAccel ? 'ON' : 'CPU Fallback'})`
-          : `WebView WebGL2/Canvas2D (${perf.previewQuality.toUpperCase()} · Proxy ${String(perf.proxyMode || 'auto').toUpperCase()})`;
+    const modeDesc = `Native GPU GLES (${perf.previewQuality.toUpperCase()} · Proxy ${String(perf.proxyMode || 'auto').toUpperCase()} · Akselerasi ${perf.hardwareAccel ? 'ON' : 'CPU Fallback'})`;
     this._telemetryLogStore?.record(
       'gpu',
       modeDesc,
       'info',
-      `engine_cfg_${perf.playerEngine}_${nativeGpuEnabled}_${perf.hardwareAccel}_${perf.previewQuality}_${perf.proxyMode}`
+      `engine_cfg_native_${nativeGpuEnabled}_${perf.hardwareAccel}_${perf.previewQuality}_${perf.proxyMode}`
     );
     return perf;
   }
@@ -1357,6 +1284,16 @@ class MotionFlowApp {
       } catch {}
     }
     this._syncThemePaletteUI(palette);
+    const theme = this._getStoredThemeMode() || this.project?.settings?.themeMode || 'dark';
+    const paletteCols = getThemePaletteColors(palette, theme);
+    try {
+      const perf = this._loadGlobalPerfSettings();
+      window.AndroidBridge?.setNativePreviewConfig?.(
+        Boolean(this.isNativeGpuPreviewActive),
+        Boolean(perf.hardwareAccel),
+        paletteCols?.bg || (theme === 'light' ? '#F1F5F9' : '#0B0E14')
+      );
+    } catch {}
     this.panels?.textTplThumbCache?.clear?.();
     this.timelineView?.redrawRulerOnly?.();
     this.timelineView?.render?.(this.project, this.currentFrame, this.selectedLayerId, this.audioEngine, this.mediaMap);
@@ -1422,9 +1359,52 @@ class MotionFlowApp {
         : 'Snap: OFF';
   }
 
+  updateProjectTitleDisplay() {
+    const rawName = String(this.project?.name || 'Untitled Project').trim() || 'Untitled Project';
+    const btnRename = document.getElementById('btnRenameQuick');
+    if (btnRename) {
+      btnRename.title = rawName;
+      btnRename.setAttribute('aria-label', `Project Name: ${rawName}`);
+    }
+    const viewport = document.getElementById('lblProjectName');
+    if (!viewport) return;
+    const isLong = rawName.length > 18;
+    const track = viewport.querySelector('.mf-project-name-track');
+    if (!track) {
+      viewport.textContent = isLong ? rawName.slice(0, 18) : rawName;
+      return;
+    }
+    viewport.classList.toggle('is-marquee', isLong);
+    if (isLong) {
+      const durSec = Math.max(7, Math.min(18, rawName.length * 0.34));
+      viewport.style.setProperty('--mf-marquee-dur', `${durSec.toFixed(1)}s`);
+      if (viewport.dataset.lastMarqueeName !== rawName) {
+        viewport.dataset.lastMarqueeName = rawName;
+        track.innerHTML = '';
+        const spanA = document.createElement('span');
+        spanA.className = 'mf-project-name-text';
+        spanA.textContent = rawName;
+        const spanB = document.createElement('span');
+        spanB.className = 'mf-project-name-text';
+        spanB.setAttribute('aria-hidden', 'true');
+        spanB.textContent = rawName;
+        track.appendChild(spanA);
+        track.appendChild(spanB);
+      }
+    } else {
+      if (viewport.dataset.lastMarqueeName !== rawName || track.children.length !== 1) {
+        viewport.dataset.lastMarqueeName = rawName;
+        track.innerHTML = '';
+        const spanA = document.createElement('span');
+        spanA.className = 'mf-project-name-text';
+        spanA.textContent = rawName;
+        track.appendChild(spanA);
+      }
+    }
+  }
+
   updateAllUI() {
-    const lblName = document.getElementById('lblProjectName');
-    if (lblName) lblName.textContent = this.project.name;
+    this.updateProjectTitleDisplay();
     this.updateSnapButtonState();
     document.getElementById('btnToggleRipple')?.classList.toggle('active', this.project.settings?.rippleMode !== false);
     const trackOn = Boolean(this.trackerState.active);
@@ -1542,14 +1522,26 @@ class MotionFlowApp {
   }
 
   syncPlayMoreActionsUI() {
+    const layers = Array.isArray(this.project?.layers) ? this.project.layers : [];
     const selectedIds = this.getValidSelectedLayerIds();
     const count = selectedIds.length;
+    const selectedLayers = selectedIds
+      .map((id) => layers.find((l) => l.id === id))
+      .filter(Boolean);
     const multiOn = Boolean(this.multiSelectMode);
+
+    if (this.copyStylePickSourceId && !layers.some((l) => l.id === this.copyStylePickSourceId)) {
+      this.copyStylePickSourceId = null;
+    }
+    const copyPickActive = Boolean(this.copyStylePickSourceId);
+    if (this.timelineView) {
+      this.timelineView.copyStylePickSourceId = this.copyStylePickSourceId || null;
+    }
 
     const moreBtn = document.getElementById('btnPlayMoreDropdown');
     const moreBadge = document.getElementById('badgePlayMultiCount');
     if (moreBtn) {
-      moreBtn.classList.toggle('is-multi-active', multiOn || count > 1);
+      moreBtn.classList.toggle('is-multi-active', multiOn || count > 1 || copyPickActive);
     }
     if (moreBadge) {
       const showMoreBadge = multiOn || count > 1;
@@ -1572,35 +1564,84 @@ class MotionFlowApp {
       doneBtn.classList.toggle('d-none', !multiOn);
     }
 
+    const allSameGroup = Boolean(
+      selectedLayers.length >= 2 &&
+      selectedLayers[0].groupId &&
+      selectedLayers.every((l) => l.groupId === selectedLayers[0].groupId)
+    );
+    const singleGrouped = Boolean(selectedLayers.length === 1 && selectedLayers[0].groupId);
+    const isUngroupAction = allSameGroup || singleGrouped;
+    const anyGrouped = selectedLayers.some((l) => Boolean(l.groupId));
+    const activeGroupSize = isUngroupAction && selectedLayers[0]?.groupId
+      ? layers.filter((l) => l.groupId === selectedLayers[0].groupId).length
+      : selectedLayers.length;
+
+    const grpBtn = document.getElementById('btnPlayGroupLayers');
+    const grpIcon = document.getElementById('iconPlayGroupLayers');
+    const grpLbl = document.getElementById('lblPlayGroupLayers');
+    const grpBadge = document.getElementById('badgePlayGroupState');
+    if (grpBtn) {
+      grpBtn.classList.toggle('is-active', isUngroupAction);
+      grpBtn.classList.toggle('opacity-75', !isUngroupAction && count < 2);
+    }
+    if (grpIcon) {
+      grpIcon.className = isUngroupAction
+        ? 'bi bi-diagram-2 text-warning'
+        : count >= 2
+          ? 'bi bi-collection text-info'
+          : 'bi bi-collection text-secondary';
+    }
+    if (grpLbl) {
+      if (isUngroupAction) grpLbl.textContent = 'Lepas Grup';
+      else if (count >= 2) grpLbl.textContent = anyGrouped ? 'Gabung Grup Baru' : 'Grup Item';
+      else grpLbl.textContent = 'Grup (Pilih 2+)';
+    }
+    if (grpBadge) {
+      const showGrpBadge = isUngroupAction || count >= 2;
+      grpBadge.classList.toggle('d-none', !showGrpBadge);
+      if (showGrpBadge) grpBadge.textContent = String(activeGroupSize);
+    }
+
     const floatBar = document.getElementById('multiSelectFloatingBar');
     const floatCount = document.getElementById('lblMultiSelectBarCount');
+    const floatGroupBtn = document.getElementById('btnMultiSelectBarGroup');
     if (floatBar) {
       floatBar.classList.toggle('d-none', !multiOn);
     }
     if (floatCount) {
       floatCount.textContent = `Pilih klip: ${count}`;
     }
+    if (floatGroupBtn) {
+      const showFloatGrp = isUngroupAction || count >= 2;
+      floatGroupBtn.classList.toggle('d-none', !showFloatGrp);
+      const span = floatGroupBtn.querySelector('span');
+      if (span) span.textContent = isUngroupAction ? 'Lepas Grup' : `Grup (${count})`;
+    }
 
-    const typeLabelMap = { text: 'Text', image: 'Gambar', video: 'Video', shape: 'Shape' };
-    const copiedType = this.copiedClipStyle?.sourceType || '';
-    const copiedLabel = typeLabelMap[copiedType] || '';
-    document.querySelectorAll('.mf-copy-style-btn[data-copy-style-type]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.copyStyleType === copiedType);
-    });
-    const lblCopied = document.getElementById('lblCopiedStyleType');
-    if (lblCopied) {
-      lblCopied.textContent = copiedLabel ? `Disalin: ${copiedLabel}` : '';
+    // Copy Style: hidden by default, shown ONLY when >= 1 item is selected on timeline
+    const copySection = document.getElementById('playCopyStyleSection');
+    const copyBtn = document.getElementById('btnPlayCopyStyle');
+    const copyLbl = document.getElementById('lblPlayCopyStyle');
+    if (copySection) {
+      copySection.classList.toggle('d-none', count === 0);
     }
-    const pasteBtn = document.getElementById('btnPlayPasteStyle');
-    const pasteLbl = document.getElementById('lblPlayPasteStyle');
-    if (pasteBtn) {
-      pasteBtn.classList.toggle('d-none', !this.copiedClipStyle);
-      pasteBtn.disabled = count === 0;
+    if (copyBtn) {
+      copyBtn.classList.toggle('is-active', copyPickActive);
+      copyBtn.disabled = count === 0;
     }
-    if (pasteLbl) {
-      pasteLbl.textContent = copiedLabel
-        ? `Paste Style (${copiedLabel})${count > 1 ? ` → ${count}` : ''}`
-        : `Paste Style${count > 1 ? ` → ${count}` : ''}`;
+    if (copyLbl) {
+      copyLbl.textContent = copyPickActive ? 'Copy Style (Pilih Target...)' : 'Copy Style';
+    }
+
+    const pickBanner = document.getElementById('copyStylePickBanner');
+    const pickBannerLbl = document.getElementById('lblCopyStylePickBanner');
+    if (pickBanner) {
+      pickBanner.classList.toggle('d-none', !copyPickActive);
+    }
+    if (pickBannerLbl && copyPickActive) {
+      const srcLayer = layers.find((l) => l.id === this.copyStylePickSourceId);
+      const srcName = srcLayer?.name ? `«${srcLayer.name}»` : 'item terpilih';
+      pickBannerLbl.textContent = `Copy Style ${srcName} · Klik item tujuan`;
     }
 
     const dupBtn = document.getElementById('btnPlayDuplicateClip');
@@ -2221,13 +2262,6 @@ class MotionFlowApp {
       const activeFrame = isTpl ? this._templatePreview.previewFrame : this.currentFrame;
       const isNativePlaying = this.isPlaying && !isTpl;
       this.renderer.isPlaybackActive = isNativePlaying;
-      const perf = this._loadGlobalPerfSettings();
-      if (perf.playerEngine === 'dynamic' || perf.playerEngine === 'alternating') {
-        const resolved = this._resolveEffectiveEngineState(activeProject, activeFrame, perf);
-        if (resolved.useNative !== Boolean(this.isNativeGpuPreviewActive)) {
-          this._syncRuntimePreviewEngineState(resolved.useNative, perf, true);
-        }
-      }
       const isFlat2DPreview = !this.viewport3D?.enabled &&
         !this.renderer.hasAny3DContentAtFrame(activeProject, activeFrame, true);
 
@@ -2774,7 +2808,7 @@ class MotionFlowApp {
         return;
       }
       const nativeFull = Boolean(this.isNativeGpuPreviewActive && this._nativeFullOffload);
-      const maxRenderFps = playQuality === 'low' ? 24 : (nativeFull ? projectFps : (playQuality === 'good' ? 30 : projectFps));
+      const maxRenderFps = (this.isNativeGpuPreviewActive || playQuality !== 'low') ? projectFps : 24;
       const renderIntervalMs = 1000 / Math.min(projectFps, maxRenderFps);
       const elapsed = now - this.lastTickMs;
       // 2.5ms VSync phase tolerance eliminates 60Hz RAF jitter (32.9ms -> 50ms skip)
@@ -3178,8 +3212,8 @@ class MotionFlowApp {
 
   setTextInspectorProp(layer, prop, value, pushHistory = true) {
     if (!layer || layer.type !== 'text' || !prop) return;
-    const COLOR_PROPS = new Set(['color', 'strokeColor', 'gradientColor2', 'strokeGradientColor2']);
-    const BOOL_PROPS = new Set(['italic', 'underline', 'gradientEnabled', 'strokeGradientEnabled', 'outlineEnabled']);
+    const COLOR_PROPS = new Set(['color', 'strokeColor', 'gradientColor2', 'strokeGradientColor2', 'shadowColor', 'glowColor']);
+    const BOOL_PROPS = new Set(['italic', 'underline', 'gradientEnabled', 'strokeGradientEnabled', 'outlineEnabled', 'shadowEnabled', 'glowEnabled']);
     const STRING_PROPS = new Set(['text', 'align', 'textCase', 'fontFamily', 'fontFallback', 'fontWeight']);
     const isColor = COLOR_PROPS.has(prop);
     const isBool = BOOL_PROPS.has(prop);
@@ -3232,6 +3266,41 @@ class MotionFlowApp {
               delete layer.keyframes.strokeWidth;
             }
           }
+        } else if (prop === 'shadowEnabled') {
+          if (nextVal) {
+            if (layer.textProps.shadowOpacity == null) layer.textProps.shadowOpacity = 0.65;
+            if ((Number(layer.textProps.shadowBlur) || 0) <= 0.05 && (Number(layer.textProps.shadowDistance) || 0) <= 0.05) {
+              layer.textProps.shadowBlur = Number(layer.textProps._lastShadowBlur) || 12;
+              layer.textProps.shadowDistance = Number(layer.textProps._lastShadowDistance) || 4;
+              const ang = Number(layer.textProps.shadowAngle ?? 90);
+              const rad = (ang * Math.PI) / 180;
+              layer.textProps.shadowOffsetX = Math.round(Math.cos(rad) * layer.textProps.shadowDistance * 10) / 10;
+              layer.textProps.shadowOffsetY = Math.round(Math.sin(rad) * layer.textProps.shadowDistance * 10) / 10;
+            }
+          } else {
+            if ((Number(layer.textProps.shadowBlur) || 0) > 0) {
+              layer.textProps._lastShadowBlur = Number(layer.textProps.shadowBlur);
+            }
+            if ((Number(layer.textProps.shadowDistance) || 0) > 0) {
+              layer.textProps._lastShadowDistance = Number(layer.textProps.shadowDistance);
+            }
+          }
+        } else if (prop === 'glowEnabled') {
+          if (nextVal) {
+            const restoreG = Math.max(10, Number(layer.textProps.lastGlowIntensity) || 65);
+            if (!layer.textProps.glowColor) {
+              layer.textProps.glowColor = layer.textProps.color || '#A3FF12';
+            }
+            if ((Number(layer.textProps.glowRadius) || 0) <= 0) {
+              layer.textProps.glowRadius = 24;
+            }
+            if ((Number(layer.textProps.glowIntensity) || 0) <= 0.1 && (Number(layer.textProps.textGlow) || 0) <= 0.1) {
+              layer.textProps.glowIntensity = restoreG;
+            }
+          } else {
+            const prevG = Math.max(Number(layer.textProps.glowIntensity) || 0, Number(layer.textProps.textGlow) || 0);
+            if (prevG > 0) layer.textProps.lastGlowIntensity = prevG;
+          }
         }
         return;
       }
@@ -3248,7 +3317,7 @@ class MotionFlowApp {
 
       const keyframeVal = prop === 'fontWeight' ? Number(nextVal) || 700 : nextVal;
       const kfOpts = KeyframeEngine.getTimelineKeyframeFilterOpts(layer);
-      const hasTrack = (layer.keyframes?.[prop] || []).some((k) => !kfOpts?.excludePresetTags?.includes(k.presetTag));
+      const hasTrack = (layer.keyframes?.[prop]?.length || 0) > 0 && (layer.keyframes?.[prop] || []).some((k) => !kfOpts?.excludePresetTags?.includes(k.presetTag));
       const baseVal = TRANSFORM_PROPS.has(prop)
         ? Number(layer.transform[prop] ?? KeyframeEngine.getDefaultPropValue(layer, prop))
         : KeyframeEngine.getDefaultPropValue(layer, prop);
@@ -3270,6 +3339,27 @@ class MotionFlowApp {
         layer.textProps.outlineEnabled = true;
         layer.textProps.lastStrokeWidth = Number(nextVal);
       }
+      if ((prop === 'glowIntensity' || prop === 'textGlow' || prop === 'strokeGlow') && Number(nextVal) > 0.1) {
+        layer.textProps.glowEnabled = true;
+        layer.textProps.lastGlowIntensity = Number(nextVal);
+      }
+      if (prop === 'shadowDistance' || prop === 'shadowAngle') {
+        const dist = prop === 'shadowDistance'
+          ? Math.max(0, Number(nextVal) || 0)
+          : Math.max(0, Number(layer.textProps.shadowDistance ?? Math.hypot(Number(layer.textProps.shadowOffsetX) || 0, Number(layer.textProps.shadowOffsetY) || 0)));
+        const ang = prop === 'shadowAngle'
+          ? Number(nextVal) || 0
+          : Number(layer.textProps.shadowAngle ?? 90);
+        const rad = (ang * Math.PI) / 180;
+        layer.textProps.shadowDistance = dist;
+        layer.textProps.shadowAngle = ang;
+        layer.textProps.shadowOffsetX = Math.round(Math.cos(rad) * dist * 10) / 10;
+        layer.textProps.shadowOffsetY = Math.round(Math.sin(rad) * dist * 10) / 10;
+        if (dist > 0.1) layer.textProps.shadowEnabled = true;
+      }
+      if ((prop === 'shadowBlur' || prop === 'textShadowBlur' || prop === 'strokeShadowBlur') && Number(nextVal) > 0.1) {
+        layer.textProps.shadowEnabled = true;
+      }
       if (prop === 'blur' && layer.fx) {
         layer.fx.blur = nextVal;
       }
@@ -3287,7 +3377,7 @@ class MotionFlowApp {
   toggleTextInspectorPropKeyframe(layer, prop, frame = this.currentFrame) {
     if (!layer || !prop) return null;
     const f = Math.max(0, Math.round(frame));
-    const isColor = prop === 'color' || prop === 'strokeColor' || prop === 'gradientColor2' || prop === 'strokeGradientColor2';
+    const isColor = prop === 'color' || prop === 'strokeColor' || prop === 'gradientColor2' || prop === 'strokeGradientColor2' || prop === 'shadowColor' || prop === 'glowColor';
     let added = false;
     this.mutateProject(() => {
       const existing = KeyframeEngine.getKeyframeAtFrame(layer, prop, f);
@@ -4274,21 +4364,53 @@ class MotionFlowApp {
   }
 
   groupSelectedLayersAction() {
+    const layers = Array.isArray(this.project?.layers) ? this.project.layers : [];
     const checked = [...(this.timelineView?.checkedLayerIds || [])];
-    const selected = [...(this.selectedLayerIds || [])];
+    const selected = this.getValidSelectedLayerIds();
     const ids = checked.length >= 2 ? checked : selected;
-    if (ids.length < 2) {
-      return this.showToast('Select 2+ clips (Marquee or Ctrl+Click) to Group');
-    }
-    this.mutateProject(() => {
-      const grp = TimelineEngine.groupSelectedLayers(this.project, ids);
-      if (grp) {
-        this.selectedLayerId = grp.id;
-        this.selectedLayerIds = new Set([grp.id]);
+    const matched = ids
+      .map((id) => layers.find((l) => l.id === id))
+      .filter(Boolean);
+
+    const allSameGroup = Boolean(
+      matched.length >= 2 &&
+      matched[0].groupId &&
+      matched.every((l) => l.groupId === matched[0].groupId)
+    );
+    const singleGrouped = Boolean(matched.length === 1 && matched[0].groupId);
+
+    if (allSameGroup || singleGrouped) {
+      const targetGroupId = matched[0].groupId;
+      const memberIds = layers.filter((l) => l.groupId === targetGroupId).map((l) => l.id);
+      let ungroupedCount = 0;
+      this.mutateProject(() => {
+        ungroupedCount = TimelineEngine.ungroupTimelineLayers(this.project, memberIds);
+        this.timelineView?.checkedLayerIds?.clear();
+      });
+      if (ungroupedCount > 0) {
+        this.showToast(`Grup dilepas (${ungroupedCount} item)`);
       }
-      this.timelineView.checkedLayerIds.clear();
+      return;
+    }
+
+    if (matched.length < 2) {
+      return this.showToast('Aktifkan "Pilih Beberapa" lalu pilih minimal 2 item untuk digrup');
+    }
+
+    let result = null;
+    this.mutateProject(() => {
+      result = TimelineEngine.groupTimelineLayers(this.project, matched.map((l) => l.id));
+      if (result) {
+        this.multiSelectMode = false;
+        if (this.timelineView) this.timelineView.multiSelectMode = false;
+        this.selectedLayerIds = new Set(result.layerIds);
+        this.selectedLayerId = result.layerIds[0] || this.selectedLayerId;
+      }
+      this.timelineView?.checkedLayerIds?.clear();
     });
-    this.showToast(`Grouped ${ids.length} layers`);
+    if (result) {
+      this.showToast(`${result.count} item digrup — geser salah satu untuk menggeser semua`);
+    }
   }
 
   deleteSelectedLayer() {
@@ -4376,9 +4498,11 @@ class MotionFlowApp {
             : []),
           ...(this.selectedLayerIds.size >= 2
             ? [{ icon: 'bi-collection text-warning', label: 'Group', fn: () => this.groupSelectedLayersAction() }]
-            : layer.type === 'group'
-              ? [{ icon: 'bi-diagram-2 text-warning', label: 'Ungroup', fn: () => { this.mutateProject(() => TimelineEngine.ungroupChildren(this.project, layer.id)); } }]
-              : []),
+            : layer.groupId
+              ? [{ icon: 'bi-diagram-2 text-warning', label: 'Ungroup', fn: () => this.groupSelectedLayersAction() }]
+              : layer.type === 'group'
+                ? [{ icon: 'bi-diagram-2 text-warning', label: 'Ungroup', fn: () => { this.mutateProject(() => TimelineEngine.ungroupChildren(this.project, layer.id)); } }]
+                : []),
           { icon: 'bi-trash', label: 'Delete', danger: true, fn: () => this.deleteSelectedLayer() }
         ];
 
@@ -4625,18 +4749,6 @@ class MotionFlowApp {
       ) {
         if (TimelineEngine.applyAutoRatioFromMedia(this.project, mediaItem.width, mediaItem.height)) {
           ratioMatchedLabel = this.project.settings?.autoMatchedRatioLabel || `${this.project.width}x${this.project.height}`;
-        }
-      }
-      if (
-        (videoLayers.length === 0 || (videoLayers.length === 1 && videoLayers[0].id === layer.id)) &&
-        mediaItem.type === 'video' &&
-        Number(mediaItem.fps) > 0.5 &&
-        this.project.settings?.fpsLockedByUser !== true
-      ) {
-        const fpsRes = TimelineEngine.applyAutoFpsFromVideo(this.project, mediaItem.fps);
-        if (fpsRes.changed) {
-          this.currentFrame = Math.max(0, Math.round(this.currentFrame * (fpsRes.fps / Math.max(1, fpsRes.prevFps))));
-          matchedFpsLabel = `${fpsRes.fps} FPS`;
         }
       }
       layer.colorMatch = null;
@@ -5093,13 +5205,37 @@ class MotionFlowApp {
     await ProjectStorage.saveMediaItem(mediaItem);
     this.mediaItems.unshift(mediaItem);
     this.rebuildMediaMap();
+    try {
+      this.renderer?.getImageElement?.(mediaItem);
+    } catch {}
+    this.mutateProject(() => {
+      const layer = TimelineEngine.createMediaLayer(this.project, mediaItem, this.currentFrame);
+      const cw = this.project.width || 1280;
+      const ch = this.project.height || 720;
+      const targetMax = Math.round(Math.min(cw, ch) * 0.36);
+      layer.width = Math.max(64, Math.min(280, targetMax));
+      layer.height = layer.width;
+      TimelineEngine.addLayer(this.project, layer);
+      this.selectedLayerId = layer.id;
+    });
+    this.renderer?.invalidateNativeStaticScene?.();
+    this.hideOpenSheets();
+    this.showToast(`Added ${sticker.label} sticker`);
+  }
+
+  insertSavedDoodleToTimeline(mediaItem) {
+    if (!mediaItem) return;
+    try {
+      this.renderer?.getImageElement?.(mediaItem);
+    } catch {}
     this.mutateProject(() => {
       const layer = TimelineEngine.createMediaLayer(this.project, mediaItem, this.currentFrame);
       TimelineEngine.addLayer(this.project, layer);
       this.selectedLayerId = layer.id;
     });
+    this.renderer?.invalidateNativeStaticScene?.();
     this.hideOpenSheets();
-    this.showToast(`Added ${sticker.label} sticker`);
+    this.showToast(`Added "${mediaItem.name}" to timeline`);
   }
 
   async insertAnimatedSticker(stickerItem) {
@@ -5110,10 +5246,14 @@ class MotionFlowApp {
       return false;
     }
 
+    const mimeStr = String(res.mediaItem.mimeType || '').toLowerCase();
+    const isAnimFormat = res.mediaItem.isGif !== undefined
+      ? Boolean(res.mediaItem.isGif)
+      : (mimeStr === 'image/gif' || mimeStr === 'image/webp');
     const incoming = {
       ...res.mediaItem,
       type: 'image',
-      isGif: true,
+      isGif: isAnimFormat,
       addedAt: Date.now()
     };
     let mediaItem = (this.mediaItems || []).find((m) => m && m.id === incoming.id);
@@ -5333,6 +5473,163 @@ class MotionFlowApp {
     this.panels.renderAdjustPanel();
     this.renderBottomToolbar();
     this.showToast('Copied Color, Filter, VFX & Mask style');
+  }
+
+  startCopyStylePickMode() {
+    const src = this.getSelectedLayer();
+    if (!src) {
+      return this.showToast('Pilih minimal 1 item di timeline terlebih dahulu');
+    }
+    if (this.multiSelectMode) {
+      this.setMultiSelectMode(false, { silent: true, skipUpdateAll: true });
+    }
+    this.copyStylePickSourceId = src.id;
+    if (this.timelineView) {
+      this.timelineView.copyStylePickSourceId = src.id;
+    }
+    this.syncPlayMoreActionsUI();
+    this.showToast(`Klik item lain di timeline untuk Copy Style dari "${src.name || src.type}"`);
+  }
+
+  cancelCopyStylePickMode(silent = false) {
+    if (!this.copyStylePickSourceId) return;
+    this.copyStylePickSourceId = null;
+    if (this.timelineView) {
+      this.timelineView.copyStylePickSourceId = null;
+    }
+    this.syncPlayMoreActionsUI();
+    if (!silent) {
+      this.showToast('Mode Copy Style dibatalkan');
+    }
+  }
+
+  handlePickCopyStyleTarget(targetLayerId) {
+    const sourceId = this.copyStylePickSourceId;
+    if (!sourceId) return;
+    const layers = Array.isArray(this.project?.layers) ? this.project.layers : [];
+    const src = layers.find((l) => l.id === sourceId);
+    const tgt = layers.find((l) => l.id === targetLayerId);
+    if (!src || !tgt) {
+      this.cancelCopyStylePickMode(true);
+      return;
+    }
+    if (src.id === tgt.id) {
+      this.showToast('Klik item lain di timeline sebagai tujuan Copy Style');
+      return;
+    }
+    this.cancelCopyStylePickMode(true);
+    this.selectLayer(tgt.id, { force: true });
+    this.openCopyStyleDialog(src.id, tgt.id);
+  }
+
+  openCopyStyleDialog(sourceId, targetId) {
+    const layers = Array.isArray(this.project?.layers) ? this.project.layers : [];
+    const src = layers.find((l) => l.id === sourceId);
+    const tgt = layers.find((l) => l.id === targetId);
+    if (!src || !tgt) return;
+
+    const typeLabels = {
+      text: 'Teks',
+      shape: 'Shape',
+      video: 'Video',
+      image: 'Gambar',
+      audio: 'Audio',
+      adjustment: 'Adjustment',
+      environment: 'Environment'
+    };
+    const esc = (s) => this.panels?.esc ? this.panels.esc(s) : String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const srcLbl = document.getElementById('copyStyleSourceLabel');
+    const tgtLbl = document.getElementById('copyStyleTargetLabel');
+    if (srcLbl) srcLbl.textContent = `${typeLabels[src.type] || src.type} · ${src.name || 'Item'}`;
+    if (tgtLbl) tgtLbl.textContent = `${typeLabels[tgt.type] || tgt.type} · ${tgt.name || 'Item'}`;
+
+    const groups = TimelineEngine.getCopyStyleGroups(src, tgt);
+    const listEl = document.getElementById('copyStyleGroupsList');
+    const selectAllChk = document.getElementById('chkCopyStyleSelectAll');
+    const countLbl = document.getElementById('lblCopyStyleCheckedCount');
+    const applyBtn = document.getElementById('btnApplyCopyStyle');
+
+    this._copyStyleModalContext = { sourceId: src.id, targetId: tgt.id };
+
+    const syncCheckSummary = () => {
+      if (!listEl) return;
+      const chks = [...listEl.querySelectorAll('.mf-copystyle-group-chk')];
+      const checkedCount = chks.filter((c) => c.checked).length;
+      if (countLbl) countLbl.textContent = `${checkedCount} / ${chks.length}`;
+      if (applyBtn) applyBtn.disabled = checkedCount === 0;
+      if (selectAllChk) {
+        selectAllChk.disabled = chks.length === 0;
+        selectAllChk.checked = chks.length > 0 && checkedCount === chks.length;
+        selectAllChk.indeterminate = checkedCount > 0 && checkedCount < chks.length;
+      }
+      chks.forEach((c) => {
+        c.closest('.mf-copystyle-group-row')?.classList.toggle('is-checked', c.checked);
+      });
+    };
+
+    if (listEl) {
+      if (groups.length === 0) {
+        listEl.innerHTML = `<div class="small text-secondary text-center py-3">Tipe <b>${esc(typeLabels[src.type] || src.type)}</b> ke <b>${esc(typeLabels[tgt.type] || tgt.type)}</b> tidak memiliki grup style yang kompatibel.</div>`;
+      } else {
+        listEl.innerHTML = groups.map((g) => `
+          <label class="mf-copystyle-group-row ${g.defaultChecked ? 'is-checked' : ''}">
+            <input class="form-check-input mf-copystyle-group-chk" type="checkbox" value="${esc(g.id)}" ${g.defaultChecked ? 'checked' : ''} />
+            <div class="min-w-0 flex-grow-1">
+              <div class="mf-copystyle-group-title"><i class="bi ${esc(g.icon)} text-info"></i><span>${esc(g.title)}</span></div>
+              <div class="mf-copystyle-group-desc">${esc(g.desc)}</div>
+            </div>
+          </label>
+        `).join('');
+        listEl.querySelectorAll('.mf-copystyle-group-chk').forEach((chk) => {
+          chk.onchange = () => syncCheckSummary();
+        });
+      }
+    }
+
+    if (selectAllChk) {
+      selectAllChk.onchange = () => {
+        const next = Boolean(selectAllChk.checked);
+        listEl?.querySelectorAll('.mf-copystyle-group-chk').forEach((chk) => {
+          chk.checked = next;
+        });
+        syncCheckSummary();
+      };
+    }
+
+    syncCheckSummary();
+    const modalEl = document.getElementById('modalCopyStyle');
+    if (modalEl) {
+      bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    }
+  }
+
+  applyCopyStyleFromModal() {
+    const ctx = this._copyStyleModalContext;
+    if (!ctx) return;
+    const layers = Array.isArray(this.project?.layers) ? this.project.layers : [];
+    const src = layers.find((l) => l.id === ctx.sourceId);
+    const tgt = layers.find((l) => l.id === ctx.targetId);
+    if (!src || !tgt) {
+      bootstrap.Modal.getInstance(document.getElementById('modalCopyStyle'))?.hide();
+      return;
+    }
+    const listEl = document.getElementById('copyStyleGroupsList');
+    const selectedGroups = listEl
+      ? [...listEl.querySelectorAll('.mf-copystyle-group-chk:checked')].map((c) => c.value)
+      : [];
+    if (selectedGroups.length === 0) {
+      return this.showToast('Centang minimal 1 grup style untuk diterapkan');
+    }
+    let applied = [];
+    this.mutateProject(() => {
+      applied = TimelineEngine.applyCopyStyleGroups(src, tgt, selectedGroups);
+    });
+    if (tgt.type === 'text' && tgt.textProps?.fontFamily) {
+      this.preloadUsedProjectFonts?.();
+    }
+    bootstrap.Modal.getInstance(document.getElementById('modalCopyStyle'))?.hide();
+    this._copyStyleModalContext = null;
+    this.showToast(`Copy Style (${applied.length} grup) diterapkan ke "${tgt.name || tgt.type}"`);
   }
 
   copyStyleByType(styleType) {
@@ -6942,7 +7239,6 @@ class MotionFlowApp {
       this.panels.renderMediaLibrary(this.mediaItems, { force: true });
       const existingBeforeImport = [...this.project.layers];
       const shouldAutoMatchRatio = TimelineEngine.shouldAutoMatchFirstMedia(this.project, existingBeforeImport);
-      const shouldAutoMatchFps = TimelineEngine.shouldAutoMatchFirstVideoFps(this.project, existingBeforeImport);
       const createdLayers = [];
       let cursor = intent === 'main_append'
         ? TimelineEngine.getMainTrackEndFrame(this.project)
@@ -6958,18 +7254,6 @@ class MotionFlowApp {
           if (firstVis) {
             TimelineEngine.applyAutoRatioFromMedia(this.project, firstVis.width, firstVis.height);
             matchedRatioLabel = this.project.settings?.autoMatchedRatioLabel || `${this.project.width}x${this.project.height}`;
-          }
-        }
-        if (shouldAutoMatchFps && (intent === 'main_append' || intent === 'overlay_at_playhead')) {
-          const firstVid = imported.find((m) => m?.type === 'video' && Number(m.fps) > 0.5);
-          if (firstVid) {
-            const fpsRes = TimelineEngine.applyAutoFpsFromVideo(this.project, firstVid.fps);
-            if (fpsRes.changed) {
-              const ratio = fpsRes.fps / Math.max(1, fpsRes.prevFps);
-              cursor = Math.max(0, Math.round(cursor * ratio));
-              this.currentFrame = Math.max(0, Math.round(this.currentFrame * ratio));
-              matchedFpsLabel = `${fpsRes.fps} FPS`;
-            }
           }
         }
         for (const item of imported) {
@@ -7052,7 +7336,6 @@ class MotionFlowApp {
     }
     const existingBefore = [...this.project.layers];
     const shouldAutoMatchRatio = TimelineEngine.shouldAutoMatchFirstMedia(this.project, existingBefore);
-    const shouldAutoMatchFps = TimelineEngine.shouldAutoMatchFirstVideoFps(this.project, existingBefore);
     const asOverlay = Boolean(opts.asOverlay || this.mediaPickerContext === 'overlay');
     this.mediaPickerContext = null;
 
@@ -7068,13 +7351,6 @@ class MotionFlowApp {
       ) {
         TimelineEngine.applyAutoRatioFromMedia(this.project, mediaItem.width, mediaItem.height);
         matchedRatioLabel = this.project.settings?.autoMatchedRatioLabel || `${this.project.width}x${this.project.height}`;
-      }
-      if (shouldAutoMatchFps && mediaItem.type === 'video' && Number(mediaItem.fps) > 0.5) {
-        const fpsRes = TimelineEngine.applyAutoFpsFromVideo(this.project, mediaItem.fps);
-        if (fpsRes.changed) {
-          this.currentFrame = Math.max(0, Math.round(this.currentFrame * (fpsRes.fps / Math.max(1, fpsRes.prevFps))));
-          matchedFpsLabel = `${fpsRes.fps} FPS`;
-        }
       }
       if (mediaItem.type === 'audio' || asOverlay) {
         createdLayer = TimelineEngine.createMediaLayer(this.project, mediaItem, this.currentFrame, {
@@ -9463,7 +9739,6 @@ class MotionFlowApp {
               await this._yieldUiFrame();
               const existingBeforeImport = [...this.project.layers];
               const shouldAutoMatchRatio = TimelineEngine.shouldAutoMatchFirstMedia(this.project, existingBeforeImport);
-              const shouldAutoMatchFps = TimelineEngine.shouldAutoMatchFirstVideoFps(this.project, existingBeforeImport);
               const createdLayers = [];
               let cursor = intent === 'main_append'
                 ? TimelineEngine.getMainTrackEndFrame(this.project)
@@ -9480,19 +9755,6 @@ class MotionFlowApp {
                   if (firstVis) {
                     TimelineEngine.applyAutoRatioFromMedia(this.project, firstVis.width, firstVis.height);
                     matchedRatioLabel = this.project.settings?.autoMatchedRatioLabel || `${this.project.width}x${this.project.height}`;
-                  }
-                }
-                // Automatically match timeline FPS to the first imported video placed on timeline
-                if (shouldAutoMatchFps && (intent === 'main_append' || intent === 'overlay_at_playhead')) {
-                  const firstVid = imported.find((m) => m?.type === 'video' && Number(m.fps) > 0.5);
-                  if (firstVid) {
-                    const fpsRes = TimelineEngine.applyAutoFpsFromVideo(this.project, firstVid.fps);
-                    if (fpsRes.changed) {
-                      const ratio = fpsRes.fps / Math.max(1, fpsRes.prevFps);
-                      cursor = Math.max(0, Math.round(cursor * ratio));
-                      this.currentFrame = Math.max(0, Math.round(this.currentFrame * ratio));
-                      matchedFpsLabel = `${fpsRes.fps} FPS`;
-                    }
                   }
                 }
                 for (const item of imported) {
@@ -9903,15 +10165,9 @@ class MotionFlowApp {
       ? `${nativeData.deviceModel} (API ${nativeData.sdkInt || '?'})`
       : `${navigator.platform || 'Web Browser'}`;
     const proxyBadge = proxyActive ? ' · PROXY' : '';
-    const perfCfg = this._loadGlobalPerfSettings();
-    const modeTag = perfCfg.playerEngine === 'dynamic'
-      ? 'Dinamis: '
-      : perfCfg.playerEngine === 'alternating'
-        ? 'Gantian: '
-        : '';
     const engineSummary = usingNativeGpu
-      ? `${modeTag}Native GPU ${gpuIsIdle ? 'Idle' : 'Active'}${proxyBadge} · ${uploadedTextures} tex · Shader ${shadersCompiled}/2`
-      : `${modeTag}WebView Renderer${proxyBadge} · ${this.renderer?.glPreview ? 'WebGL2/1 Active' : 'Canvas2D'} · Target ${targetFps} FPS`;
+      ? `Native GPU ${gpuIsIdle ? 'Idle' : 'Active'}${proxyBadge} · ${uploadedTextures} tex · Shader ${shadersCompiled}/2`
+      : `Native GPU GLES${proxyBadge} · Menunggu Surface · Master ${targetFps} FPS`;
 
     const audio = this.audioEngine?.getDiagnostics
       ? this.audioEngine.getDiagnostics(Boolean(this.isPlaying))
@@ -10880,15 +11136,15 @@ class MotionFlowApp {
       this._syncPerfModeCardsUI(perf.playerEngine);
       const lblStatus = document.getElementById('lblSettingEngineStatus');
       if (lblStatus) {
-        let statusText = 'WebView HTML5 + WebGL Mode';
+        let statusText = 'Native GPU GLES Pipeline Active';
         try {
           if (window.AndroidBridge?.getNativePlayerCapabilities) {
             const cap = JSON.parse(window.AndroidBridge.getNativePlayerCapabilities() || '{}');
             if (cap.hardwareCodecAvailable) {
               const gpuLabel = cap.gpuRenderer ? `${cap.gpuRenderer} · ` : '';
-              statusText = `GPU Ready (Zero-WebGL · ${gpuLabel}${cap.hwVideoDecoders || 1} HW codec)`;
+              statusText = `GPU Ready (GLES · ${gpuLabel}${cap.hwVideoDecoders || 1} HW codec)`;
             } else {
-              statusText = 'Fallback Codec · Pilih WebView atau Native';
+              statusText = `Native GLES (SW Fallback · ${cap.swVideoDecoders || 1} codec)`;
             }
           }
         } catch {}
@@ -10940,10 +11196,7 @@ class MotionFlowApp {
       const themeMode = document.getElementById('selProjectTheme')?.value === 'light' ? 'light' : 'dark';
       const themePalette = normalizeThemePalette(document.getElementById('selProjectThemePalette')?.value, DEFAULT_THEME_PALETTE);
       const prevPerf = this._loadGlobalPerfSettings();
-      const rawEngine = document.getElementById('selSettingPlayerEngine')?.value;
-      const nextEngine = ['native_gpu', 'webview', 'dynamic', 'alternating'].includes(rawEngine)
-        ? rawEngine
-        : 'native_gpu';
+      const nextEngine = 'native_gpu';
       const nextGpu = document.getElementById('chkSettingGpuAccel')?.checked !== false;
       const nextProxyRaw = document.getElementById('selSettingProxyMode')?.value;
       const nextProxyMode = (nextProxyRaw === 'half' || nextProxyRaw === 'full') ? nextProxyRaw : 'auto';
@@ -10956,8 +11209,6 @@ class MotionFlowApp {
         prevPerf.previewQuality !== nextQuality ||
         prevPerf.proxyMode !== nextProxyMode;
       const paletteChanged = pendingPaletteBeforeSettings !== null && pendingPaletteBeforeSettings !== themePalette;
-      this._dynLastSwitchMs = 0;
-      this._alternatingLastSwitchMs = 0;
       this._saveGlobalPerfSettings({ playerEngine: nextEngine, hardwareAccel: nextGpu, proxyMode: nextProxyMode, previewQuality: nextQuality });
       pendingThemeBeforeSettings = null;
       pendingPaletteBeforeSettings = null;
@@ -11011,13 +11262,7 @@ class MotionFlowApp {
       }
       if (engineChanged) {
         const qLbl = nextQuality === 'original' ? 'Asli' : nextQuality === 'low' ? 'Rendah' : 'Bagus';
-        const eLbl = nextEngine === 'dynamic'
-          ? 'Dinamis Hybrid (Native + WebGL)'
-          : nextEngine === 'alternating'
-            ? 'Gantian (Native ⇄ WebGL)'
-            : nextEngine === 'native_gpu'
-              ? (nextGpu ? 'Native GPU' : 'Native CPU')
-              : 'WebView WebGL';
+        const eLbl = nextGpu ? 'Native GPU GLES' : 'Native GLES CPU Fallback';
         this.showToast(`Preview: ${qLbl} · ${eLbl}`);
       } else if (paletteChanged) {
         this.showToast(`Warna tema: ${getThemePaletteEntry(themePalette).label}`);
@@ -11224,11 +11469,15 @@ class MotionFlowApp {
         if (ddMenu?.classList.contains('show')) {
           setPlayActionsOpen(false);
         }
+        if (this.copyStylePickSourceId) {
+          this.cancelCopyStylePickMode();
+        }
       });
     }
     document.getElementById('btnPlayMultiSelect')?.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (this.copyStylePickSourceId) this.cancelCopyStylePickMode(true);
       if (!this.multiSelectMode) {
         this.setMultiSelectMode(true);
         setPlayActionsOpen(false);
@@ -11247,18 +11496,32 @@ class MotionFlowApp {
       e.stopPropagation();
       this.setMultiSelectMode(false);
     });
-    document.querySelectorAll('.mf-copy-style-btn[data-copy-style-type]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.copyStyleByType(btn.dataset.copyStyleType);
-      });
-    });
-    document.getElementById('btnPlayPasteStyle')?.addEventListener('click', (e) => {
+    document.getElementById('btnPlayGroupLayers')?.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      this.pasteStyleToSelected();
+      this.groupSelectedLayersAction();
       setPlayActionsOpen(false);
+    });
+    document.getElementById('btnMultiSelectBarGroup')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.groupSelectedLayersAction();
+    });
+    document.getElementById('btnPlayCopyStyle')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setPlayActionsOpen(false);
+      this.startCopyStylePickMode();
+    });
+    document.getElementById('btnCopyStylePickCancel')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.cancelCopyStylePickMode();
+    });
+    document.getElementById('btnApplyCopyStyle')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.applyCopyStyleFromModal();
     });
     document.getElementById('btnPlayDuplicateClip')?.addEventListener('click', (e) => {
       e.preventDefault();
@@ -12023,6 +12286,9 @@ class MotionFlowApp {
           await ProjectStorage.saveMediaItem(mediaItem);
           this.mediaItems.unshift(mediaItem);
           this.rebuildMediaMap();
+          try {
+            this.renderer?.getImageElement?.(mediaItem);
+          } catch {}
           this.panels.renderMediaLibrary(this.mediaItems);
           if (isCutout) {
             const target = this.project.layers.find((l) => l.id === this._cutoutTargetLayerId);
@@ -12040,6 +12306,8 @@ class MotionFlowApp {
             });
             this.showToast('Added Doodle layer to timeline');
           }
+          this.renderer?.invalidateNativeStaticScene?.();
+          this.panels?.renderStickersPanel?.();
           report(100, 'Selesai');
           bootstrap.Modal.getInstance(document.getElementById('modalDraw'))?.hide();
         }, 'Memproses kanvas...');

@@ -1,6 +1,13 @@
-import { applyEasing, lerp, lerpColorHex, normalizeHexColor, uid } from '../utils/math.js';
+import { applyEasing, lerp, lerpColorHex, normalizeHexColor, parseColorHexAndAlpha, hexToRgbaCss, uid } from '../utils/math.js';
 
-export const COLOR_KEYFRAME_PROPS = new Set(['color', 'strokeColor', 'gradientColor2', 'strokeGradientColor2']);
+export const COLOR_KEYFRAME_PROPS = new Set([
+  'color',
+  'strokeColor',
+  'gradientColor2',
+  'strokeGradientColor2',
+  'shadowColor',
+  'glowColor'
+]);
 
 export function isColorKeyframeProp(prop) {
   return COLOR_KEYFRAME_PROPS.has(prop);
@@ -25,14 +32,22 @@ export const ANIMATABLE_PROPS = [
   { key: 'volume', label: 'Audio Volume', step: 0.05 },
   { key: 'intensity', label: 'Effect / Filter Intensity', step: 0.05 },
   { key: 'color', label: 'Fill Color', isColor: true },
+  { key: 'gradientColor2', label: 'Fill Gradient 2', isColor: true },
   { key: 'strokeColor', label: 'Outline Color', isColor: true },
+  { key: 'strokeGradientColor2', label: 'Outline Gradient 2', isColor: true },
+  { key: 'shadowColor', label: 'Shadow Color', isColor: true },
+  { key: 'glowColor', label: 'Glow Color', isColor: true },
   { key: 'textFillOpacity', label: 'Text Fill Opacity', step: 0.05 },
   { key: 'strokeOpacity', label: 'Outline Opacity', step: 0.05 },
   { key: 'strokeWidth', label: 'Stroke Width', step: 0.5 },
+  { key: 'shadowOpacity', label: 'Shadow Opacity', step: 0.05 },
   { key: 'shadowBlur', label: 'Shadow Blur', step: 0.5 },
+  { key: 'shadowDistance', label: 'Shadow Distance', step: 0.5 },
+  { key: 'shadowAngle', label: 'Shadow Angle (°)', step: 5 },
   { key: 'textShadowBlur', label: 'Text Shadow Blur', step: 0.5 },
   { key: 'strokeShadowBlur', label: 'Outline Shadow Blur', step: 0.5 },
   { key: 'glowIntensity', label: 'Glow Intensity', step: 1 },
+  { key: 'glowRadius', label: 'Glow Radius', step: 1 },
   { key: 'textGlow', label: 'Text Glow', step: 1 },
   { key: 'strokeGlow', label: 'Outline Glow', step: 1 },
   { key: 'blur', label: 'Blur', step: 0.2 },
@@ -270,13 +285,34 @@ export const KeyframeEngine = {
       if (layer.type === 'shape') return normalizeHexColor(layer.shapeProps?.strokeColor || '#a3ff12', '#a3ff12');
       return '#a3ff12';
     }
+    if (prop === 'gradientColor2') return normalizeHexColor(tp.gradientColor2 || '#a3ff12', '#a3ff12');
+    if (prop === 'strokeGradientColor2') return normalizeHexColor(tp.strokeGradientColor2 || '#7c4dff', '#7c4dff');
+    if (prop === 'shadowColor') return parseColorHexAndAlpha(tp.shadowColor, '#000000', 0.65).hex;
+    if (prop === 'glowColor') return normalizeHexColor(tp.glowColor || tp.color || '#a3ff12', '#a3ff12');
     if (prop === 'textFillOpacity') return tp.textFillOpacity ?? 1;
     if (prop === 'strokeOpacity') return tp.strokeOpacity ?? 1;
     if (prop === 'strokeWidth') return tp.strokeWidth ?? 0;
+    if (prop === 'shadowOpacity') {
+      return tp.shadowOpacity ?? parseColorHexAndAlpha(tp.shadowColor, '#000000', 0.65).alpha;
+    }
     if (prop === 'shadowBlur') return tp.shadowBlur ?? 0;
+    if (prop === 'shadowDistance') {
+      if (tp.shadowDistance !== undefined) return Number(tp.shadowDistance) || 0;
+      const sx = Number(tp.shadowOffsetX) || 0;
+      const sy = Number(tp.shadowOffsetY) || 0;
+      return Math.round(Math.hypot(sx, sy) * 10) / 10;
+    }
+    if (prop === 'shadowAngle') {
+      if (tp.shadowAngle !== undefined) return Number(tp.shadowAngle) || 0;
+      const sx = Number(tp.shadowOffsetX) || 0;
+      const sy = Number(tp.shadowOffsetY ?? 4);
+      if (Math.abs(sx) < 0.01 && Math.abs(sy) < 0.01) return 90;
+      return Math.round((Math.atan2(sy, sx) * 180) / Math.PI);
+    }
     if (prop === 'textShadowBlur') return tp.textShadowBlur ?? tp.shadowBlur ?? 0;
     if (prop === 'strokeShadowBlur') return tp.strokeShadowBlur ?? tp.shadowBlur ?? 0;
     if (prop === 'glowIntensity') return tp.glowIntensity ?? 0;
+    if (prop === 'glowRadius') return tp.glowRadius ?? 24;
     if (prop === 'textGlow') return tp.textGlow ?? 0;
     if (prop === 'strokeGlow') return tp.strokeGlow ?? 0;
     if (prop === 'blur') return tp.blur ?? layer.fx?.blur ?? 0;
@@ -334,7 +370,7 @@ export const KeyframeEngine = {
         label: 'Appearance',
         icon: 'bi-droplet-half',
         color: '#a3ff12',
-        props: ['textFillOpacity', 'strokeOpacity', 'strokeColor', 'strokeWidth', 'shadowBlur', 'textShadowBlur', 'strokeShadowBlur', 'glowIntensity', 'textGlow', 'strokeGlow', 'blur', 'textBlur', 'strokeBlur'],
+        props: ['textFillOpacity', 'strokeOpacity', 'color', 'gradientColor2', 'strokeColor', 'strokeGradientColor2', 'strokeWidth', 'shadowColor', 'shadowOpacity', 'shadowBlur', 'shadowDistance', 'shadowAngle', 'textShadowBlur', 'strokeShadowBlur', 'glowColor', 'glowIntensity', 'glowRadius', 'textGlow', 'strokeGlow', 'blur', 'textBlur', 'strokeBlur'],
         defaultProps: ['strokeWidth', 'shadowBlur', 'glowIntensity'],
         primaryProp: 'strokeWidth'
       };
@@ -868,8 +904,41 @@ export const KeyframeEngine = {
     const val = (prop, fb) => this.getValueAtFrame(layer, prop, f, fb);
     const hasKf = (prop) => (layer?.keyframes?.[prop]?.length || 0) > 0;
     const baseBlur = val('blur', tp.blur ?? layer?.fx?.blur ?? 0);
-    const baseShadow = val('shadowBlur', tp.shadowBlur ?? 0);
-    const baseGlow = val('glowIntensity', tp.glowIntensity ?? 0);
+    const parsedLegacyShadow = parseColorHexAndAlpha(tp.shadowColor, '#000000', 0.65);
+    const baseShadowColor = this.getColorAtFrame(layer, f, parsedLegacyShadow.hex, 'shadowColor');
+    const baseShadowOpacity = Math.max(0, Math.min(1, val('shadowOpacity', tp.shadowOpacity ?? parsedLegacyShadow.alpha)));
+    const baseShadowBlur = Math.max(0, val('shadowBlur', tp.shadowBlur ?? 0));
+    const defaultDist = tp.shadowDistance !== undefined
+      ? Number(tp.shadowDistance) || 0
+      : Math.hypot(Number(tp.shadowOffsetX) || 0, Number(tp.shadowOffsetY) || 0);
+    const defaultAngle = tp.shadowAngle !== undefined
+      ? Number(tp.shadowAngle) || 0
+      : ((Math.abs(Number(tp.shadowOffsetX) || 0) < 0.01 && Math.abs(Number(tp.shadowOffsetY ?? 4)) < 0.01)
+          ? 90
+          : (Math.atan2(Number(tp.shadowOffsetY ?? 4), Number(tp.shadowOffsetX) || 0) * 180) / Math.PI);
+    const baseShadowDist = Math.max(0, val('shadowDistance', defaultDist));
+    const baseShadowAngle = val('shadowAngle', defaultAngle);
+    const shRad = (baseShadowAngle * Math.PI) / 180;
+    const usePolarShadow = tp.shadowDistance !== undefined || tp.shadowAngle !== undefined || hasKf('shadowDistance') || hasKf('shadowAngle');
+    const resolvedShOffX = usePolarShadow
+      ? Math.round(Math.cos(shRad) * baseShadowDist * 100) / 100
+      : Number(tp.shadowOffsetX) || 0;
+    const resolvedShOffY = usePolarShadow
+      ? Math.round(Math.sin(shRad) * baseShadowDist * 100) / 100
+      : Number(tp.shadowOffsetY ?? 0);
+    const shadowActive = tp.shadowEnabled !== undefined
+      ? Boolean(tp.shadowEnabled)
+      : (baseShadowBlur > 0.05 || baseShadowDist > 0.05 || Math.abs(resolvedShOffX) > 0.05 || Math.abs(resolvedShOffY) > 0.05);
+
+    const baseGlow = Math.max(0, val('glowIntensity', tp.glowIntensity ?? 0));
+    const baseTextGlow = Math.max(0, hasKf('textGlow') || (tp.textGlow || 0) > 0 ? Math.max(baseGlow, val('textGlow', tp.textGlow ?? 0)) : baseGlow);
+    const baseStrokeGlow = Math.max(0, hasKf('strokeGlow') || (tp.strokeGlow || 0) > 0 ? Math.max(baseGlow, val('strokeGlow', tp.strokeGlow ?? 0)) : baseGlow);
+    const glowActive = tp.glowEnabled !== undefined
+      ? Boolean(tp.glowEnabled)
+      : (baseGlow > 0.1 || baseTextGlow > 0.1 || baseStrokeGlow > 0.1);
+    const resolvedGlowColor = this.getColorAtFrame(layer, f, tp.glowColor || tp.color || '#A3FF12', 'glowColor');
+    const resolvedGlowRadius = Math.max(2, val('glowRadius', tp.glowRadius ?? 24));
+
     const baseFxGlow = val('fxGlow', tp.fxGlow ?? 0);
     const baseMb = val('motionBlur', this.getDefaultPropValue(layer, 'motionBlur'));
     const baseRgb = val('fxRgbSplit', tp.fxRgbSplit ?? 0);
@@ -880,24 +949,38 @@ export const KeyframeEngine = {
     const outlineActive = hasKf('strokeWidth')
       ? resolvedStrokeW > 0.05
       : (tp.outlineEnabled !== undefined ? Boolean(tp.outlineEnabled) : resolvedStrokeW > 0);
+    const resolvedColor = this.getColorAtFrame(layer, f, tp.color || '#FFFFFF', 'color');
     return {
       // Appearance
       textFillOpacity: Math.max(0, Math.min(1, val('textFillOpacity', tp.textFillOpacity ?? 1))),
       strokeOpacity: Math.max(0, Math.min(1, val('strokeOpacity', tp.strokeOpacity ?? 1))),
-      color: this.getColorAtFrame(layer, f, tp.color || '#FFFFFF', 'color'),
+      color: resolvedColor,
       gradientEnabled: Boolean(tp.gradientEnabled),
       gradientColor2: this.getColorAtFrame(layer, f, tp.gradientColor2 || '#A3FF12', 'gradientColor2'),
+      gradientAngle: Number(tp.gradientAngle ?? 135),
       outlineEnabled: outlineActive,
       strokeColor: this.getColorAtFrame(layer, f, tp.strokeColor || '#A3FF12', 'strokeColor'),
       strokeGradientEnabled: Boolean(tp.strokeGradientEnabled),
       strokeGradientColor2: this.getColorAtFrame(layer, f, tp.strokeGradientColor2 || '#7C4DFF', 'strokeGradientColor2'),
+      strokeGradientAngle: Number(tp.strokeGradientAngle ?? 135),
       strokeWidth: outlineActive ? resolvedStrokeW : 0,
-      shadowBlur: Math.max(0, baseShadow),
-      textShadowBlur: Math.max(0, hasKf('textShadowBlur') || tp.textShadowBlur != null ? val('textShadowBlur', tp.textShadowBlur ?? baseShadow) : baseShadow),
-      strokeShadowBlur: Math.max(0, hasKf('strokeShadowBlur') || tp.strokeShadowBlur != null ? val('strokeShadowBlur', tp.strokeShadowBlur ?? baseShadow) : baseShadow),
-      glowIntensity: Math.max(0, baseGlow),
-      textGlow: Math.max(0, hasKf('textGlow') || (tp.textGlow || 0) > 0 ? Math.max(baseGlow, val('textGlow', tp.textGlow ?? 0)) : baseGlow),
-      strokeGlow: Math.max(0, hasKf('strokeGlow') || (tp.strokeGlow || 0) > 0 ? Math.max(baseGlow, val('strokeGlow', tp.strokeGlow ?? 0)) : baseGlow),
+      shadowEnabled: shadowActive,
+      shadowColor: baseShadowColor,
+      shadowOpacity: baseShadowOpacity,
+      shadowColorRgba: hexToRgbaCss(baseShadowColor, baseShadowOpacity),
+      shadowBlur: shadowActive ? baseShadowBlur : 0,
+      shadowDistance: shadowActive ? baseShadowDist : 0,
+      shadowAngle: baseShadowAngle,
+      shadowOffsetX: shadowActive ? resolvedShOffX : 0,
+      shadowOffsetY: shadowActive ? resolvedShOffY : 0,
+      textShadowBlur: shadowActive ? Math.max(0, hasKf('textShadowBlur') || tp.textShadowBlur != null ? val('textShadowBlur', tp.textShadowBlur ?? baseShadowBlur) : baseShadowBlur) : 0,
+      strokeShadowBlur: shadowActive ? Math.max(0, hasKf('strokeShadowBlur') || tp.strokeShadowBlur != null ? val('strokeShadowBlur', tp.strokeShadowBlur ?? baseShadowBlur) : baseShadowBlur) : 0,
+      glowEnabled: glowActive,
+      glowColor: resolvedGlowColor,
+      glowRadius: resolvedGlowRadius,
+      glowIntensity: glowActive ? baseGlow : 0,
+      textGlow: glowActive ? baseTextGlow : 0,
+      strokeGlow: glowActive ? baseStrokeGlow : 0,
       blur: Math.max(0, baseBlur),
       textBlur: Math.max(0, (hasKf('textBlur') || (tp.textBlur || 0) > 0) ? Math.max(baseBlur, val('textBlur', tp.textBlur ?? 0)) : baseBlur),
       strokeBlur: Math.max(0, (hasKf('strokeBlur') || (tp.strokeBlur || 0) > 0) ? Math.max(baseBlur, val('strokeBlur', tp.strokeBlur ?? 0)) : baseBlur),

@@ -27,7 +27,7 @@ export const DEFAULT_SETTINGS = {
     accentColor: DEFAULT_THEME_PALETTE
   },
   performance: {
-    playerEngine: 'native_gpu', // 'native_gpu' | 'webview'
+    playerEngine: 'native_gpu',
     hardwareAccel: true,
     previewQuality: 'good', // 'original' | 'good' | 'low'
     proxyMode: 'auto',
@@ -121,6 +121,8 @@ export class CoreEngine {
   constructor() {
     this.listeners = new Map();
     this.settings = this._loadJson(SETTINGS_KEY, DEFAULT_SETTINGS);
+    if (!this.settings.performance) this.settings.performance = cloneValue(DEFAULT_SETTINGS.performance);
+    this.settings.performance.playerEngine = 'native_gpu';
     this.profile = this._loadJson(PROFILE_KEY, DEFAULT_PROFILE);
     this.notifications = this._loadJson(NOTIFS_KEY, DEFAULT_NOTIFICATIONS);
     this.downloads = this._loadJson(DOWNLOADS_KEY, DEFAULT_DOWNLOADS);

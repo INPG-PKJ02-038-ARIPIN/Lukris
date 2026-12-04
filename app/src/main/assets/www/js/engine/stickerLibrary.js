@@ -233,7 +233,7 @@ export class StickerLibraryController {
           q: cleanQ || 'sticker',
           extension: 'gif',
           page: String(page),
-          page_size: '24'
+          page_size: '20'
         });
         const resp = await fetch(`https://api.openverse.org/v1/images/?${qs.toString()}`);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -250,7 +250,7 @@ export class StickerLibraryController {
             license: String(r.license || 'CC0').toUpperCase(),
             url: String(r.url),
             gifUrl: String(r.url),
-            thumbnail: String(r.thumbnail || r.url),
+            thumbnail: String(r.thumbnail || `https://api.openverse.org/v1/images/${encodeURIComponent(String(r.id))}/thumb/`),
             width: Number(r.width) || 512,
             height: Number(r.height) || 512
           }));
@@ -327,6 +327,7 @@ export class StickerLibraryController {
           const blob = await resp.blob();
           const blobUrl = URL.createObjectURL(blob);
           const mimeType = blob.type || (String(u).toLowerCase().includes('.gif') ? 'image/gif' : 'image/webp');
+          const isAnimMime = mimeType === 'image/gif' || mimeType === 'image/webp';
           return {
             ok: true,
             mediaItem: {
@@ -340,8 +341,8 @@ export class StickerLibraryController {
               height: Number(item.height) || 512,
               durationMs: 3000,
               sizeBytes: blob.size || 0,
-              isGif: true,
-              isAnimatedSticker: true,
+              isGif: isAnimMime,
+              isAnimatedSticker: isAnimMime,
               stickerSource: item.source || 'noto',
               origin: `sticker_${item.source || 'noto'}`
             }

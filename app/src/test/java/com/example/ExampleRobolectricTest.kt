@@ -71,6 +71,41 @@ class ExampleRobolectricTest {
     assertTrue(caps.getInt("maxHeight") >= 1080)
   }
 
+  @Test
+  fun `stickerLibraryManager normalizes openverse gif results and https thumbnails`() {
+    val raw = """
+      {
+        "page_count": 3,
+        "results": [
+          {
+            "id": "abc-123",
+            "title": "Sparkle Star",
+            "creator": "artist",
+            "license": "cc0",
+            "url": "https://cdn.example.org/sparkle.gif",
+            "thumbnail": "http://api.openverse.org/v1/images/abc-123/thumb/",
+            "width": 320,
+            "height": 320
+          },
+          {
+            "id": "def-456",
+            "url": "https://cdn.example.org/pop.gif"
+          }
+        ]
+      }
+    """.trimIndent()
+    val parsed = StickerLibraryManager.parseOpenverseImagesJson(raw, 1)
+    assertTrue(parsed.getBoolean("ok"))
+    assertTrue(parsed.getBoolean("hasMore"))
+    val results = parsed.getJSONArray("results")
+    assertEquals(2, results.length())
+    val first = results.getJSONObject(0)
+    assertEquals("ov_abc-123", first.getString("id"))
+    assertEquals("https://api.openverse.org/v1/images/abc-123/thumb/", first.getString("thumbnail"))
+    val second = results.getJSONObject(1)
+    assertEquals("https://api.openverse.org/v1/images/def-456/thumb/", second.getString("thumbnail"))
+  }
+
   private fun fakeRequest(urlStr: String, headers: Map<String, String> = emptyMap()): WebResourceRequest {
     val parsed = Uri.parse(urlStr)
     return object : WebResourceRequest {

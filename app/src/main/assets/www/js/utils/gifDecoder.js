@@ -141,11 +141,11 @@ export async function decodeAnimatedGif(url, options = {}) {
   }
 
   let pos = 6;
-  const readByte = () => buf[pos++];
+  const readByte = () => (pos < buf.length ? buf[pos++] : 0);
   const readU16 = () => {
-    const v = buf[pos] | (buf[pos + 1] << 8);
-    pos += 2;
-    return v;
+    const lo = pos < buf.length ? buf[pos++] : 0;
+    const hi = pos < buf.length ? buf[pos++] : 0;
+    return lo | (hi << 8);
   };
   const readSubBlocks = () => {
     const chunks = [];
@@ -153,10 +153,11 @@ export async function decodeAnimatedGif(url, options = {}) {
     while (pos < buf.length) {
       const len = readByte();
       if (len === 0) break;
-      const slice = buf.subarray(pos, pos + len);
+      const end = Math.min(buf.length, pos + len);
+      const slice = buf.subarray(pos, end);
       chunks.push(slice);
-      total += len;
-      pos += len;
+      total += slice.length;
+      pos = end;
     }
     const out = new Uint8Array(total);
     let off = 0;
@@ -238,16 +239,24 @@ export async function decodeAnimatedGif(url, options = {}) {
       const data = imgData.data;
 
       const rowOrder = interlaced ? buildInterlaceRows(fh) : null;
+      const ctLen = colorTable ? colorTable.length : 0;
       for (let y = 0; y < fh; y++) {
         const destY = rowOrder ? rowOrder[y] : y;
+        if (destY >= fh) continue;
         for (let x = 0; x < fw; x++) {
           const idx = indices[y * fw + x];
           if (idx === transparentIndex) continue;
           const p = (destY * fw + x) * 4;
           const cOff = idx * 3;
-          data[p] = colorTable[cOff];
-          data[p + 1] = colorTable[cOff + 1];
-          data[p + 2] = colorTable[cOff + 2];
+          if (colorTable && cOff + 2 < ctLen) {
+            data[p] = colorTable[cOff];
+            data[p + 1] = colorTable[cOff + 1];
+            data[p + 2] = colorTable[cOff + 2];
+          } else {
+            data[p] = idx;
+            data[p + 1] = idx;
+            data[p + 2] = idx;
+          }
           data[p + 3] = 255;
         }
       }

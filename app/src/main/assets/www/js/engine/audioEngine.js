@@ -868,6 +868,9 @@ export class AudioEngine {
   async startPlayback(project, currentFrame, mediaMap) {
     this.stopAll();
     const token = this._playToken;
+    this._audioDropouts = 0;
+    this._lastAudioError = '';
+    this._lastMeasuredDriftMs = null;
     this._playStartedAtPerfMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     this._lastStreamSyncMs = 0;
     const ctx = this.ensureContext();
@@ -947,20 +950,22 @@ export class AudioEngine {
           onError: null
         };
         st.onWaiting = () => {
-          if (st.stopped) return;
+          if (st.stopped || st.token !== this._playToken) return;
           st.buffering = true;
-          this._audioDropouts++;
+          const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - (this._playStartedAtPerfMs || 0);
+          if (elapsedMs >= 380) this._audioDropouts++;
         };
         st.onStalled = () => {
-          if (st.stopped) return;
+          if (st.stopped || st.token !== this._playToken) return;
           st.buffering = true;
-          this._audioDropouts++;
+          const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - (this._playStartedAtPerfMs || 0);
+          if (elapsedMs >= 380) this._audioDropouts++;
         };
         st.onPlaying = () => {
           if (!st.stopped) st.buffering = false;
         };
         st.onError = () => {
-          if (st.stopped) return;
+          if (st.stopped || st.token !== this._playToken) return;
           st.buffering = false;
           st.ended = true;
           const code = el.error?.code || 0;

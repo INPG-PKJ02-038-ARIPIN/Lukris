@@ -5623,7 +5623,7 @@ export class RendererEngine {
         if (!Array.isArray(arr) || arr.length === 0) continue;
         for (let ki = 0; ki < arr.length; ki++) {
           const k = arr[ki];
-          if (k.presetTag) charEaseSig += `${prop}:${k.frame}:${k.easing || ''}:${k.bezier ? k.bezier.join(',') : ''};`;
+          if (k.presetTag) charEaseSig += `${prop}:${k.frame}:${k.value}:${k.presetTag}:${k.easing || ''}:${k.bezier ? k.bezier.join(',') : ''};`;
         }
       }
     }

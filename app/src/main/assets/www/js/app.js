@@ -8420,10 +8420,13 @@ class MotionFlowApp {
     this.audioEngine?.pruneUnusedCaches?.(this.project);
     this.timelineView?.pruneFilmstripCache?.(this.project);
     if (this.project?.layers) {
+      const keepLayerIds = new Set();
       const keepKeys = [];
       for (const l of this.project.layers) {
+        keepLayerIds.add(l.id);
         keepKeys.push(l.id, `${l.id}__img`, `${l.id}__vid`, `${l.id}__autobg`, `${l.id}__bgblur`, `${l.id}__env`);
       }
+      GsapMotionEngine.pruneCachesForProject(keepLayerIds);
       const keepSet = new Set(keepKeys);
       for (const k of [...this._nativeTexTokens.keys()]) {
         if (!keepSet.has(k)) this._nativeTexTokens.delete(k);
@@ -10795,6 +10798,7 @@ class MotionFlowApp {
   handleMemoryTrim(level = 40) {
     this.renderer?.handleMemoryPressure?.(level, this.project, this.currentFrame);
     this.audioEngine?.pruneUnusedCaches?.(this.project);
+    if (level >= 40) GsapMotionEngine.clearCaches();
     this._telemetryLogStore?.record(
       'ram',
       `Pemangkasan memori otomatis oleh sistem Android (level ${level})`,

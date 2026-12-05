@@ -1,0 +1,68 @@
+name: Bug Report
+description: Laporkan bug, crash, playback macet, atau ketidaksesuaian export di LUKRIS Studio.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Terima kasih telah melaporkan bug! Mohon isi detail di bawah ini sejelas mungkin agar mudah direproduksi.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Deskripsi Masalah
+      description: Jelaskan masalah yang terjadi secara singkat dan jelas.
+      placeholder: Contoh - Klip video kedua di timeline hanya mengeluarkan audio tanpa gambar...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Langkah Reproduksi
+      placeholder: |
+        1. Buat proyek baru (1080p @ 60 FPS)
+        2. Tambahkan klip video pertama dan kedua
+        3. Tekan Play di timeline
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Perilaku yang Diharapkan
+      placeholder: Video kedua seharusnya tampil normal dan sinkron dengan audio.
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Perangkat & Versi Android
+      placeholder: Contoh - realme RMX3710, Android 15 (API 35), Mali-G52 MC2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area Terkait
+      options:
+        - Video Playback / Native GPU GLES
+        - Export MP4
+        - Keyframe / GSAP / Animasi Teks
+        - OpenCV Stabilizer / Auto Tracking
+        - 3D World Mode (Three.js)
+        - Audio / Beat Sync
+        - UI / Timeline / Home
+        - Lainnya
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Laporan Diagnostik / Log (Opsional)
+      description: Tempelkan output Diagnostic Report dari aplikasi jika tersedia.
+      render: text

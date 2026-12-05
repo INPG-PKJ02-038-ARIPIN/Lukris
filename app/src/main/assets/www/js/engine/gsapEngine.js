@@ -10,7 +10,9 @@ function ensureGsapReady() {
   } catch {}
   try {
     gsap.config({ nullTargetWarn: false });
-    gsap.ticker.lagSmoothing(0);
+    // Frame evaluation uses pure compiled segments (not gsap.ticker).
+    // Keep default lagSmoothing(500, 33) so live tweenProps() camera transitions stay smooth after frame drops.
+    gsap.ticker.lagSmoothing(500, 33);
     // Sleep ticker immediately when no live tweenProps are active to avoid idle CPU drain
     if (typeof gsap.ticker.sleep === 'function') gsap.ticker.sleep();
   } catch {}
@@ -41,10 +43,40 @@ function runUiWaapi(el, keyframes, { duration = 220, delay = 0, easing = 'cubic-
 ensureGsapReady();
 
 const MAX_TIMELINE_CACHE = 96;
+const MAX_CHAR_TIMELINE_CACHE = 48;
+const MAX_CUSTOM_EASE_CACHE = 128;
+const MAX_EASE_FN_CACHE = 160;
 const _easeFnCache = new Map();
 const _customEaseCache = new Map();
 const _layerTlCache = new Map();
 const _charTlCache = new Map();
+let _bezierEaseSeq = 0;
+
+function getLruCache(map, key) {
+  if (!map.has(key)) return undefined;
+  const val = map.get(key);
+  map.delete(key);
+  map.set(key, val);
+  return val;
+}
+
+function setLruCache(map, key, val, limit = MAX_TIMELINE_CACHE, onEvict = null) {
+  if (map.has(key)) {
+    map.delete(key);
+    map.set(key, val);
+    return;
+  }
+  while (map.size >= limit) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldVal = map.get(oldestKey);
+    map.delete(oldestKey);
+    if (onEvict) {
+      try { onEvict(oldestKey, oldVal); } catch {}
+    }
+  }
+  map.set(key, val);
+}
 
 const LAYER_TRANSFORM_PROPS = [
   'x', 'y', 'z',
@@ -63,18 +95,21 @@ function getOrCreateBezierEase(bezier) {
   const x2 = clamp(Number.isFinite(Number(safe[2])) ? Number(safe[2]) : 0.58, 0, 1);
   const y2 = clamp(Number.isFinite(Number(safe[3])) ? Number(safe[3]) : 1, -2, 3);
   const key = `${x1.toFixed(4)}_${y1.toFixed(4)}_${x2.toFixed(4)}_${y2.toFixed(4)}`;
-  let easeName = _customEaseCache.get(key);
-  if (!easeName) {
-    easeName = `lukrisBez_${_customEaseCache.size + 1}`;
-    try {
-      const path = `M0,0 C${x1.toFixed(4)},${y1.toFixed(4)} ${x2.toFixed(4)},${y2.toFixed(4)} 1,1`;
-      CustomEase.create(easeName, path);
-    } catch {
-      easeName = 'power2.inOut';
-    }
-    _customEaseCache.set(key, easeName);
+  const cachedName = getLruCache(_customEaseCache, key);
+  if (cachedName) return cachedName;
+
+  const easeName = `lukrisBez_${++_bezierEaseSeq}`;
+  try {
+    const path = `M0,0 C${x1.toFixed(4)},${y1.toFixed(4)} ${x2.toFixed(4)},${y2.toFixed(4)} 1,1`;
+    const created = CustomEase.create(easeName, path);
+    if (!created) return 'power2.inOut';
+    setLruCache(_customEaseCache, key, easeName, MAX_CUSTOM_EASE_CACHE, (_oldKey, oldEaseName) => {
+      if (oldEaseName) _easeFnCache.delete(oldEaseName);
+    });
+    return easeName;
+  } catch {
+    return 'power2.inOut';
   }
-  return easeName;
 }
 
 export function resolveGsapEaseString(easing = 'linear', bezier = [0.42, 0, 0.58, 1]) {
@@ -114,10 +149,12 @@ export function resolveGsapEaseString(easing = 'linear', bezier = [0.42, 0, 0.58
 
 export function getGsapEaseFunction(easing = 'linear', bezier = [0.42, 0, 0.58, 1]) {
   const easeSpec = resolveGsapEaseString(easing, bezier);
-  let fn = _easeFnCache.get(easeSpec);
+  let fn = getLruCache(_easeFnCache, easeSpec);
   if (!fn) {
     fn = gsap.parseEase(easeSpec) || gsap.parseEase('none');
-    if (fn) _easeFnCache.set(easeSpec, fn);
+    if (typeof fn === 'function') {
+      setLruCache(_easeFnCache, easeSpec, fn, MAX_EASE_FN_CACHE);
+    }
   }
   return fn;
 }
@@ -145,21 +182,9 @@ function buildKeyframeSignature(target, prop, opts = null) {
     if (opts?.excludePresetTags?.includes(k.presetTag)) continue;
     if (opts?.onlyPresetTag && k.presetTag !== opts.onlyPresetTag) continue;
     const b = Array.isArray(k.bezier) ? k.bezier.join(',') : '';
-    sig += `${k.frame}=${k.value}@${k.easing || 'linear'}[${b}];`;
+    sig += `${k.frame}=${k.value}@${k.easing || 'linear'}[${b}]#${k.presetTag || ''};`;
   }
   return sig;
-}
-
-function setLruCache(map, key, val, limit = MAX_TIMELINE_CACHE) {
-  if (map.size >= limit) {
-    const firstKey = map.keys().next().value;
-    if (firstKey !== undefined) {
-      const old = map.get(firstKey);
-      try { old?.tl?.kill?.(); } catch {}
-      map.delete(firstKey);
-    }
-  }
-  map.set(key, val);
 }
 
 /**
@@ -273,10 +298,11 @@ export const GsapMotionEngine = {
 
     let list = rawList;
     if (opts?.excludePresetTags?.length) {
-      list = rawList.filter((k) => !opts.excludePresetTags.includes(k.presetTag));
+      list = list.filter((k) => k && !opts.excludePresetTags.includes(k.presetTag));
       if (list.length === 0) return fallbackValue;
-    } else if (opts?.onlyPresetTag) {
-      list = rawList.filter((k) => k.presetTag === opts.onlyPresetTag);
+    }
+    if (opts?.onlyPresetTag) {
+      list = list.filter((k) => k && k.presetTag === opts.onlyPresetTag);
       if (list.length === 0) return fallbackValue;
     }
 
@@ -288,10 +314,10 @@ export const GsapMotionEngine = {
     const f = Number(frame);
     const sig = buildKeyframeSignature(target, prop, opts);
     const cacheKey = `${target.id || 'target'}|${prop}|${sig}`;
-    let entry = _layerTlCache.get(cacheKey);
+    let entry = getLruCache(_layerTlCache, cacheKey);
     if (!entry) {
       entry = compilePropTimeline(list);
-      setLruCache(_layerTlCache, cacheKey, entry);
+      setLruCache(_layerTlCache, cacheKey, entry, MAX_TIMELINE_CACHE);
     }
 
     return sampleCompiledTrack(entry, f, fallbackValue);
@@ -302,10 +328,29 @@ export const GsapMotionEngine = {
    */
   evaluateColorAtFrame(target, frame, fallbackHex = '#ffffff', prop = 'color') {
     const safeFb = normalizeHexColor(fallbackHex, '#ffffff');
-    const list = target?.keyframes?.[prop];
-    if (!Array.isArray(list) || list.length === 0) return safeFb;
-    if (list.length === 1 || frame <= list[0].frame) {
+    const rawList = target?.keyframes?.[prop];
+    if (!Array.isArray(rawList) || rawList.length === 0) return safeFb;
+    if (rawList.length === 1) {
+      return normalizeHexColor(String(rawList[0].value), safeFb);
+    }
+
+    // Avoid allocating a sorted copy when keyframes are already ascending
+    let isSorted = true;
+    for (let i = 1; i < rawList.length; i++) {
+      if (rawList[i].frame < rawList[i - 1].frame) {
+        isSorted = false;
+        break;
+      }
+    }
+    const list = isSorted ? rawList : [...rawList].sort((a, b) => a.frame - b.frame);
+
+    if (frame < list[0].frame) {
       return normalizeHexColor(String(list[0].value), safeFb);
+    }
+    if (frame === list[0].frame) {
+      let idx = 0;
+      while (idx + 1 < list.length && list[idx + 1].frame === list[0].frame) idx++;
+      return normalizeHexColor(String(list[idx].value), safeFb);
     }
     const last = list[list.length - 1];
     if (frame >= last.frame) {
@@ -316,12 +361,19 @@ export const GsapMotionEngine = {
       const b = list[i + 1];
       if (frame >= a.frame && frame <= b.frame) {
         const span = b.frame - a.frame;
-        if (span <= 0 || frame === b.frame) return normalizeHexColor(String(b.value), safeFb);
-        if (a.easing === 'hold') return normalizeHexColor(String(a.value), safeFb);
+        if (span <= 0) continue;
+        if (frame === b.frame) {
+          let idx = i + 1;
+          while (idx + 1 < list.length && list[idx + 1].frame === b.frame) idx++;
+          return normalizeHexColor(String(list[idx].value), safeFb);
+        }
+        const colA = normalizeHexColor(String(a.value), safeFb);
+        if (a.easing === 'hold') return colA;
+        const colB = normalizeHexColor(String(b.value), safeFb);
         const rawT = (frame - a.frame) / span;
         const mode = a.easing === 'smooth' ? 'easeInOut' : (a.easing || 'linear');
         const easedT = evalGsapEase(mode, rawT, a.bezier || [0.42, 0, 0.58, 1]);
-        return lerpColorHex(String(a.value), String(b.value), easedT);
+        return lerpColorHex(colA, colB, easedT);
       }
     }
     return safeFb;
@@ -497,7 +549,7 @@ export const GsapMotionEngine = {
       fullSig += `${prop}:${buildKeyframeSignature(layer, prop)}|`;
     }
 
-    let entry = _charTlCache.get(fullSig);
+    let entry = getLruCache(_charTlCache, fullSig);
     if (!entry) {
       const categories = [];
       let maxAbsDx = 0;
@@ -567,9 +619,7 @@ export const GsapMotionEngine = {
           staggerEach,
           propsUsed,
           restVals,
-          propTracks,
-          _localT: 0,
-          _active: false
+          propTracks
         });
       }
 
@@ -580,22 +630,27 @@ export const GsapMotionEngine = {
         maxPadX: Math.min(520, Math.max(isWave ? 72 : 56, Math.ceil(maxAbsDx + 72))),
         maxPadY: Math.min(360, Math.max(isWave ? 84 : 56, Math.ceil(maxAbsDy + 72)))
       };
-      setLruCache(_charTlCache, fullSig, entry, 48);
+      setLruCache(_charTlCache, fullSig, entry, MAX_CHAR_TIMELINE_CACHE);
     }
 
     const { categories, maxPadX, maxPadY } = entry;
+    const catCount = categories.length;
+    const catActive = new Array(catCount);
+    const catLocalT = new Array(catCount);
     let isAnimating = isWave;
-    for (let ci = 0; ci < categories.length; ci++) {
+    for (let ci = 0; ci < catCount; ci++) {
       const c = categories[ci];
       const active = c.cat === 'in'
         ? frame <= c.maxF
         : c.cat === 'out'
           ? frame >= c.minF
           : (frame >= c.minF && frame < c.maxF);
-      c._active = active;
+      catActive[ci] = active;
       if (active) {
         isAnimating = true;
-        c._localT = clamp(frame - c.minF, 0, c.span);
+        catLocalT[ci] = clamp(frame - c.minF, 0, c.span);
+      } else {
+        catLocalT[ci] = 0;
       }
     }
 
@@ -647,11 +702,11 @@ export const GsapMotionEngine = {
         let dRotY = 0;
         let opMul = 1;
 
-        for (let ci = 0; ci < categories.length; ci++) {
+        for (let ci = 0; ci < catCount; ci++) {
+          if (!catActive[ci]) continue;
           const c = categories[ci];
-          if (!c._active) continue;
           const unitStart = unitIdx * c.staggerEach;
-          const unitFrac = clamp((c._localT - unitStart) * c.invUnitDur, 0, 1);
+          const unitFrac = clamp((catLocalT[ci] - unitStart) * c.invUnitDur, 0, 1);
           const sampleFrame = c.minF + unitFrac * c.span;
           for (let pi = 0; pi < c.propsUsed.length; pi++) {
             const prop = c.propsUsed[pi];
@@ -875,16 +930,41 @@ export const GsapMotionEngine = {
     } catch {}
   },
 
-  clearCaches() {
-    for (const entry of _layerTlCache.values()) {
-      try { entry?.tl?.kill?.(); } catch {}
+  pruneCachesForProject(activeIds) {
+    if (!activeIds || (activeIds instanceof Set && activeIds.size === 0)) {
+      this.clearCaches();
+      return;
     }
-    _layerTlCache.clear();
-    for (const entry of _charTlCache.values()) {
-      for (const c of (entry?.categories || [])) {
-        try { c?.tl?.kill?.(); } catch {}
+    const keep = activeIds instanceof Set ? activeIds : new Set(activeIds);
+    for (const key of [..._layerTlCache.keys()]) {
+      const sep = key.indexOf('|');
+      const id = sep > 0 ? key.slice(0, sep) : key;
+      if (!keep.has(id)) _layerTlCache.delete(key);
+    }
+    for (const key of [..._charTlCache.keys()]) {
+      const sep = key.indexOf('|');
+      const id = sep > 0 ? key.slice(0, sep) : key;
+      if (!keep.has(id)) _charTlCache.delete(key);
+    }
+  },
+
+  getCacheStats() {
+    return {
+      layerTl: _layerTlCache.size,
+      charTl: _charTlCache.size,
+      customEase: _customEaseCache.size,
+      easeFn: _easeFnCache.size,
+      limits: {
+        layerTl: MAX_TIMELINE_CACHE,
+        charTl: MAX_CHAR_TIMELINE_CACHE,
+        customEase: MAX_CUSTOM_EASE_CACHE,
+        easeFn: MAX_EASE_FN_CACHE
       }
-    }
+    };
+  },
+
+  clearCaches() {
+    _layerTlCache.clear();
     _charTlCache.clear();
   }
 };

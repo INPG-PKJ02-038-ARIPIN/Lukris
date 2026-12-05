@@ -1,0 +1,43 @@
+name: Feature Request
+description: Usulkan fitur baru atau peningkatan performa/UI untuk LUKRIS Studio.
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Masalah / Kebutuhan
+      description: Jelaskan kebutuhan editing atau workflow yang ingin diselesaikan.
+      placeholder: Saat mengedit banyak klip teks, saya kesulitan...
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Solusi yang Diusulkan
+      description: Jelaskan fitur atau perilaku yang Anda harapkan.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Kategori Fitur
+      options:
+        - Timeline & Editing
+        - Animasi & Keyframe
+        - Efek Visual & Color Grading
+        - OpenCV / AI Tools
+        - 3D World
+        - Audio Studio
+        - Export & Performa
+        - UI / UX
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Referensi / Mockup (Opsional)
+      description: Tambahkan link, screenshot, atau catatan tambahan.

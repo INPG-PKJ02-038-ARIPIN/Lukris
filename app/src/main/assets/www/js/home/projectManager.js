@@ -528,12 +528,59 @@ export class ProjectManager {
 
   async saveImportedMediaItems(items) {
     if (!Array.isArray(items) || items.length === 0) return [];
+    const normName = (n) => String(n || '').trim().toLowerCase();
+    const normPath = (raw) => {
+      const s = String(raw || '').trim();
+      if (!s || s.startsWith('data:') || s.startsWith('blob:')) return '';
+      return s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    };
+    const pathKeysOf = (it) => {
+      const out = [];
+      if (!it || typeof it !== 'object') return out;
+      for (const f of ['sourceUri', 'originalUri', 'contentUri', 'filePath', 'originalPath', 'path', 'fileName', 'url']) {
+        const k = normPath(it[f]);
+        if (k && !out.includes(k)) out.push(k);
+      }
+      return out;
+    };
+    let existingList = [];
+    if (typeof indexedDB !== 'undefined') {
+      try { existingList = (await ProjectStorage.listMediaItems()) || []; } catch {}
+    }
+    const findDup = (cand) => {
+      const cFp = String(cand?.fileFingerprint || '').trim().toLowerCase();
+      const cName = normName(cand?.name);
+      const cPaths = pathKeysOf(cand);
+      const cSize = Number(cand?.sizeBytes) || 0;
+      const cMod = Number(cand?.lastModified) || 0;
+      const cType = String(cand?.type || '').trim().toLowerCase();
+      for (const ex of existingList) {
+        if (!ex) continue;
+        const eFp = String(ex.fileFingerprint || '').trim().toLowerCase();
+        if (cFp && eFp && cFp === eFp) return ex;
+        if (cSize > 0 && cMod > 0 && Number(ex.sizeBytes) === cSize && Number(ex.lastModified) === cMod) {
+          const eType = String(ex.type || '').trim().toLowerCase();
+          if (!cType || !eType || cType === eType) return ex;
+        }
+        if (cPaths.length > 0 && pathKeysOf(ex).some((p) => cPaths.includes(p))) return ex;
+        const eName = normName(ex.name);
+        if (cName && eName && cName === eName) return ex;
+      }
+      return null;
+    };
     const saved = [];
     for (const raw of items) {
+      if (!raw) continue;
+      const dup = findDup(raw);
+      if (dup) {
+        if (!saved.some((s) => s.id === dup.id)) saved.push(dup);
+        continue;
+      }
       const item = { ...raw, addedAt: Date.now() };
       if (typeof indexedDB !== 'undefined') {
         try { await ProjectStorage.saveMediaItem(item); } catch {}
       }
+      existingList.unshift(item);
       saved.push(item);
     }
     return saved;

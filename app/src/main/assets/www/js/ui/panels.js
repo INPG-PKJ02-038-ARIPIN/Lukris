@@ -97,7 +97,12 @@ export class PanelsUI {
     this.activeFxSubTab = 'effects';
     this.activeAdjustSubTab = 'adjust';
     this.activeAnimTab = 'in';
-    this.presetDurByTab = { in: 24, out: 24, combo: 24 };
+    this.presetDurByTab = { in: null, out: null, combo: null };
+    this.presetDurUserSet = { in: false, out: false, combo: false };
+    this.easeCurveScope = 'all';
+    this.easeCurveSelectedSegStart = null;
+    this.easeCurveActivePresetId = null;
+    this._customEasePresets = this._loadCustomEasePresets();
     this.activeTransSide = 'in';
     this.activeAudioHubTab = 'music';
     this.activeMusicSubTab = 'browse';
@@ -181,10 +186,10 @@ export class PanelsUI {
   }
 
   buildEaseCurveThumbSvg(easingMode, bezier = [0.42, 0, 0.58, 1]) {
-    const W = 88;
-    const H = 52;
+    const W = 72;
+    const H = 58;
     const padX = 9;
-    const padY = 12;
+    const padY = 15;
     const boxW = W - padX * 2;
     const boxH = H - padY * 2;
     const toX = (t) => padX + t * boxW;
@@ -200,11 +205,13 @@ export class PanelsUI {
     const pathD = easingMode === 'cubicBezier'
       ? `M ${padX} ${padY + boxH} C ${toX(safeBez[0]).toFixed(1)} ${toY(safeBez[1]).toFixed(1)}, ${toX(safeBez[2]).toFixed(1)} ${toY(safeBez[3]).toFixed(1)}, ${padX + boxW} ${padY}`
       : pts.join(' ');
+    const areaD = `${pathD} L ${padX + boxW} ${padY + boxH} L ${padX} ${padY + boxH} Z`;
     return `
       <svg viewBox="0 0 ${W} ${H}" class="mf-ease-thumb-svg" aria-hidden="true">
-        <rect x="${padX}" y="${padY}" width="${boxW}" height="${boxH}" rx="3" fill="none" stroke="rgba(148,163,184,0.22)" stroke-width="0.9" />
-        <line x1="${padX}" y1="${padY + boxH}" x2="${padX + boxW}" y2="${padY}" stroke="rgba(148,163,184,0.24)" stroke-width="0.9" stroke-dasharray="2,2" />
-        <path d="${pathD}" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+        <rect x="${padX}" y="${padY}" width="${boxW}" height="${boxH}" rx="2.5" fill="rgba(148,163,184,0.05)" stroke="rgba(148,163,184,0.24)" stroke-width="0.9" />
+        <line x1="${padX}" y1="${padY + boxH}" x2="${padX + boxW}" y2="${padY}" stroke="rgba(148,163,184,0.20)" stroke-width="0.8" stroke-dasharray="2,2" />
+        <path d="${areaD}" fill="currentColor" fill-opacity="0.10" />
+        <path d="${pathD}" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
         <circle cx="${padX}" cy="${padY + boxH}" r="2.2" fill="currentColor" />
         <circle cx="${padX + boxW}" cy="${padY}" r="2.2" fill="currentColor" />
       </svg>
@@ -1165,6 +1172,7 @@ export class PanelsUI {
 
   refreshAll(opts = {}) {
     if (opts.force || this.isSheetOpen('sheetKeyframes')) this.renderKeyframesPanel(opts);
+    if (opts.force || this.isSheetOpen('sheetEaseCurve')) this.renderEaseCurvePanel(opts);
     if (opts.force || this.isSheetOpen('sheetTextKeyframe')) this.renderTextKeyframePanel(opts);
     if (opts.force || this.isSheetOpen('sheetTextTemplates')) this.renderTextTemplatesPanel(opts);
     if (opts.force || this.isSheetOpen('sheetBubble')) this.renderBubblePanel(opts);
@@ -1551,9 +1559,12 @@ export class PanelsUI {
       ? 'presetInDurFrames'
       : (this.activeAnimTab === 'out' ? 'presetOutDurFrames' : 'presetComboDurFrames');
     const savedLayerDur = Number(layer?.[tabDurProp]);
+    const defaultTabDur = this.getDefaultAnimDurationFrames(layer, this.activeAnimTab, activeTabPresetId);
     const rawTabDur = (Number.isFinite(savedLayerDur) && savedLayerDur > 0)
       ? savedLayerDur
-      : (this.presetDurByTab?.[this.activeAnimTab] || 24);
+      : (this.presetDurUserSet?.[this.activeAnimTab] && Number(this.presetDurByTab?.[this.activeAnimTab]) > 0
+        ? Number(this.presetDurByTab[this.activeAnimTab])
+        : defaultTabDur);
     const effectiveDur = layer
       ? KeyframeEngine.getClampedPresetDuration(layer, this.activeAnimTab, rawTabDur)
       : Math.max(3, Math.min(600, rawTabDur));
@@ -1571,7 +1582,7 @@ export class PanelsUI {
     const matchingBatchLayers = canApplyToLayer && (isTextLayer || isMediaLayer)
       ? (this.app.project?.layers || []).filter((l) => !l.locked && (isTextLayer ? l.type === 'text' : (l.type === 'video' || l.type === 'image')))
       : [];
-    const quickSecOptions = [0.3, 0.5, 0.8, 1.2];
+    const quickSecOptions = [0.7, 0.9, 1.2, 1.6];
     const flashDurCls = this._flashAnimDurCard ? 'is-highlight' : '';
     this._flashAnimDurCard = false;
 
@@ -1965,9 +1976,12 @@ export class PanelsUI {
       this.activeAnimTab = nextTab;
       if (nextTab === 'out' && canApplyToLayer && layer.presetInId && !layer.presetOutId && !layer._userClearedOut) {
         const autoOutId = KeyframeEngine.getComplementaryOutPreset(layer.presetInId, layer.type);
-        const rawOutDur = this.presetDurByTab?.out || layer.presetInDurFrames || 24;
+        const defaultOutDur = this.getDefaultAnimDurationFrames(layer, 'out', autoOutId);
+        const rawOutDur = (this.presetDurUserSet?.out && Number(this.presetDurByTab?.out) > 0)
+          ? Number(this.presetDurByTab.out)
+          : defaultOutDur;
         const outDur = KeyframeEngine.getClampedPresetDuration(layer, 'out', rawOutDur);
-        if (!this.presetDurByTab) this.presetDurByTab = { in: 24, out: 24, combo: 24 };
+        if (!this.presetDurByTab) this.presetDurByTab = { in: null, out: null, combo: null };
         this.presetDurByTab.out = outDur;
         if (isTextLayer) {
           const inheritedUnit = getTileTextUnit(layer.presetInId) || layer.textAnimUnit || 'sentence';
@@ -2025,9 +2039,11 @@ export class PanelsUI {
     const applyTabDuration = (rawVal, { live = false } = {}) => {
       const clamped = layer
         ? KeyframeEngine.getClampedPresetDuration(layer, this.activeAnimTab, rawVal)
-        : Math.max(minTabDur, Math.min(maxTabDur, Math.round(Number(rawVal) || 24)));
-      if (!this.presetDurByTab) this.presetDurByTab = { in: 24, out: 24, combo: 24 };
+        : Math.max(minTabDur, Math.min(maxTabDur, Math.round(Number(rawVal) || defaultTabDur)));
+      if (!this.presetDurByTab) this.presetDurByTab = { in: null, out: null, combo: null };
+      if (!this.presetDurUserSet) this.presetDurUserSet = { in: false, out: false, combo: false };
       this.presetDurByTab[this.activeAnimTab] = clamped;
+      this.presetDurUserSet[this.activeAnimTab] = true;
       syncDurationControlsUI(clamped);
       const previewingTile = body.querySelector('[data-anim-preview].is-previewing');
       if (previewingTile && !live) {
@@ -2574,7 +2590,14 @@ export class PanelsUI {
         return;
       }
       const pid = tile.dataset.animPreview;
-      const durF = Number(body.querySelector('#presetDurFrames')?.value) || 24;
+      const pCatPrev = KeyframeEngine.getPresetCategory(pid);
+      const tabKeyPrev = pCatPrev !== 'none' ? pCatPrev : this.activeAnimTab;
+      const durF = this.presetDurUserSet?.[tabKeyPrev]
+        ? (Number(body.querySelector('#presetDurFrames')?.value) || effectiveDur)
+        : this.getDefaultAnimDurationFrames(layer, tabKeyPrev, pid);
+      if (!this.presetDurUserSet?.[tabKeyPrev]) {
+        syncDurationControlsUI(KeyframeEngine.getClampedPresetDuration(layer, tabKeyPrev, durF));
+      }
       this.app.startTemplateLivePreview({
         kind: 'animation',
         presetId: pid,
@@ -2591,11 +2614,14 @@ export class PanelsUI {
           this.app.showToast('Pilih item video, gambar, teks, atau shape di timeline terlebih dahulu');
           return;
         }
-        const rawDur = Number(body.querySelector('#presetDurFrames')?.value) || effectiveDur || 24;
         const pid = btn.dataset.preset;
         const pCat = KeyframeEngine.getPresetCategory(pid);
+        const tabKey = pCat !== 'none' ? pCat : this.activeAnimTab;
+        const rawDur = this.presetDurUserSet?.[tabKey]
+          ? (Number(body.querySelector('#presetDurFrames')?.value) || effectiveDur)
+          : this.getDefaultAnimDurationFrames(layer, tabKey, pid);
         const durF = KeyframeEngine.getClampedPresetDuration(layer, pCat, rawDur);
-        if (!this.presetDurByTab) this.presetDurByTab = { in: 24, out: 24, combo: 24 };
+        if (!this.presetDurByTab) this.presetDurByTab = { in: null, out: null, combo: null };
         if (pCat !== 'none') {
           this.activeAnimTab = pCat;
           this.presetDurByTab[pCat] = durF;
@@ -2648,7 +2674,7 @@ export class PanelsUI {
     const W = 180;
     const H = 140;
     const padX = 22;
-    const padTop = 24;
+    const padTop = 30;
     const boxW = W - padX * 2;
     const boxH = H - padTop * 2;
     const toSvgX = (x) => padX + x * boxW;
@@ -2761,7 +2787,7 @@ export class PanelsUI {
       const vx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * W;
       const vy = ((e.clientY - rect.top) / Math.max(1, rect.height)) * H;
       const nx = Math.max(0, Math.min(1, Number(((vx - padX) / boxW).toFixed(2))));
-      const ny = Math.max(-0.5, Math.min(1.5, Number((((padTop + boxH) - vy) / boxH).toFixed(2))));
+      const ny = Math.max(-0.65, Math.min(1.65, Number((((padTop + boxH) - vy) / boxH).toFixed(2))));
       if (activeHandle === 1) {
         bez[0] = nx; bez[1] = ny;
         const xEl = rootEl?.querySelector('#bzX1');
@@ -2805,6 +2831,456 @@ export class PanelsUI {
     };
     svg.onpointerup = finishHandle;
     svg.onpointercancel = () => { activeHandle = null; };
+  }
+
+  /**
+   * Computes varied default animation duration (strictly >= 0.70s) per layer type, tab, and preset.
+   */
+  getDefaultAnimDurationSec(layerType, tab = 'in', presetId = null) {
+    const type = String(layerType || 'video').toLowerCase();
+    const cat = tab === 'out' ? 'out' : (tab === 'combo' ? 'combo' : 'in');
+    const baseByType = {
+      text: { in: 0.80, out: 0.72, combo: 1.15 },
+      image: { in: 0.95, out: 0.82, combo: 1.35 },
+      video: { in: 0.88, out: 0.76, combo: 1.25 },
+      default: { in: 0.85, out: 0.75, combo: 1.20 }
+    };
+    const table = baseByType[type] || baseByType.default;
+    let sec = table[cat] ?? 0.85;
+    if (presetId) {
+      const idStr = String(presetId);
+      const lower = idStr.toLowerCase();
+      // Deterministic variation pool (always >= 0.70s)
+      let hash = 0;
+      for (let i = 0; i < idStr.length; i++) {
+        hash = ((hash * 31) + idStr.charCodeAt(i)) | 0;
+      }
+      const inPool = type === 'image'
+        ? [0.75, 0.85, 0.90, 0.95, 1.05, 1.15, 1.25]
+        : type === 'video'
+          ? [0.75, 0.80, 0.85, 0.95, 1.00, 1.10, 1.20]
+          : [0.70, 0.75, 0.80, 0.85, 0.95, 1.05, 1.15];
+      const outPool = type === 'image'
+        ? [0.70, 0.75, 0.80, 0.85, 0.95, 1.05]
+        : type === 'video'
+          ? [0.70, 0.75, 0.80, 0.90, 0.95, 1.00]
+          : [0.70, 0.72, 0.75, 0.80, 0.88, 0.95];
+      const comboPool = type === 'image'
+        ? [1.05, 1.15, 1.25, 1.35, 1.45, 1.60]
+        : type === 'video'
+          ? [0.95, 1.05, 1.15, 1.25, 1.35, 1.50]
+          : [0.90, 1.00, 1.10, 1.20, 1.30, 1.45];
+      const pool = cat === 'out' ? outPool : (cat === 'combo' ? comboPool : inPool);
+      sec = pool[Math.abs(hash) % pool.length];
+      if (lower.includes('seq') || lower.includes('cinema') || lower.includes('multi')) {
+        sec = Math.max(sec, 1.15);
+      } else if (lower.includes('elastic') || lower.includes('bounce') || lower.includes('rubber')) {
+        sec = Math.max(sec, 0.85);
+      }
+    }
+    return Math.max(0.70, Number(sec.toFixed(2)));
+  }
+
+  getDefaultAnimDurationFrames(layer, tab = 'in', presetId = null) {
+    const fps = Math.max(1, Number(this.app.project?.fps) || 30);
+    const sec = this.getDefaultAnimDurationSec(layer?.type, tab, presetId);
+    const rawFrames = Math.max(1, Math.round(sec * fps));
+    return layer ? KeyframeEngine.getClampedPresetDuration(layer, tab, rawFrames) : rawFrames;
+  }
+
+  _loadCustomEasePresets() {
+    try {
+      const raw = globalThis.localStorage?.getItem('lukris_custom_ease_presets_v2');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  _saveCustomEasePresets() {
+    try {
+      globalThis.localStorage?.setItem('lukris_custom_ease_presets_v2', JSON.stringify(this._customEasePresets || {}));
+    } catch {}
+  }
+
+  getEditableEaseCurvePresets() {
+    const overrides = this._customEasePresets || {};
+    return CUBIC_BEZIER_PRESETS.slice(0, 12).map((bp) => {
+      const custom = overrides[bp.id];
+      const validCustom = Array.isArray(custom) && custom.length === 4 && custom.every((n) => Number.isFinite(Number(n)));
+      return {
+        id: bp.id,
+        label: bp.label,
+        defaultBezier: [...bp.bezier],
+        bezier: validCustom ? custom.map((n) => Number(n)) : [...bp.bezier],
+        isEdited: Boolean(
+          validCustom && bp.bezier.some((v, idx) => Math.abs(Number(v) - Number(custom[idx])) >= 0.005)
+        )
+      };
+    });
+  }
+
+  /**
+   * Dedicated Ease Curva Editor panel for manual keyframes added via btnQuickKeyframe.
+   * Requires at least 2 distinct manual keyframe frames on the selected layer.
+   */
+  renderEaseCurvePanel(opts = {}) {
+    if (!opts.force && !this.isSheetOpen('sheetEaseCurve')) return;
+    const body = document.getElementById('easeCurveBody');
+    if (!body) return;
+    const prevScrollTop = body.scrollTop;
+    const layer = this.app.getSelectedLayer();
+    const fps = Math.max(1, Number(this.app.project?.fps) || 30);
+    const curFrame = Math.round(this.app.currentFrame || 0);
+    const manualFrames = layer ? KeyframeEngine.getManualKeyframeFrames(layer) : [];
+    const badgeEl = document.getElementById('badgeEaseCurveKfCount');
+    if (badgeEl) {
+      badgeEl.textContent = `${manualFrames.length} KF`;
+      badgeEl.className = manualFrames.length >= 2
+        ? 'badge bg-info-subtle text-info flex-shrink-0'
+        : 'badge bg-secondary-subtle text-secondary flex-shrink-0';
+    }
+
+    if (!layer || manualFrames.length < 2) {
+      if (this._bezierAnimRafId) {
+        cancelAnimationFrame(this._bezierAnimRafId);
+        this._bezierAnimRafId = null;
+      }
+      this._activeCurveCommitFn = null;
+      const missingCount = Math.max(0, 2 - manualFrames.length);
+      this.setBodyHtmlPreservingScroll(body, `
+        <div class="mf-ease-editor-card text-center py-4 px-3">
+          <div class="mb-2 text-info"><i class="bi bi-bezier2 fs-2"></i></div>
+          <div class="fw-semibold small mb-1">${!layer ? 'Pilih Item Timeline Terlebih Dahulu' : 'Minimal 2 Keyframe Manual Diperlukan'}</div>
+          <p class="small text-secondary mb-3" style="font-size:0.72rem;">
+            ${!layer
+              ? 'Pilih klip video, gambar, teks, shape, atau audio di timeline lalu tambahkan minimal 2 keyframe lewat tombol <i class="bi bi-diamond text-info"></i> di kiri tombol Play.'
+              : `Item ini baru memiliki <strong>${manualFrames.length}</strong> keyframe manual. Tambahkan <strong>${missingCount}</strong> keyframe lagi di frame berbeda menggunakan tombol <i class="bi bi-diamond text-info"></i> di pojok kiri tombol Play untuk mengaktifkan Ease Curva Editor.`}
+          </p>
+          ${layer ? `
+            <button type="button" id="btnEaseCurveQuickAddKf" class="btn btn-sm mf-btn-accent fw-semibold px-3">
+              <i class="bi bi-diamond-fill me-1"></i>Tambah Keyframe @ F${curFrame}
+            </button>
+          ` : ''}
+        </div>
+      `);
+      body.querySelector('#btnEaseCurveQuickAddKf')?.addEventListener('click', () => {
+        document.getElementById('btnQuickKeyframe')?.click();
+        this.renderEaseCurvePanel({ force: true });
+      });
+      return;
+    }
+
+    // Build consecutive manual keyframe segments [fStart -> fEnd]
+    const segments = [];
+    for (let i = 0; i < manualFrames.length - 1; i++) {
+      segments.push({
+        index: i,
+        start: manualFrames[i],
+        end: manualFrames[i + 1],
+        durSec: Math.max(0.01, (manualFrames[i + 1] - manualFrames[i]) / fps)
+      });
+    }
+
+    // Pick active segment: prefer segment containing playhead if user moved playhead, else remembered start
+    let activeSeg = null;
+    if (this.easeCurveSelectedSegStart !== null) {
+      activeSeg = segments.find((s) => s.start === this.easeCurveSelectedSegStart) || null;
+    }
+    const segAtPlayhead = segments.find((s) => curFrame >= s.start && curFrame < s.end);
+    if (!activeSeg || (opts.syncPlayhead && segAtPlayhead)) {
+      activeSeg = segAtPlayhead
+        || (curFrame >= manualFrames[manualFrames.length - 1] ? segments[segments.length - 1] : segments[0]);
+    }
+    this.easeCurveSelectedSegStart = activeSeg.start;
+
+    const manualProps = KeyframeEngine.getManualKeyframeProps(layer);
+    const scopeOptions = [
+      { key: 'all', label: `Semua Properti (${manualProps.length})` },
+      ...manualProps.map((mp) => {
+        const meta = ANIMATABLE_PROPS.find((p) => p.key === mp.key);
+        return { key: mp.key, label: meta?.label || mp.key };
+      })
+    ];
+    if (this.easeCurveScope !== 'all' && !manualProps.some((p) => p.key === this.easeCurveScope)) {
+      this.easeCurveScope = 'all';
+    }
+    const activeScope = this.easeCurveScope;
+
+    // Resolve manual keyframe(s) at activeSeg.start
+    const getTargetManualKfsAtFrame = (targetFrame, scopeKey = activeScope) => {
+      const hits = [];
+      if (!layer.keyframes) return hits;
+      const keys = scopeKey === 'all' ? Object.keys(layer.keyframes) : [scopeKey];
+      for (const pk of keys) {
+        const arr = layer.keyframes[pk];
+        if (!Array.isArray(arr)) continue;
+        const found = arr.find((k) => !k.presetTag && Math.round(k.frame) === targetFrame);
+        if (found) hits.push({ prop: pk, kf: found });
+      }
+      return hits;
+    };
+
+    const refHits = getTargetManualKfsAtFrame(activeSeg.start, activeScope);
+    const primaryHit = refHits[0] || getTargetManualKfsAtFrame(activeSeg.start, 'all')[0] || null;
+    const rawEasing = primaryHit?.kf?.easing || 'cubicBezier';
+    const bez = this.getBezierForEasingMode(
+      rawEasing,
+      primaryHit?.kf?.bezier || [0.25, 0.1, 0.25, 1.0]
+    ).map((n) => Number(Number(n).toFixed(2)));
+
+    const presets12 = this.getEditableEaseCurvePresets();
+    const isBezMatch = (a, b) => (
+      Array.isArray(a) && Array.isArray(b) && a.length >= 4 && b.length >= 4 &&
+      a.every((v, idx) => Math.abs(Number(v) - Number(b[idx])) < 0.02)
+    );
+    const matchedPreset = presets12.find((p) => p.id === this.easeCurveActivePresetId && isBezMatch(p.bezier, bez))
+      || presets12.find((p) => isBezMatch(p.bezier, bez))
+      || null;
+    const activePresetObj = presets12.find((p) => p.id === this.easeCurveActivePresetId) || matchedPreset || null;
+
+    const layerLabel = layer.name || layer.type || 'Clip';
+
+    this.setBodyHtmlPreservingScroll(body, `
+      <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+        <div class="small text-secondary text-truncate" style="font-size:0.68rem;">
+          <i class="bi bi-diamond-fill text-warning me-1"></i><strong>${this.esc(layerLabel)}</strong> · ${segments.length} segmen kurva manual
+        </div>
+        <div class="d-flex align-items-center gap-1">
+          <select id="ecScopeSel" class="form-select form-select-sm py-0" style="font-size:0.68rem;max-width:155px;" title="Target properti keyframe">
+            ${scopeOptions.map((o) => `<option value="${this.esc(o.key)}" ${o.key === activeScope ? 'selected' : ''}>${this.esc(o.label)}</option>`).join('')}
+          </select>
+          ${segments.length > 1 ? `
+            <button type="button" id="btnEcApplyAllSegs" class="btn btn-xs btn-outline-info py-0 px-2" title="Terapkan kurva aktif ke semua segmen keyframe manual">
+              Semua
+            </button>
+          ` : ''}
+        </div>
+      </div>
+
+      <div class="d-flex flex-nowrap gap-1 overflow-x-auto mf-hscroll-tabs mb-2 pb-1" data-scroll-key="ec_segments">
+        ${segments.map((seg) => {
+          const isSel = seg.start === activeSeg.start;
+          return `
+            <button type="button" class="btn btn-xs ${isSel ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle text-light'} flex-shrink-0 py-1 px-2" data-ec-seg="${seg.start}" title="Edit kurva dari F${seg.start} ke F${seg.end}">
+              KF${seg.index + 1}→${seg.index + 2} <span class="font-monospace opacity-75">F${seg.start}–${seg.end} (${seg.durSec.toFixed(2)}s)</span>
+            </button>
+          `;
+        }).join('')}
+      </div>
+
+      <div class="mf-ease-editor-card mb-2">
+        <div class="d-flex flex-wrap align-items-center justify-content-between gap-1 mb-2">
+          <span class="small fw-semibold text-info">
+            <i class="bi bi-bezier2 me-1"></i>Ease Curve Editor
+            ${activePresetObj ? `<span class="text-light-emphasis fw-normal ms-1" style="font-size:0.66rem;">· ${this.esc(activePresetObj.label)}${activePresetObj.isEdited ? ' (Edited)' : ''}</span>` : ''}
+          </span>
+          <div class="d-flex align-items-center gap-1">
+            <span id="lblEaseReadout" class="badge text-bg-dark border border-info-subtle font-monospace" style="font-size:0.62rem;">
+              cubic-bezier(${bez.map((n) => Number(n).toFixed(2)).join(', ')})
+            </span>
+            ${activePresetObj?.isEdited ? `
+              <button type="button" id="btnEcResetPreset" class="btn btn-xs btn-outline-warning py-0 px-1" style="font-size:0.6rem;" title="Kembalikan kurva preset ${this.esc(activePresetObj.label)} ke default">
+                <i class="bi bi-arrow-counterclockwise"></i>
+              </button>
+            ` : ''}
+          </div>
+        </div>
+
+        <div class="mb-2">
+          <div class="d-flex align-items-center justify-content-between mb-1">
+            <span class="small text-secondary" style="font-size:0.65rem;">Template Kurva Unik (${presets12.length}) — semua dapat diedit</span>
+            ${presets12.some((p) => p.isEdited) ? `
+              <button type="button" id="btnEcResetAllPresets" class="btn btn-link btn-xs text-warning p-0 text-decoration-none" style="font-size:0.62rem;">Reset Semua</button>
+            ` : ''}
+          </div>
+          <div class="mf-ease-template-strip" data-scroll-key="ec_ease_templates_12">
+            ${presets12.map((bp) => {
+              const isAct = (this.easeCurveActivePresetId ? this.easeCurveActivePresetId === bp.id && isBezMatch(bp.bezier, bez) : isBezMatch(bp.bezier, bez));
+              return `
+                <button type="button" class="mf-ease-template-card ${isAct ? 'active' : ''}" data-ec-preset="${bp.id}" title="${this.esc(bp.label)} — klik untuk pakai & edit">
+                  ${this.buildEaseCurveThumbSvg('cubicBezier', bp.bezier)}
+                  <span class="mf-ease-thumb-label">${this.esc(bp.label)}${bp.isEdited ? ' •' : ''}</span>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="row g-2 align-items-start">
+          <div class="col-6">
+            <div id="kfBezierWrap">
+              <label class="form-label small text-secondary mb-1" style="font-size:0.66rem;">Edit Handles (x1, y1, x2, y2)</label>
+              <div class="row g-1 mb-2">
+                <div class="col-6">
+                  <div class="input-group input-group-sm">
+                    <span class="input-group-text px-1" style="font-size:0.62rem;color:#b39ddb;">x1</span>
+                    <input id="bzX1" type="number" min="0" max="1" step="0.02" class="form-control px-1" value="${bez[0]}" />
+                  </div>
+                </div>
+                <div class="col-6">
+                  <div class="input-group input-group-sm">
+                    <span class="input-group-text px-1" style="font-size:0.62rem;color:#b39ddb;">y1</span>
+                    <input id="bzY1" type="number" min="-0.65" max="1.65" step="0.02" class="form-control px-1" value="${bez[1]}" />
+                  </div>
+                </div>
+                <div class="col-6">
+                  <div class="input-group input-group-sm">
+                    <span class="input-group-text px-1" style="font-size:0.62rem;color:#ffcc80;">x2</span>
+                    <input id="bzX2" type="number" min="0" max="1" step="0.02" class="form-control px-1" value="${bez[2]}" />
+                  </div>
+                </div>
+                <div class="col-6">
+                  <div class="input-group input-group-sm">
+                    <span class="input-group-text px-1" style="font-size:0.62rem;color:#ffcc80;">y2</span>
+                    <input id="bzY2" type="number" min="-0.65" max="1.65" step="0.02" class="form-control px-1" value="${bez[3]}" />
+                  </div>
+                </div>
+              </div>
+              <div class="small text-secondary" style="font-size:0.62rem;line-height:1.3;">
+                Geser titik <span style="color:#b39ddb;font-weight:600;">ungu</span> &amp; <span style="color:#ffcc80;font-weight:600;">oranye</span> di grafik untuk mengedit kurva langsung.
+              </div>
+            </div>
+          </div>
+          <div class="col-6" id="kfBezierGraphWrap">
+            <svg id="svgBezier" viewBox="0 0 180 140" class="mf-bezier-svg"></svg>
+            <div class="mf-ease-preview-track" title="Live Curve Motion Preview">
+              <div id="easePreviewBall" class="mf-ease-preview-ball"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="d-flex flex-wrap align-items-center gap-1">
+        <span class="small text-secondary me-1" style="font-size:0.64rem;">Lompat KF:</span>
+        ${manualFrames.map((mf, idx) => `
+          <button type="button" class="badge ${mf === curFrame ? 'text-bg-info' : 'text-bg-dark border border-secondary-subtle'} py-1 px-2 border-0" data-ec-jump="${mf}" title="Pindah playhead ke F${mf}">
+            ◆ KF${idx + 1} · F${mf}
+          </button>
+        `).join('')}
+      </div>
+    `);
+
+    const applyManualCurve = (nextBezRaw, { presetId = undefined, updateActivePreset = true, allSegments = false } = {}) => {
+      const nextBez = [
+        Math.max(0, Math.min(1, Number(Number(nextBezRaw[0] ?? 0.25).toFixed(2)))),
+        Math.max(-0.65, Math.min(1.65, Number(Number(nextBezRaw[1] ?? 0.1).toFixed(2)))),
+        Math.max(0, Math.min(1, Number(Number(nextBezRaw[2] ?? 0.25).toFixed(2)))),
+        Math.max(-0.65, Math.min(1.65, Number(Number(nextBezRaw[3] ?? 1.0).toFixed(2))))
+      ];
+      if (presetId !== undefined) {
+        this.easeCurveActivePresetId = presetId;
+      } else if (updateActivePreset && this.easeCurveActivePresetId) {
+        if (!this._customEasePresets) this._customEasePresets = {};
+        this._customEasePresets[this.easeCurveActivePresetId] = [...nextBez];
+        this._saveCustomEasePresets();
+      }
+      const framesToUpdate = allSegments ? segments.map((s) => s.start) : [activeSeg.start];
+      this.app.mutateProject(() => {
+        for (const tf of framesToUpdate) {
+          const hits = getTargetManualKfsAtFrame(tf, activeScope);
+          for (const h of hits) {
+            h.kf.easing = 'cubicBezier';
+            h.kf.bezier = [...nextBez];
+          }
+        }
+        if (layer.type === 'camera') TimelineEngine.syncLayerToCamera(this.app.project, layer);
+      });
+      this.renderEaseCurvePanel({ force: true });
+    };
+
+    this._activeCurveCommitFn = (_mode, nextBez) => {
+      applyManualCurve(nextBez, { updateActivePreset: true });
+    };
+
+    this.drawBezierGraph(
+      body.querySelector('#svgBezier'),
+      [...bez],
+      primaryHit?.kf || null,
+      body,
+      layer,
+      primaryHit?.prop || 'x',
+      activeSeg.start,
+      primaryHit?.kf?.value ?? 0,
+      'cubicBezier'
+    );
+
+    body.querySelector('#ecScopeSel')?.addEventListener('change', (e) => {
+      this.easeCurveScope = e.target.value || 'all';
+      this.renderEaseCurvePanel({ force: true });
+    });
+
+    body.querySelectorAll('[data-ec-seg]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const startF = Math.round(Number(btn.dataset.ecSeg));
+        if (Number.isFinite(startF)) {
+          this.easeCurveSelectedSegStart = startF;
+          this.app.seekToFrame(startF);
+          this.renderEaseCurvePanel({ force: true });
+        }
+      });
+    });
+
+    body.querySelectorAll('[data-ec-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pid = btn.dataset.ecPreset;
+        const found = presets12.find((p) => p.id === pid);
+        if (!found) return;
+        applyManualCurve(found.bezier, { presetId: found.id, updateActivePreset: false });
+      });
+    });
+
+    body.querySelector('#btnEcApplyAllSegs')?.addEventListener('click', () => {
+      applyManualCurve(bez, { updateActivePreset: false, allSegments: true });
+      this.app.showToast(`Kurva diterapkan ke semua ${segments.length} segmen keyframe manual`);
+    });
+
+    body.querySelector('#btnEcResetPreset')?.addEventListener('click', () => {
+      if (!activePresetObj) return;
+      if (this._customEasePresets) {
+        delete this._customEasePresets[activePresetObj.id];
+        this._saveCustomEasePresets();
+      }
+      applyManualCurve(activePresetObj.defaultBezier, { presetId: activePresetObj.id, updateActivePreset: false });
+    });
+
+    body.querySelector('#btnEcResetAllPresets')?.addEventListener('click', () => {
+      this._customEasePresets = {};
+      this._saveCustomEasePresets();
+      if (activePresetObj) {
+        applyManualCurve(activePresetObj.defaultBezier, { presetId: activePresetObj.id, updateActivePreset: false });
+      } else {
+        this.renderEaseCurvePanel({ force: true });
+      }
+    });
+
+    ['#bzX1', '#bzY1', '#bzX2', '#bzY2'].forEach((sel) => {
+      body.querySelector(sel)?.addEventListener('change', () => {
+        const nx1 = Number(body.querySelector('#bzX1')?.value ?? bez[0]);
+        const ny1 = Number(body.querySelector('#bzY1')?.value ?? bez[1]);
+        const nx2 = Number(body.querySelector('#bzX2')?.value ?? bez[2]);
+        const ny2 = Number(body.querySelector('#bzY2')?.value ?? bez[3]);
+        if ([nx1, ny1, nx2, ny2].every((v) => Number.isFinite(v))) {
+          applyManualCurve([nx1, ny1, nx2, ny2], { updateActivePreset: true });
+        }
+      });
+    });
+
+    body.querySelectorAll('[data-ec-jump]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const fTarget = Math.round(Number(btn.dataset.ecJump));
+        if (Number.isFinite(fTarget)) {
+          this.app.seekToFrame(fTarget);
+          this.renderEaseCurvePanel({ force: true, syncPlayhead: true });
+        }
+      });
+    });
+
+    if (prevScrollTop > 0) {
+      body.scrollTop = prevScrollTop;
+    }
   }
 
   ensureLayerFx(layer) {

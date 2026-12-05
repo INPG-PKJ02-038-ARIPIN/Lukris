@@ -2153,8 +2153,11 @@ export class ThreeWorldEngine {
       this._mirrorRT?.dispose?.();
       this._studioEnvMap?.dispose?.();
       for (const [, g] of this._shapeGeoCache) g?.dispose?.();
+      this._shapeGeoCache.clear();
       for (const [, g] of this._textExtrudeCache) g?.dispose?.();
+      this._textExtrudeCache.clear();
       for (const [, c] of this._layerTexCache) c?.tex?.dispose?.();
+      this._layerTexCache.clear();
       for (const [, s] of this._layerMeshCache) {
         try {
           if (Array.isArray(s?.mesh?.material)) s.mesh.material.forEach((m) => m?.dispose?.());
@@ -2163,7 +2166,9 @@ export class ThreeWorldEngine {
       }
       this._layerMeshCache.clear();
       for (const [, inst] of this._modelLayerInstances) inst?.built?.dispose?.();
+      this._modelLayerInstances.clear();
       for (const [, tex] of this._particleSpriteCache) tex?.dispose?.();
+      this._particleSpriteCache.clear();
       this.contentRenderer?.dispose?.();
     } catch {}
     this.renderer = null;

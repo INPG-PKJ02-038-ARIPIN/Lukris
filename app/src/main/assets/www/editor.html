@@ -637,6 +637,27 @@
     <div class="offcanvas-body py-2" id="keyframesBody"></div>
   </div>
 
+  <!-- 5A. EASE CURVA EDITOR SHEET (MANUAL KEYFRAMES) -->
+  <div class="offcanvas offcanvas-bottom mf-sheet" tabindex="-1" id="sheetEaseCurve">
+    <div class="offcanvas-header py-2 border-bottom border-secondary-subtle gap-2">
+      <div class="d-flex align-items-center gap-2 min-w-0 flex-grow-1">
+        <i class="bi bi-bezier2 text-info fs-6 flex-shrink-0"></i>
+        <h6 class="offcanvas-title mb-0 text-truncate">Ease Curva Editor</h6>
+        <span id="badgeEaseCurveKfCount" class="badge bg-info-subtle text-info flex-shrink-0" style="font-size:0.62rem;">0 KF</span>
+      </div>
+      <div class="mf-sheet-hist-group d-flex align-items-center gap-1 ms-auto flex-shrink-0">
+        <button type="button" class="btn btn-sm mf-icon-btn mf-sheet-hist-btn" data-sheet-undo title="Undo" aria-label="Undo" disabled>
+          <i class="bi bi-arrow-counterclockwise"></i>
+        </button>
+        <button type="button" class="btn btn-sm mf-icon-btn mf-sheet-hist-btn" data-sheet-redo title="Redo" aria-label="Redo" disabled>
+          <i class="bi bi-arrow-clockwise"></i>
+        </button>
+      </div>
+      <button type="button" class="btn-close flex-shrink-0" data-bs-dismiss="offcanvas" aria-label="Close"></button>
+    </div>
+    <div class="offcanvas-body py-2" id="easeCurveBody"></div>
+  </div>
+
   <!-- 5B. EDIT TEXT SHEET -->
   <div class="offcanvas offcanvas-bottom mf-sheet" tabindex="-1" id="sheetTextKeyframe">
     <div class="offcanvas-header py-2 gap-2">
@@ -1484,6 +1505,7 @@
               <div class="d-flex align-items-center gap-1 min-w-0">
                 <select id="selLogsCatFilter" class="form-select form-select-sm" style="max-width: 155px;">
                   <option value="all">Semua Log</option>
+                  <option value="activity">Notifikasi / Aktivitas</option>
                   <option value="import">Import Media</option>
                   <option value="lifecycle">Lifecycle / App</option>
                   <option value="queue">Task Queue</option>

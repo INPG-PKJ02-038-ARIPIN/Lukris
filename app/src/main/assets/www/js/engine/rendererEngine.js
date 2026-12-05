@@ -588,9 +588,9 @@ export class RendererEngine {
         this.proxyConcurrentThreshold = 2;
         this.skipHeavyCpuEffectsOnPreview = false;
       }
-      this.previewImageCache.clear();
-      this.rasterCache.clear();
-      this._charMeasureCache?.clear();
+      this._clearCanvasMap(this.previewImageCache, (v) => v?.canvas);
+      this._clearCanvasMap(this.rasterCache, (v) => v?.canvas);
+      this._clearCharTextCaches();
       return;
     }
 
@@ -2907,6 +2907,49 @@ export class RendererEngine {
     }
   }
 
+  _releaseCanvas(c) {
+    if (!c || typeof c !== 'object') return;
+    try {
+      c.width = 0;
+      c.height = 0;
+    } catch {}
+  }
+
+  _clearCanvasMap(map, getter) {
+    if (!map) return;
+    for (const v of map.values()) {
+      this._releaseCanvas(getter ? getter(v) : v);
+    }
+    map.clear();
+  }
+
+  _releaseCharGlyphEntry(entry) {
+    if (!entry?.spriteMap) return;
+    for (const sp of entry.spriteMap.values()) {
+      this._releaseCanvas(sp?.canvas);
+    }
+    entry.spriteMap.clear();
+  }
+
+  _releaseAutoBgEntry(entry) {
+    if (!entry) return;
+    this._releaseCanvas(entry.outCanvas);
+    this._releaseCanvas(entry.maskCanvas);
+    this._releaseCanvas(entry.scratchCanvas);
+  }
+
+  _clearCharTextCaches() {
+    if (this._charGlyphCache) {
+      for (const e of this._charGlyphCache.values()) this._releaseCharGlyphEntry(e);
+      this._charGlyphCache.clear();
+    }
+    if (this._charAtlasCache) {
+      for (const e of this._charAtlasCache.values()) this._releaseCanvas(e?.atlasCanvas);
+      this._charAtlasCache.clear();
+    }
+    this._charMeasureCache?.clear();
+  }
+
   pruneUnusedCaches(project) {
     if (!project || !Array.isArray(project.layers)) return;
     const activeMediaIds = new Set();
@@ -2917,8 +2960,14 @@ export class RendererEngine {
     }
     for (const lid of [...this.rasterCache.keys()]) {
       if (!activeLayerIds.has(lid)) {
+        const oldRaster = this.rasterCache.get(lid);
+        this._releaseCanvas(oldRaster?.canvas);
         this.rasterCache.delete(lid);
-        this.autoBgCache.delete(lid);
+        const oldBg = this.autoBgCache.get(lid);
+        if (oldBg) {
+          this._releaseAutoBgEntry(oldBg);
+          this.autoBgCache.delete(lid);
+        }
         if (this.glPreview?.textures?.has(lid)) {
           this.glPreview.gl.deleteTexture(this.glPreview.textures.get(lid));
           this.glPreview.textures.delete(lid);
@@ -2929,11 +2978,46 @@ export class RendererEngine {
         }
         this.glPreview?.textureMeta?.delete(lid);
         this.glPreview?.textureMeta?.delete(`${lid}__autobg`);
+        this.glPreview?.texSizes?.delete(lid);
+        this.glPreview?.texSizes?.delete(`${lid}__autobg`);
       }
     }
     for (const lid of [...this.autoBgCache.keys()]) {
       if (!activeLayerIds.has(lid)) {
+        this._releaseAutoBgEntry(this.autoBgCache.get(lid));
         this.autoBgCache.delete(lid);
+      }
+    }
+    if (this._charGlyphCache) {
+      for (const lid of [...this._charGlyphCache.keys()]) {
+        if (!activeLayerIds.has(lid)) {
+          this._releaseCharGlyphEntry(this._charGlyphCache.get(lid));
+          this._charGlyphCache.delete(lid);
+        }
+      }
+    }
+    if (this._charAtlasCache) {
+      for (const lid of [...this._charAtlasCache.keys()]) {
+        if (!activeLayerIds.has(lid)) {
+          this._releaseCanvas(this._charAtlasCache.get(lid)?.atlasCanvas);
+          this._charAtlasCache.delete(lid);
+        }
+      }
+    }
+    if (this._charMeasureCache) {
+      for (const lid of [...this._charMeasureCache.keys()]) {
+        if (!activeLayerIds.has(lid)) {
+          this._charMeasureCache.delete(lid);
+        }
+      }
+    }
+    if (this._lastNativeUploadMs) {
+      for (const texKey of [...this._lastNativeUploadMs.keys()]) {
+        const sep = texKey.indexOf('__');
+        const baseId = sep > 0 ? texKey.slice(0, sep) : texKey;
+        if (!activeLayerIds.has(baseId) && !activeMediaIds.has(baseId)) {
+          this._lastNativeUploadMs.delete(texKey);
+        }
       }
     }
     for (const mid of [...this.videoCache.keys()]) {
@@ -2948,11 +3032,15 @@ export class RendererEngine {
     }
     for (const mid of [...this.previewImageCache.keys()]) {
       if (!activeMediaIds.has(mid)) {
+        this._releaseCanvas(this.previewImageCache.get(mid)?.canvas);
         this.previewImageCache.delete(mid);
       }
     }
     for (const mid of [...this.videoLastFrameCache.keys()]) {
-      if (!activeMediaIds.has(mid)) this.videoLastFrameCache.delete(mid);
+      if (!activeMediaIds.has(mid)) {
+        this._releaseCanvas(this.videoLastFrameCache.get(mid)?.canvas);
+        this.videoLastFrameCache.delete(mid);
+      }
     }
     for (const mid of [...this.videoThumbFallbackCache.keys()]) {
       if (!activeMediaIds.has(mid)) this.videoThumbFallbackCache.delete(mid);
@@ -2973,6 +3061,7 @@ export class RendererEngine {
           this.glPreview.gl.deleteTexture(this.glPreview.textures.get(texKey));
           this.glPreview.textures.delete(texKey);
           this.glPreview.textureMeta?.delete(texKey);
+          this.glPreview.texSizes?.delete(texKey);
         }
       }
     }
@@ -2983,19 +3072,25 @@ export class RendererEngine {
       this.pruneUnusedCaches(project);
     }
     if (level >= 80) {
-      this.videoLastFrameCache.clear();
-      this.rasterCache.clear();
-      this.previewImageCache.clear();
+      this._clearCanvasMap(this.videoLastFrameCache, (v) => v?.canvas);
+      this._clearCanvasMap(this.rasterCache, (v) => v?.canvas);
+      this._clearCanvasMap(this.previewImageCache, (v) => v?.canvas);
+      this._clearCharTextCaches();
+      this._clearCanvasMap(this._envSpriteCache);
+      this._lastNativeUploadMs?.clear();
       this.maxVideoDecoders = 1;
     } else if (level >= 60) {
-      this.rasterCache.clear();
-      this.previewImageCache.clear();
+      this._clearCanvasMap(this.rasterCache, (v) => v?.canvas);
+      this._clearCanvasMap(this.previewImageCache, (v) => v?.canvas);
+      this._clearCharTextCaches();
+      this._clearCanvasMap(this._envSpriteCache);
       this.maxVideoDecoders = 2;
     } else if (this.previewImageCache.size > 16) {
       const drop = this.previewImageCache.size - 16;
       let i = 0;
-      for (const k of this.previewImageCache.keys()) {
+      for (const k of [...this.previewImageCache.keys()]) {
         if (i++ >= drop) break;
+        this._releaseCanvas(this.previewImageCache.get(k)?.canvas);
         this.previewImageCache.delete(k);
       }
     }

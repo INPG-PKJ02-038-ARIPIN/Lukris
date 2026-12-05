@@ -57,7 +57,8 @@ import {
   normalizeThemePalette
 } from './utils/themePalettes.js';
 
-const MF_RUNTIME_LOGS_MAX = 250;
+const MF_RUNTIME_LOGS_MAX = 400;
+const MF_SHARED_ACTIVITY_LOG_KEY = 'lukris_shared_activity_logs_v1';
 const MIN_UNBOUNDED_ZOOM = 1e-6;
 const _mfJsRuntimeLogs = [];
 if (typeof window !== 'undefined') {
@@ -168,7 +169,7 @@ class MotionFlowApp {
     this._lastTelemetrySnapshot = null;
     this._lastNativeSceneJsonSent = '';
     this._proxyWorkerStatus = null;
-    this._telemetryLogStore = new TelemetryLogStore(36);
+    this._telemetryLogStore = new TelemetryLogStore(100);
     this._loadedFontKeys = new Set();
     this.taskQueue = new TaskQueueManager((snap) => this.renderTaskQueueHud(snap));
 
@@ -272,6 +273,7 @@ class MotionFlowApp {
         this.panels.renderTextKeyframePanel();
         this.panels.renderClipToolsPanel();
         this.panels.renderKeyframesPanel();
+        this.panels.renderEaseCurvePanel({ syncPlayhead: true });
         if (this.trackerState?.active) {
           this.syncSceneTrackerHuds();
           this.panels.renderTrackerPanel();
@@ -343,8 +345,15 @@ class MotionFlowApp {
       },
       onFocusKeyframeProp: (layerId, propKey) => {
         this.selectLayer(layerId, { force: true, skipTimelineRender: true });
-        if (propKey) this.panels.selectedKfProp = propKey;
-        this.openSheet('sheetKeyframes');
+        const focusLayer = this.getSelectedLayer();
+        const manualFrames = focusLayer ? KeyframeEngine.getManualKeyframeFrames(focusLayer) : [];
+        if (manualFrames.length >= 2) {
+          this.panels.easeCurveScope = propKey && focusLayer?.keyframes?.[propKey]?.some((k) => !k.presetTag) ? propKey : 'all';
+          this.openSheet('sheetEaseCurve');
+        } else {
+          if (propKey) this.panels.selectedKfProp = propKey;
+          this.openSheet('sheetKeyframes');
+        }
       },
       onOpenTransitionJunction: (leftId, rightId) => {
         this.openTransitionsSheet({ mode: 'junction', leftId, rightId, layerId: leftId });
@@ -398,7 +407,12 @@ class MotionFlowApp {
       getPlayheadFrame: () => this.currentFrame
     });
 
-    this.toastInstance = new bootstrap.Toast(document.getElementById('studioToast'), { delay: 2200 });
+    this.toastInstance = null;
+    const _studioToastEl = document.getElementById('studioToast');
+    if (_studioToastEl) {
+      _studioToastEl.classList.remove('show');
+      _studioToastEl.classList.add('d-none');
+    }
     if (typeof document !== 'undefined' && !window._lukrisModalAnimBound) {
       window._lukrisModalAnimBound = true;
       document.addEventListener('show.bs.modal', (ev) => {
@@ -963,12 +977,117 @@ class MotionFlowApp {
     return this.project.layers.find((l) => l.id === this.selectedLayerId) || null;
   }
 
-  showToast(msg) {
-    const msgEl = document.getElementById('studioToastMsg');
-    if (msgEl) msgEl.textContent = msg;
+  _normalizeMediaNameKey(name) {
+    return String(name || '').trim().toLowerCase();
+  }
+
+  _normalizeMediaPathKey(raw) {
+    const s = String(raw || '').trim();
+    if (!s || s.startsWith('data:') || s.startsWith('blob:')) return '';
+    return s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  }
+
+  _extractMediaPathKeys(item) {
+    const keys = [];
+    if (!item || typeof item !== 'object') return keys;
+    const fields = ['sourceUri', 'originalUri', 'contentUri', 'filePath', 'originalPath', 'path', 'fileName', 'url'];
+    for (const field of fields) {
+      const k = this._normalizeMediaPathKey(item[field]);
+      if (k && !keys.includes(k)) keys.push(k);
+    }
+    return keys;
+  }
+
+  findDuplicateMediaItem(candidate, excludeId = null) {
+    if (!candidate || typeof candidate !== 'object') return null;
+    const list = Array.isArray(this.mediaItems) ? this.mediaItems : [];
+    const candFp = String(candidate.fileFingerprint || '').trim().toLowerCase();
+    const candName = this._normalizeMediaNameKey(candidate.name);
+    const candPaths = this._extractMediaPathKeys(candidate);
+    const candSize = Number(candidate.sizeBytes) || 0;
+    const candLastMod = Number(candidate.lastModified) || 0;
+    const candType = String(candidate.type || '').trim().toLowerCase();
+    const candDataUrl = typeof candidate.url === 'string' && candidate.url.startsWith('data:') ? candidate.url : '';
+
+    for (const existing of list) {
+      if (!existing || (excludeId && existing.id === excludeId)) continue;
+      const exFp = String(existing.fileFingerprint || '').trim().toLowerCase();
+      if (candFp && exFp && candFp === exFp) {
+        return { item: existing, reason: 'file sama' };
+      }
+      if (candDataUrl && existing.url === candDataUrl) {
+        return { item: existing, reason: 'file sama' };
+      }
+      if (candSize > 0 && candLastMod > 0 && Number(existing.sizeBytes) === candSize && Number(existing.lastModified) === candLastMod) {
+        const exType = String(existing.type || '').trim().toLowerCase();
+        if (!candType || !exType || candType === exType) {
+          return { item: existing, reason: 'file sama' };
+        }
+      }
+      if (candPaths.length > 0) {
+        const exPaths = this._extractMediaPathKeys(existing);
+        if (exPaths.some((p) => candPaths.includes(p))) {
+          return { item: existing, reason: 'path sama' };
+        }
+      }
+      const exName = this._normalizeMediaNameKey(existing.name);
+      if (candName && exName && candName === exName) {
+        return { item: existing, reason: 'nama sama' };
+      }
+    }
+    return null;
+  }
+
+  _logDuplicateMediaSkipped(candidate, dupInfo) {
+    const label = String(candidate?.name || dupInfo?.item?.name || 'Media').trim();
+    const reason = dupInfo?.reason || 'duplikat';
+    pushMfRuntimeLog('import', 'warn', `Impor media duplikat ditolak (${reason}): ${label}`, 'MediaLibrary');
+    const logListEl = document.getElementById('allLogsList');
+    if (logListEl && logListEl.offsetParent !== null) {
+      this.renderAllLogsPane();
+    }
+  }
+
+  _remapPendingImportBatchId(oldId, newId) {
+    if (!oldId || !newId) return;
+    const batches = window.__mfNative?._pendingImportBatches || [];
+    for (const b of batches) {
+      if (!Array.isArray(b.itemIds) || !b.itemIds.includes(oldId)) continue;
+      if (b.intent === 'library') {
+        b.itemIds = b.itemIds.filter((id) => id !== oldId);
+      } else {
+        const next = [];
+        for (const id of b.itemIds) {
+          const mapped = id === oldId ? newId : id;
+          if (!next.includes(mapped)) next.push(mapped);
+        }
+        b.itemIds = next;
+      }
+    }
+  }
+
+  showToast(msg, opts = null) {
+    const cleanMsg = String(msg ?? '').trim();
     const toastEl = document.getElementById('studioToast');
-    this.toastInstance?.show?.();
-    if (toastEl) GsapMotionEngine.animateUiToast(toastEl);
+    if (toastEl) {
+      toastEl.classList.remove('show');
+      toastEl.classList.add('d-none');
+    }
+    if (!cleanMsg) return;
+    let level = opts?.level || 'info';
+    if (!opts?.level) {
+      const lower = cleanMsg.toLowerCase();
+      if (/(gagal|error|tidak ditemukan|rusak|ditolak|failed|invalid)/.test(lower)) {
+        level = 'error';
+      } else if (/(duplikat|dilewati|lewati|peringatan|warn|batal|maksimal|kosong|belum|pilih |cannot|skip)/.test(lower)) {
+        level = 'warn';
+      }
+    }
+    pushMfRuntimeLog(opts?.category || 'activity', level, cleanMsg, opts?.source || 'Notifikasi');
+    const logListEl = document.getElementById('allLogsList');
+    if (logListEl && logListEl.offsetParent !== null) {
+      this.renderAllLogsPane();
+    }
   }
 
   pushUndo() {
@@ -2186,6 +2305,7 @@ class MotionFlowApp {
       this.refreshTimelineOnly();
       this.updateTransportLabels();
       this.panels?.renderKeyframesPanel();
+      this.panels?.renderEaseCurvePanel();
     }, 110);
   }
 
@@ -2339,6 +2459,20 @@ class MotionFlowApp {
             : 'Tambah Keyframe di frame ini';
         const ic = kfBtn.querySelector('i');
         if (ic) ic.className = (hasKf || isPending) ? 'bi bi-diamond-fill' : 'bi bi-diamond';
+      }
+    }
+
+    const manualKfCount = layer ? KeyframeEngine.getManualKeyframeFrames(layer).length : 0;
+    const easeCurveSig = `${layer?.id || ''}|${manualKfCount >= 2 ? 1 : 0}|${manualKfCount}`;
+    if (cache.easeCurveSig !== easeCurveSig) {
+      cache.easeCurveSig = easeCurveSig;
+      const ecBtn = document.getElementById('btnNavEaseCurve');
+      if (ecBtn) {
+        const enabled = manualKfCount >= 2;
+        ecBtn.disabled = !enabled;
+        ecBtn.title = enabled
+          ? `Ease Curva Editor (${manualKfCount} keyframe manual)`
+          : 'Minimal 2 keyframe manual (tombol ◆ di kiri Play) untuk aktif';
       }
     }
 
@@ -5421,6 +5555,7 @@ class MotionFlowApp {
     else if (resolvedSheetId === 'sheetMask') this.panels.renderMaskPanel({ force: true });
     else if (resolvedSheetId === 'sheetTracker') this.panels.renderTrackerPanel({ force: true });
     else if (resolvedSheetId === 'sheetKeyframes') this.panels.renderKeyframesPanel({ force: true });
+    else if (resolvedSheetId === 'sheetEaseCurve') this.panels.renderEaseCurvePanel({ force: true, syncPlayhead: true });
     else if (resolvedSheetId === 'sheetTextKeyframe') this.panels.renderTextKeyframePanel({ force: true });
     else if (resolvedSheetId === 'sheetRatio') this.panels.renderRatioPanel({ force: true });
     else if (resolvedSheetId === 'sheetMedia') this.panels.renderMediaLibrary(this.mediaItems, { force: true });
@@ -5597,7 +5732,7 @@ class MotionFlowApp {
   async insertSticker(sticker) {
     const dataUrl = renderStickerPngDataUrl(sticker);
     const id = `stk_${sticker.id}_${Date.now().toString(36)}`;
-    const mediaItem = {
+    const candidateSticker = {
       id,
       name: `Sticker_${sticker.label}`,
       type: 'image',
@@ -5610,9 +5745,13 @@ class MotionFlowApp {
       sizeBytes: Math.round(dataUrl.length * 0.75),
       addedAt: Date.now()
     };
-    await ProjectStorage.saveMediaItem(mediaItem);
-    this.mediaItems.unshift(mediaItem);
-    this.rebuildMediaMap();
+    const dupSticker = this.findDuplicateMediaItem(candidateSticker);
+    const mediaItem = dupSticker ? dupSticker.item : candidateSticker;
+    if (!dupSticker) {
+      await ProjectStorage.saveMediaItem(mediaItem);
+      this.mediaItems.unshift(mediaItem);
+      this.rebuildMediaMap();
+    }
     try {
       this.renderer?.getImageElement?.(mediaItem);
     } catch {}
@@ -5715,7 +5854,7 @@ class MotionFlowApp {
     const spec = SFX_PACK.find((s) => s.id === sfxId) || SFX_PACK[0];
     const dataUrl = synthesizeSfxWavDataUrl(spec.id);
     const id = `sfx_${spec.id}_${Date.now().toString(36)}`;
-    const mediaItem = {
+    const candidateSfx = {
       id,
       name: `SFX_${spec.label}.wav`,
       type: 'audio',
@@ -5728,9 +5867,13 @@ class MotionFlowApp {
       sizeBytes: Math.round(dataUrl.length * 0.75),
       addedAt: Date.now()
     };
-    await ProjectStorage.saveMediaItem(mediaItem);
-    this.mediaItems.unshift(mediaItem);
-    this.rebuildMediaMap();
+    const dupSfx = this.findDuplicateMediaItem(candidateSfx);
+    const mediaItem = dupSfx ? dupSfx.item : candidateSfx;
+    if (!dupSfx) {
+      await ProjectStorage.saveMediaItem(mediaItem);
+      this.mediaItems.unshift(mediaItem);
+      this.rebuildMediaMap();
+    }
     this.audioEngine.loadBuffer(mediaItem).then(() => this.refreshTimelineOnly());
     this.mutateProject(() => {
       const layer = TimelineEngine.createMediaLayer(this.project, mediaItem, this.currentFrame);
@@ -5745,16 +5888,22 @@ class MotionFlowApp {
     if (!rawMediaItem || !rawMediaItem.id || !rawMediaItem.url) return;
     let mediaItem = (this.mediaItems || []).find((m) => m && m.id === rawMediaItem.id);
     if (!mediaItem) {
-      mediaItem = {
-        ...rawMediaItem,
-        type: 'audio',
-        addedAt: rawMediaItem.addedAt || Date.now()
-      };
-      try {
-        await ProjectStorage.saveMediaItem(mediaItem);
-      } catch {}
-      this.mediaItems.unshift(mediaItem);
-      this.rebuildMediaMap();
+      const dupAudio = this.findDuplicateMediaItem(rawMediaItem, rawMediaItem.id);
+      if (dupAudio) {
+        mediaItem = dupAudio.item;
+        this._logDuplicateMediaSkipped(rawMediaItem, dupAudio);
+      } else {
+        mediaItem = {
+          ...rawMediaItem,
+          type: 'audio',
+          addedAt: rawMediaItem.addedAt || Date.now()
+        };
+        try {
+          await ProjectStorage.saveMediaItem(mediaItem);
+        } catch {}
+        this.mediaItems.unshift(mediaItem);
+        this.rebuildMediaMap();
+      }
     } else {
       Object.assign(mediaItem, rawMediaItem);
       try {
@@ -6678,6 +6827,22 @@ class MotionFlowApp {
     const clipItemAnim = ['bi-film text-info', 'Animation', () => this.openSheet('sheetKeyframes')];
     const textItemAnim = ['bi-type text-primary', 'Animation', () => this.openSheet('sheetKeyframes')];
     const commonAnim = ['bi-diamond-half text-info', 'Animation', () => this.openSheet('sheetKeyframes')];
+    const manualKfCount = KeyframeEngine.getManualKeyframeFrames(layer).length;
+    const canEaseCurve = manualKfCount >= 2;
+    const commonEaseCurve = [
+      'bi-bezier2 text-info',
+      'Ease Curva',
+      () => {
+        if (KeyframeEngine.getManualKeyframeFrames(layer).length < 2) {
+          this.showToast('Minimal 2 keyframe manual untuk membuka Ease Curva Editor');
+          return;
+        }
+        this.openSheet('sheetEaseCurve');
+      },
+      '',
+      !canEaseCurve,
+      'btnNavEaseCurve'
+    ];
     const clipTransition = ['bi-intersect text-info', 'Transisi', () => this.openTransitionsSheet({ layerId: layer.id })];
     const commonDup = ['bi-copy', 'Duplicate', () => this.duplicateSelectedLayer()];
     const commonDel = ['bi-trash', 'Delete', () => this.deleteSelectedLayer(), 'mf-nav-danger'];
@@ -6705,6 +6870,7 @@ class MotionFlowApp {
         ['bi-volume-up', 'Volume/FX', () => this.openSheet('sheetClipTools')],
         ['bi-music-note-beamed text-warning', 'Pisah Audio', () => this.detachAudioFromSelected()],
         clipItemAnim,
+        commonEaseCurve,
         ...(canTransitions ? [clipTransition] : []),
         trackToggleBtn,
         ...reorderBtns,
@@ -6733,6 +6899,7 @@ class MotionFlowApp {
     } else if (layer.type === 'image') {
       ctxItems = [
         clipItemAnim,
+        commonEaseCurve,
         ...(canTransitions ? [clipTransition] : []),
         trackToggleBtn,
         ...reorderBtns,
@@ -6767,6 +6934,7 @@ class MotionFlowApp {
         settNavBtn,
         ['bi-card-heading text-warning', 'Templates', () => this.openSheet('sheetTextTemplates')],
         textItemAnim,
+        commonEaseCurve,
         ['bi-megaphone text-info', 'TTS/Caps', () => this.openSheet('sheetTtsCaps')],
         ['bi-chat-square-text', 'Bubble', () => this.openSheet('sheetBubble')],
         ['bi-stars text-info', 'Effects', () => this.openSheet('sheetEffects')],
@@ -6780,6 +6948,7 @@ class MotionFlowApp {
       ctxItems = [
         ['bi-palette2 text-warning', 'Style', () => this.openSheet('sheetShapeStyle')],
         commonAnim,
+        commonEaseCurve,
         ['bi-stars text-info', 'Effects', () => this.openSheet('sheetEffects')],
         ['bi-crosshair text-warning', 'Track 3D', () => this.openTrackerUI()],
         ['bi-sliders2', 'Adjust/FX', () => this.openSheet('sheetAdjust', null, 'adjust')],
@@ -6796,6 +6965,7 @@ class MotionFlowApp {
         ['bi-stars text-success', 'Clean', () => this.openSheet('sheetClipTools', null, 'clean')],
         ['bi-sliders text-info', 'Pitch/EQ', () => this.openSheet('sheetClipTools', null, 'dsp')],
         ['bi-music-note-list text-warning', 'Beat', () => this.openSheet('sheetClipTools', null, 'beat')],
+        commonEaseCurve,
         ['bi-bookmark-plus text-success', 'Marker', () => this.toggleMarkerAtPlayhead()],
         ['bi-arrow-counterclockwise', 'Reverse', () => {
           this.mutateProject(() => { layer.reversed = !layer.reversed; });
@@ -6813,6 +6983,7 @@ class MotionFlowApp {
         ['bi-sliders2 text-warning', 'Adjust/HSL', () => this.openSheet('sheetAdjust', null, 'adjust')],
         ['bi-circle-half', 'Mask/Crop', () => this.openSheet('sheetMask')],
         commonAnim,
+        commonEaseCurve,
         commonCopyStyle,
         ...(commonPasteStyle ? [commonPasteStyle] : []),
         commonDup,
@@ -6827,6 +6998,7 @@ class MotionFlowApp {
       ctxItems = [
         ['bi-lightbulb-fill text-warning', 'Atur Lampu 3D', () => this.openSheet('sheetLight3D'), '', false, 'btnLight3DConfigure'],
         commonAnim,
+        commonEaseCurve,
         commonDup,
         commonDel
       ];
@@ -6834,6 +7006,7 @@ class MotionFlowApp {
       ctxItems = [
         ['bi-box-seam text-info', 'Atur Model 3D', () => this.openSheet('sheetModel3D'), '', false, 'btnModel3DConfigure'],
         commonAnim,
+        commonEaseCurve,
         ['bi-stars text-info', 'Effects', () => this.openSheet('sheetEffects')],
         commonDup,
         commonDel
@@ -6845,6 +7018,7 @@ class MotionFlowApp {
           this.showToast('Group children ungrouped');
         }],
         commonAnim,
+        commonEaseCurve,
         commonDup,
         commonDel
       ];
@@ -6855,6 +7029,11 @@ class MotionFlowApp {
       const btn = makeBtn(icon, label, onClick, extraCls);
       if (btnId) btn.id = btnId;
       if (isDisabled) btn.disabled = true;
+      if (btnId === 'btnNavEaseCurve') {
+        btn.title = canEaseCurve
+          ? `Ease Curva Editor (${manualKfCount} keyframe manual)`
+          : 'Minimal 2 keyframe manual (tombol ◆ di kiri Play) untuk aktif';
+      }
       container.appendChild(btn);
     });
     container.scrollLeft = restoreScrollLeft;
@@ -7713,6 +7892,10 @@ class MotionFlowApp {
     }
   }
 
+  _shouldUseTrack3DDepth() {
+    return Boolean(this.trackerState.use3DDepth && (this.project?.camera?.enabled || this.viewport3D?.enabled));
+  }
+
   pinNewTrackedTextToSceneX(srcLayer, trackId, textContent, offsetY = 0, offsetX = 0, surfaceMode = this.trackerState.surfaceMode || 'auto') {
     const sceneTrack = srcLayer?.sceneTrackData;
     const trackItem = sceneTrack?.tracks?.find((t) => t.id === trackId) || this.ensureSceneTrackSelected(srcLayer, this.currentFrame);
@@ -7731,9 +7914,11 @@ class MotionFlowApp {
         offsetX,
         offsetY,
         applyScale: this.trackerState.trackScale,
-        use3DDepth: this.trackerState.use3DDepth,
+        use3DDepth: this._shouldUseTrack3DDepth(),
         autoTrim: true,
         maxEndFrame: srcLayer.endFrame,
+        projWidth: this.project.width,
+        projHeight: this.project.height,
         exitMode: this.trackerState.exitMode || 'passBy'
       });
       this.selectedLayerId = txtLayer.id;
@@ -7762,9 +7947,11 @@ class MotionFlowApp {
         offsetX: keepOffset ? dx : 0,
         offsetY: keepOffset ? dy : 0,
         applyScale: this.trackerState.trackScale,
-        use3DDepth: this.trackerState.use3DDepth,
+        use3DDepth: this._shouldUseTrack3DDepth(),
         autoTrim: true,
         maxEndFrame: srcLayer.endFrame,
+        projWidth: this.project.width,
+        projHeight: this.project.height,
         exitMode: this.trackerState.exitMode || 'passBy'
       });
       this.selectedLayerId = target.id;
@@ -7785,9 +7972,11 @@ class MotionFlowApp {
         offsetX: layer.pinnedOffsetX || 0,
         offsetY: layer.pinnedOffsetY || 0,
         applyScale: this.trackerState.trackScale,
-        use3DDepth: this.trackerState.use3DDepth,
+        use3DDepth: this._shouldUseTrack3DDepth(),
         autoTrim: true,
         maxEndFrame: srcLayer.endFrame,
+        projWidth: this.project.width,
+        projHeight: this.project.height,
         exitMode: layer.pinnedExitMode || this.trackerState.exitMode || 'passBy'
       });
     });
@@ -7807,10 +7996,12 @@ class MotionFlowApp {
         offsetX,
         offsetY,
         applyScale: this.trackerState.trackScale,
-        use3DDepth: this.trackerState.use3DDepth,
+        use3DDepth: this._shouldUseTrack3DDepth(),
         applyTilt3D: this.trackerState.trackTilt3D,
         autoTrim: true,
         maxEndFrame: srcLayer.endFrame,
+        projWidth: this.project.width,
+        projHeight: this.project.height,
         exitMode: this.trackerState.exitMode
       });
       this.selectedLayerId = txtLayer.id;
@@ -7837,10 +8028,12 @@ class MotionFlowApp {
         offsetX: keepOffset ? dx : 0,
         offsetY: keepOffset ? dy : 0,
         applyScale: this.trackerState.trackScale,
-        use3DDepth: this.trackerState.use3DDepth,
+        use3DDepth: this._shouldUseTrack3DDepth(),
         applyTilt3D: this.trackerState.trackTilt3D,
         autoTrim: true,
         maxEndFrame: srcLayer.endFrame,
+        projWidth: this.project.width,
+        projHeight: this.project.height,
         exitMode: this.trackerState.exitMode
       });
       this.selectedLayerId = target.id;
@@ -8428,7 +8621,7 @@ class MotionFlowApp {
       const keepKeys = [];
       for (const l of this.project.layers) {
         keepLayerIds.add(l.id);
-        keepKeys.push(l.id, `${l.id}__img`, `${l.id}__vid`, `${l.id}__autobg`, `${l.id}__bgblur`, `${l.id}__env`);
+        keepKeys.push(l.id, `${l.id}__img`, `${l.id}__vid`, `${l.id}__autobg`, `${l.id}__bgblur`, `${l.id}__env`, `${l.id}__charatlas`);
       }
       GsapMotionEngine.pruneCachesForProject(keepLayerIds);
       const keepSet = new Set(keepKeys);
@@ -10182,6 +10375,7 @@ class MotionFlowApp {
       },
       _pendingImportBatches: [],
       _coverImportIds: new Set(),
+      _skippedDuplicateIds: new Map(),
       _finalizeImportBatchIfReady: async (mediaId) => {
         const batches = window.__mfNative._pendingImportBatches || [];
         for (let bIdx = batches.length - 1; bIdx >= 0; bIdx--) {
@@ -10212,22 +10406,39 @@ class MotionFlowApp {
           return;
         }
         const batchIds = [];
+        const reusedReadyIds = [];
         for (let i = queuedItems.length - 1; i >= 0; i--) {
           const q = queuedItems[i];
           if (!q || !q.id) continue;
+          const dup = this.findDuplicateMediaItem(q, q.id);
+          if (dup) {
+            window.__mfNative._skippedDuplicateIds.set(q.id, dup.item.id);
+            this._logDuplicateMediaSkipped(q, dup);
+            if (intent !== 'library' && !batchIds.includes(dup.item.id)) {
+              batchIds.unshift(dup.item.id);
+              reusedReadyIds.push(dup.item.id);
+            }
+            continue;
+          }
           const isVideo = q.type === 'video';
           const placeholder = {
             id: q.id,
             name: q.name || 'Media',
             type: q.type || 'video',
             sizeBytes: Number(q.sizeBytes) || 0,
+            lastModified: Number(q.lastModified) || 0,
+            sourceUri: q.sourceUri || '',
+            originalUri: q.originalUri || '',
+            filePath: q.filePath || '',
+            originalPath: q.originalPath || '',
+            fileFingerprint: q.fileFingerprint || '',
             width: 0,
             height: 0,
             durationMs: 0,
             fps: 30,
             url: '',
             thumbUrl: '',
-            fileName: '',
+            fileName: q.fileName || '',
             importing: true,
             progressPct: 0,
             importStage: 'importing',
@@ -10244,14 +10455,20 @@ class MotionFlowApp {
           }
           batchIds.unshift(q.id);
         }
-        window.__mfNative._pendingImportBatches.push({ intent, itemIds: batchIds });
+        if (batchIds.length > 0) {
+          window.__mfNative._pendingImportBatches.push({ intent, itemIds: batchIds });
+        }
         this.rebuildMediaMap();
         this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
         this.openSheet('sheetMedia');
+        if (reusedReadyIds.length > 0 && intent !== 'library') {
+          window.__mfNative._finalizeImportBatchIfReady(reusedReadyIds[0]);
+        }
       },
       onMediaImportItemProgress: (mediaId, pct, stage) => {
         if (!mediaId) return;
         if (window.__mfNative._coverImportIds.has(mediaId)) return;
+        if (window.__mfNative._skippedDuplicateIds.has(mediaId)) return;
         const item = (this.mediaItems || []).find((m) => m && m.id === mediaId);
         if (!item) return;
         if (item.importStage === 'proxy' || item.importStage === 'ready' || item.importStage === 'error') return;
@@ -10276,6 +10493,18 @@ class MotionFlowApp {
             this.setCoverModalTab('frame');
             this._loadVideoIntoCoverScrubber(itemData.proxyUrl || itemData.url);
           }
+          return;
+        }
+        if (window.__mfNative._skippedDuplicateIds.has(itemData.id)) return;
+        const dupCopy = this.findDuplicateMediaItem(itemData, itemData.id);
+        if (dupCopy) {
+          window.__mfNative._skippedDuplicateIds.set(itemData.id, dupCopy.item.id);
+          this.mediaItems = (this.mediaItems || []).filter((m) => m && m.id !== itemData.id);
+          this._remapPendingImportBatchId(itemData.id, dupCopy.item.id);
+          this._logDuplicateMediaSkipped(itemData, dupCopy);
+          this.rebuildMediaMap();
+          this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
+          await window.__mfNative._finalizeImportBatchIfReady(dupCopy.item.id);
           return;
         }
         const idx = (this.mediaItems || []).findIndex((m) => m && m.id === itemData.id);
@@ -10306,6 +10535,23 @@ class MotionFlowApp {
             this.setCoverModalTab('frame');
             this._loadVideoIntoCoverScrubber(itemData.proxyUrl || itemData.url);
           }
+          return;
+        }
+        if (window.__mfNative._skippedDuplicateIds.has(itemData.id)) {
+          if (itemData.type !== 'video') {
+            window.__mfNative._skippedDuplicateIds.delete(itemData.id);
+          }
+          return;
+        }
+        const dupReady = this.findDuplicateMediaItem(itemData, itemData.id);
+        if (dupReady) {
+          window.__mfNative._skippedDuplicateIds.set(itemData.id, dupReady.item.id);
+          this.mediaItems = (this.mediaItems || []).filter((m) => m && m.id !== itemData.id);
+          this._remapPendingImportBatchId(itemData.id, dupReady.item.id);
+          this._logDuplicateMediaSkipped(itemData, dupReady);
+          this.rebuildMediaMap();
+          this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
+          await window.__mfNative._finalizeImportBatchIfReady(dupReady.item.id);
           return;
         }
         const idx = (this.mediaItems || []).findIndex((m) => m && m.id === itemData.id);
@@ -10344,7 +10590,7 @@ class MotionFlowApp {
         await window.__mfNative._finalizeImportBatchIfReady(readyItem.id);
       },
       onMediaProxyProgress: (mediaId, pct) => {
-        if (!mediaId) return;
+        if (!mediaId || window.__mfNative._skippedDuplicateIds.has(mediaId)) return;
         const item = (this.mediaItems || []).find((m) => m && m.id === mediaId);
         if (!item || item.importStage === 'error') return;
         const rawProxyPct = Math.max(0, Math.min(100, Number(pct) || 0));
@@ -10364,6 +10610,7 @@ class MotionFlowApp {
       },
       onMediaProxyError: async (mediaId, errMsg) => {
         if (!mediaId) return;
+        if (window.__mfNative._skippedDuplicateIds.delete(mediaId)) return;
         const item = (this.mediaItems || []).find((m) => m && m.id === mediaId);
         if (!item) return;
         const reason = String(errMsg || 'Pembuatan proxy gagal').trim();
@@ -10381,11 +10628,11 @@ class MotionFlowApp {
         this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
         this._updateProxySettingsStatusLabel();
         pushMfRuntimeLog('import', 'warn', `Proxy gagal untuk ${item.name}: ${reason}`, 'VideoProxyWorker');
-        this.showToast(`Proxy dilewati (${item.name}): ${reason}`);
         await window.__mfNative._finalizeImportBatchIfReady(item.id);
       },
       onMediaImportItemError: (mediaId, errMsg) => {
         window.__mfNative._coverImportIds.delete(mediaId);
+        if (window.__mfNative._skippedDuplicateIds.delete(mediaId)) return;
         const reason = String(errMsg || 'Gagal mengimpor media').trim();
         const existing = (this.mediaItems || []).find((m) => m && m.id === mediaId);
         if (existing) {
@@ -10412,6 +10659,7 @@ class MotionFlowApp {
       },
       onMediaProxyReady: async (proxyInfo) => {
         if (!proxyInfo || !proxyInfo.mediaId) return;
+        if (window.__mfNative._skippedDuplicateIds.delete(proxyInfo.mediaId)) return;
         const item = (this.mediaItems || []).find((m) => m && m.id === proxyInfo.mediaId);
         if (!item) return;
         item.proxyFileName = proxyInfo.proxyFileName || item.proxyFileName || '';
@@ -10535,6 +10783,14 @@ class MotionFlowApp {
                 `Menyimpan ${raw?.name || `Media ${idx + 1}`} (${idx + 1}/${totalItems})`
               );
               await this._yieldUiFrame();
+              const dup = this.findDuplicateMediaItem(raw, raw?.id);
+              if (dup) {
+                this._logDuplicateMediaSkipped(raw, dup);
+                if (intent !== 'library' && !imported.some((m) => m.id === dup.item.id)) {
+                  imported.push(dup.item);
+                }
+                continue;
+              }
               const item = { ...raw, addedAt: Date.now() };
               try {
                 await ProjectStorage.saveMediaItem(item);
@@ -10545,6 +10801,11 @@ class MotionFlowApp {
               imported.push(item);
             }
             this.rebuildMediaMap();
+            if (imported.length === 0) {
+              this.panels.renderMediaLibrary(this.mediaItems, { force: true });
+              report(100, 'Duplikat dilewati');
+              return;
+            }
 
             if (intent === 'replace_selected' && this.getSelectedLayer()) {
               report(85, 'Mengganti klip...');
@@ -10803,6 +11064,9 @@ class MotionFlowApp {
     this.renderer?.handleMemoryPressure?.(level, this.project, this.currentFrame);
     this.audioEngine?.pruneUnusedCaches?.(this.project);
     if (level >= 40) GsapMotionEngine.clearCaches();
+    if (level >= 60) {
+      try { SharedThreeWorld?.dispose?.(); } catch {}
+    }
     this._telemetryLogStore?.record(
       'ram',
       `Pemangkasan memori otomatis oleh sistem Android (level ${level})`,
@@ -11547,7 +11811,12 @@ class MotionFlowApp {
         if (Array.isArray(parsed)) nativeLogs = parsed;
       }
     } catch {}
-    const merged = [...nativeLogs, ..._mfJsRuntimeLogs]
+    let sharedLogs = [];
+    try {
+      const parsed = JSON.parse(localStorage.getItem(MF_SHARED_ACTIVITY_LOG_KEY) || '[]');
+      if (Array.isArray(parsed)) sharedLogs = parsed;
+    } catch {}
+    const merged = [...nativeLogs, ...sharedLogs, ..._mfJsRuntimeLogs]
       .filter((item) => item && item.message)
       .sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0));
     if (!catFilter || catFilter === 'all') return merged;
@@ -11897,9 +12166,9 @@ class MotionFlowApp {
     document.getElementById('btnRefreshAllLogs')?.addEventListener('click', () => this.renderAllLogsPane());
     document.getElementById('btnClearAllLogs')?.addEventListener('click', () => {
       _mfJsRuntimeLogs.length = 0;
+      try { localStorage.removeItem(MF_SHARED_ACTIVITY_LOG_KEY); } catch {}
       try { window.AndroidBridge?.clearRuntimeLogsNative?.(); } catch {}
       this.renderAllLogsPane();
-      this.showToast('Semua log latar belakang dibersihkan');
     });
     document.getElementById('btnCopyDebugLogs')?.addEventListener('click', () => {
       this.copyDebugLogsReport();
@@ -12948,7 +13217,8 @@ class MotionFlowApp {
         width: 400,
         height: 400,
         durationMs: 5000,
-        sizeBytes: f.size
+        sizeBytes: f.size,
+        lastModified: Number(f.lastModified) || 0
       }));
       if (this.importIntent !== 'model3d_add') {
         this.importIntent = 'model3d_add';

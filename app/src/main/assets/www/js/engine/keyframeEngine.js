@@ -229,18 +229,18 @@ export const EASING_TYPES = [
 ];
 
 export const CUBIC_BEZIER_PRESETS = [
-  { id: 'smooth', label: 'Smooth S', bezier: [0.25, 0.1, 0.25, 1.0] },
-  { id: 'snappy', label: 'Snap Out', bezier: [0.05, 0.96, 0.22, 1.0] },
-  { id: 'fastCut', label: 'Whip In', bezier: [0.84, 0.02, 0.95, 0.36] },
-  { id: 'overshoot', label: 'Pop Over', bezier: [0.34, 1.48, 0.62, 1.0] },
-  { id: 'anticipate', label: 'Deep Dip', bezier: [0.44, -0.48, 0.68, 1.0] },
-  { id: 'expoInOut', label: 'Hyper Step', bezier: [0.94, 0.0, 0.06, 1.0] },
-  { id: 'slowMoDrift', label: 'Plateau Hold', bezier: [0.1, 0.92, 0.9, 0.08] },
-  { id: 'elasticSnap', label: 'Double Kick', bezier: [0.2, 1.5, 0.48, 0.78] },
-  { id: 'backDip', label: 'Sling Bounce', bezier: [0.64, -0.44, 0.26, 1.44] },
-  { id: 'softGlide', label: 'Soft Glide', bezier: [0.12, 0.56, 0.32, 1.0] },
-  { id: 'sharpLate', label: 'Late Drop', bezier: [0.58, 0.04, 0.92, 0.76] },
-  { id: 'softBounce', label: 'Arch Rise', bezier: [0.28, 1.24, 0.52, 1.0] }
+  { id: 'linear', label: 'Linear', bezier: [0.00, 0.00, 1.00, 1.00] },
+  { id: 'easeOutExpo', label: 'Snap Out', bezier: [0.00, 1.00, 0.18, 1.00] },
+  { id: 'easeInExpo', label: 'Whip In', bezier: [0.82, 0.00, 1.00, 0.00] },
+  { id: 'easeInOutSine', label: 'Smooth S', bezier: [0.45, 0.00, 0.55, 1.00] },
+  { id: 'easeInOutExpo', label: 'Hyper Step', bezier: [0.98, 0.00, 0.02, 1.00] },
+  { id: 'slowMid', label: 'Slow Mid', bezier: [0.02, 0.96, 0.98, 0.04] },
+  { id: 'backOut', label: 'Pop Over', bezier: [0.18, 1.55, 0.48, 1.00] },
+  { id: 'backIn', label: 'Pull Back', bezier: [0.52, 0.00, 0.82, -0.55] },
+  { id: 'backInOut', label: 'Sling Shot', bezier: [0.68, -0.60, 0.32, 1.60] },
+  { id: 'rubberPeak', label: 'N-Wave', bezier: [0.04, 1.60, 0.96, -0.60] },
+  { id: 'earlyKick', label: 'Early Kick', bezier: [0.05, 1.38, 0.68, 0.52] },
+  { id: 'lateSnap', label: 'Late Snap', bezier: [0.32, 0.48, 0.95, -0.38] }
 ];
 
 export const ANIMATION_PRESETS = [
@@ -598,6 +598,30 @@ export const KeyframeEngine = {
       }
     }
     return Array.from(set).sort((a, b) => a - b);
+  },
+
+  getManualKeyframeFrames(layer) {
+    const set = new Set();
+    if (!layer?.keyframes) return [];
+    for (const arr of Object.values(layer.keyframes)) {
+      if (!Array.isArray(arr)) continue;
+      for (const k of arr) {
+        if (k.presetTag) continue;
+        set.add(Math.round(k.frame));
+      }
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  },
+
+  getManualKeyframeProps(layer) {
+    const props = [];
+    if (!layer?.keyframes) return props;
+    for (const [propKey, arr] of Object.entries(layer.keyframes)) {
+      if (!Array.isArray(arr)) continue;
+      const manualCount = arr.reduce((acc, k) => acc + (k.presetTag ? 0 : 1), 0);
+      if (manualCount >= 1) props.push({ key: propKey, count: manualCount });
+    }
+    return props;
   },
 
   getAllCameraKeyframeFrames(camera) {

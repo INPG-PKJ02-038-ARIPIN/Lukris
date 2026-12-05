@@ -271,22 +271,42 @@ export class CoreEngine {
   }
 
   showToast(message, tone = 'info') {
-    this.emit('toast', { message, tone });
-    if (typeof document === 'undefined') return;
-    const toastEl = document.getElementById('lukrisToast');
-    const msgEl = document.getElementById('lukrisToastMsg');
-    const iconEl = document.getElementById('lukrisToastIcon');
-    if (!toastEl || !msgEl) return;
-    msgEl.textContent = message;
-    if (iconEl) {
-      iconEl.className = tone === 'danger'
-        ? 'bi bi-exclamation-triangle-fill text-danger me-2'
-        : tone === 'success'
-          ? 'bi bi-check-circle-fill text-success me-2'
-          : 'bi bi-info-circle-fill text-info me-2';
-    }
-    if (window.bootstrap?.Toast) {
-      window.bootstrap.Toast.getOrCreateInstance(toastEl, { delay: 2400 }).show();
+    const cleanMsg = String(message || '').trim();
+    if (!cleanMsg) return;
+    this.emit('toast', { message: cleanMsg, tone });
+    const level = tone === 'danger' ? 'error' : tone === 'warning' ? 'warn' : 'info';
+    try {
+      if (typeof window !== 'undefined' && typeof window.__mfPushRuntimeLog === 'function') {
+        window.__mfPushRuntimeLog('activity', level, cleanMsg, 'Home');
+      } else if (typeof localStorage !== 'undefined') {
+        const key = 'lukris_shared_activity_logs_v1';
+        const now = Date.now();
+        const d = new Date(now);
+        const pad = (n) => String(n).padStart(2, '0');
+        const timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        let arr = [];
+        try {
+          const parsed = JSON.parse(localStorage.getItem(key) || '[]');
+          if (Array.isArray(parsed)) arr = parsed;
+        } catch {}
+        arr.push({
+          ts: now,
+          time: timeStr,
+          category: 'activity',
+          level,
+          message: cleanMsg.slice(0, 420),
+          source: 'Home'
+        });
+        if (arr.length > 120) arr = arr.slice(arr.length - 120);
+        localStorage.setItem(key, JSON.stringify(arr));
+      }
+    } catch {}
+    if (typeof document !== 'undefined') {
+      const toastEl = document.getElementById('lukrisToast');
+      if (toastEl) {
+        toastEl.classList.remove('show');
+        toastEl.classList.add('d-none');
+      }
     }
   }
 }

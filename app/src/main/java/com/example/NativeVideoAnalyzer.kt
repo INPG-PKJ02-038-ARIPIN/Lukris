@@ -916,8 +916,8 @@ class NativeVideoAnalyzer(
     ): JSONObject {
         val (handle, usedProxy) = resolveVideoHandle(params)
         return handle.use { h ->
-        val aw = params.optInt("aw", 224).coerceIn(120, 320)
-        val ah = params.optInt("ah", 140).coerceIn(84, 320)
+        val aw = params.optInt("aw", 384).coerceIn(120, 640)
+        val ah = params.optInt("ah", 240).coerceIn(84, 640)
         val projW = params.optDouble("projWidth", 1080.0).toFloat()
         val projH = params.optDouble("projHeight", 1920.0).toFloat()
         val analysisScale = params.optDouble("analysisScale", 0.25).toFloat()
@@ -1080,8 +1080,8 @@ class NativeVideoAnalyzer(
     ): JSONObject {
         val (handle, usedProxy) = resolveVideoHandle(params)
         return handle.use { h ->
-        val aw = params.optInt("aw", 224).coerceIn(120, 320)
-        val ah = params.optInt("ah", 140).coerceIn(84, 320)
+        val aw = params.optInt("aw", 360).coerceIn(120, 512)
+        val ah = params.optInt("ah", 224).coerceIn(84, 512)
         val projW = params.optDouble("projWidth", 1080.0).toFloat()
         val projH = params.optDouble("projHeight", 1920.0).toFloat()
         val analysisScale = params.optDouble("analysisScale", 0.25)
@@ -1322,8 +1322,8 @@ class NativeVideoAnalyzer(
     ): JSONObject {
         val (handle, usedProxy) = resolveVideoHandle(params)
         return handle.use { h ->
-            val aw = params.optInt("aw", 224).coerceIn(120, 360)
-            val ah = params.optInt("ah", 140).coerceIn(84, 360)
+            val aw = params.optInt("aw", 384).coerceIn(120, 640)
+            val ah = params.optInt("ah", 240).coerceIn(84, 640)
             val maxPoints = params.optInt("maxPoints", 28).coerceIn(6, 80)
             val projW = params.optDouble("projWidth", 1080.0)
             val projH = params.optDouble("projHeight", 1920.0)
@@ -1400,8 +1400,8 @@ class NativeVideoAnalyzer(
     ): JSONObject {
         val (handle, usedProxy) = resolveVideoHandle(params)
         return handle.use { h ->
-            val aw = params.optInt("aw", 240).coerceIn(128, 360)
-            val ah = params.optInt("ah", 144).coerceIn(96, 360)
+            val aw = params.optInt("aw", 360).coerceIn(128, 512)
+            val ah = params.optInt("ah", 224).coerceIn(96, 512)
             val projW = params.optDouble("projWidth", 1080.0)
             val projH = params.optDouble("projHeight", 1920.0)
             val analysisScale = params.optDouble("analysisScale", 0.25)

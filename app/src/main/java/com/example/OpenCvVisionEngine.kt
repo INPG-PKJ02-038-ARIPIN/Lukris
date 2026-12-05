@@ -112,7 +112,15 @@ object OpenCvVisionEngine {
         return mat
     }
 
-    private val lkCriteria = TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 20, 0.03)
+    private val lkCriteria = TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 30, 0.01)
+    private val subPixCriteria = TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 24, 0.01)
+
+    private fun wrapAngleDeg(deg: Double): Double {
+        var d = deg
+        while (d > 180.0) d -= 360.0
+        while (d < -180.0) d += 360.0
+        return d
+    }
 
     /**
      * Estimates inter-frame camera motion (dx, dy, dRot, shearX, 8-band rolling shutter meshRows)
@@ -367,6 +375,24 @@ object OpenCvVisionEngine {
                     relaxed.release()
                 }
             }
+            if (arr.isNotEmpty()) {
+                val refined = MatOfPoint2f(*arr)
+                try {
+                    Imgproc.cornerSubPix(mat, refined, Size(5.0, 5.0), Size(-1.0, -1.0), subPixCriteria)
+                    val rArr = refined.toArray()
+                    if (rArr.size == arr.size) {
+                        for (i in rArr.indices) {
+                            val rp = rArr[i]
+                            if (rp.x.isFinite() && rp.y.isFinite() && rp.x >= 2.0 && rp.x <= width - 3.0 && rp.y >= 2.0 && rp.y <= height - 3.0) {
+                                arr[i] = rp
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    refined.release()
+                }
+            }
             return arr.mapIndexed { idx, p ->
                 NativeVisionAlgorithms.FeaturePoint(
                     x = p.x.toFloat(),
@@ -441,24 +467,118 @@ object OpenCvVisionEngine {
             else -> max(1, frames.size - 1)
         }
         var doneSteps = 0
-        val maxFbErr = max(1.8, min(aw, ah) * 0.015)
+        val maxFbErr = clampD(min(aw, ah) * 0.0065, 0.85, 2.0)
         val maxJump = max(aw, ah) * 0.25
-        val winSize = Size(17.0, 17.0)
+        val winDim = clampD(min(aw, ah) * 0.075, 17.0, 25.0).roundToInt().let { if (it % 2 == 0) it + 1 else it }
+        val winSize = Size(winDim.toDouble(), winDim.toDouble())
+        val pyrLevels = 4
+        val edgeMargin = max(6.0, winDim * 0.42)
         val fovRad = Math.toRadians(45.0)
         val camDist = (projHeight * 0.5) / kotlin.math.tan(fovRad * 0.5)
         val byteScratch = ByteArray(aw * ah)
 
+        // When only 1 seed is tracked, augment LK with 4 local satellite probes around the seed
+        // so camera push-in/zoom still produces real optical-flow scale magnification & roll.
+        val useSingleSatRing = nSeeds == 1
+        val satRad = clampD(min(aw, ah) * 0.065, 10.0, 26.0)
+        val satOffsets = arrayOf(
+            Point(satRad, 0.0),
+            Point(-satRad, 0.0),
+            Point(0.0, satRad),
+            Point(0.0, -satRad)
+        )
+
+        data class StepSim(val scale: Double, val dRotDeg: Double)
+
+        fun computeStepSim(
+            okIds: List<Int>,
+            prevPts: List<Point>,
+            nextPts: List<Point>,
+            maxNeighborDist: Double
+        ): Map<Int, StepSim> {
+            val m = okIds.size
+            if (m < 2) return emptyMap()
+            val globalRatios = ArrayList<Double>(m * m / 2)
+            val globalAngs = ArrayList<Double>(m * m / 2)
+            val perRatios = Array(m) { ArrayList<Double>() }
+            val perAngs = Array(m) { ArrayList<Double>() }
+            val minBaseDist = max(6.0, min(aw, ah) * 0.028)
+            for (a in 0 until m) {
+                for (b in a + 1 until m) {
+                    val pdx = prevPts[b].x - prevPts[a].x
+                    val pdy = prevPts[b].y - prevPts[a].y
+                    val dp = hypot(pdx, pdy)
+                    if (dp < minBaseDist) continue
+                    val ndx = nextPts[b].x - nextPts[a].x
+                    val ndy = nextPts[b].y - nextPts[a].y
+                    val dn = hypot(ndx, ndy)
+                    if (!dn.isFinite() || dn <= 1.0) continue
+                    val ratio = dn / dp
+                    val dAng = wrapAngleDeg(Math.toDegrees(atan2(ndy, ndx) - atan2(pdy, pdx)))
+                    if (ratio in 0.78..1.28 && abs(dAng) <= 18.0) {
+                        globalRatios.add(ratio)
+                        globalAngs.add(dAng)
+                        if (dp <= maxNeighborDist) {
+                            perRatios[a].add(ratio)
+                            perRatios[b].add(ratio)
+                            perAngs[a].add(dAng)
+                            perAngs[b].add(dAng)
+                        }
+                    }
+                }
+            }
+            if (globalRatios.isEmpty()) return emptyMap()
+            globalRatios.sort()
+            globalAngs.sort()
+            val globalMed = globalRatios[globalRatios.size / 2]
+            val globalAngMed = globalAngs[globalAngs.size / 2]
+            val out = HashMap<Int, StepSim>(m)
+            for (i in 0 until m) {
+                val local = perRatios[i]
+                val rawSc = if (local.size >= 2) {
+                    local.sort()
+                    local[local.size / 2] * 0.72 + globalMed * 0.28
+                } else {
+                    globalMed
+                }
+                val lAng = perAngs[i]
+                val rawAng = if (lAng.size >= 2) {
+                    lAng.sort()
+                    lAng[lAng.size / 2] * 0.72 + globalAngMed * 0.28
+                } else {
+                    globalAngMed
+                }
+                out[okIds[i]] = StepSim(
+                    scale = clampD(rawSc, 0.85, 1.18),
+                    dRotDeg = clampD(rawAng, -12.0, 12.0)
+                )
+            }
+            return out
+        }
+
         fun runSweep(stepDir: Int) {
             val curX = DoubleArray(nSeeds) { toAx(seeds[it].projX) }
             val curY = DoubleArray(nSeeds) { toAy(seeds[it].projY) }
+            val curScale = DoubleArray(nSeeds) { 1.0 }
+            val prevStepScale = DoubleArray(nSeeds) { 1.0 }
+            val curRotDeg = DoubleArray(nSeeds) { 0.0 }
             val vx = DoubleArray(nSeeds)
             val vy = DoubleArray(nSeeds)
             val alive = BooleanArray(nSeeds) { true }
             val coastStreak = IntArray(nSeeds)
 
+            // Scale-adaptive reference frame to suppress cumulative frame-to-frame LK drift
+            val refX = curX.copyOf()
+            val refY = curY.copyOf()
+            val refScale = DoubleArray(nSeeds) { 1.0 }
+            val refValid = BooleanArray(nSeeds) { true }
+            var stepsSinceRef = 0
+
             val prevMat = Mat(ah, aw, CvType.CV_8UC1)
             val curMat = Mat(ah, aw, CvType.CV_8UC1)
+            val refMat = Mat(ah, aw, CvType.CV_8UC1)
             fillGrayMat(grays[anchorIdx], aw, ah, prevMat, byteScratch)
+            prevMat.copyTo(refMat)
 
             try {
                 var idx = anchorIdx + stepDir
@@ -475,16 +595,42 @@ object OpenCvVisionEngine {
                     for (i in 0 until nSeeds) if (alive[i]) activeIndices.add(i)
                     if (activeIndices.isEmpty()) break
 
-                    val prevArr = Array(activeIndices.size) { k ->
-                        val si = activeIndices[k]
-                        Point(curX[si], curY[si])
+                    val satActive = ArrayList<Point>(4)
+                    if (useSingleSatRing && activeIndices.size == 1) {
+                        val sx0 = curX[0]
+                        val sy0 = curY[0]
+                        for (off in satOffsets) {
+                            val px = sx0 + off.x
+                            val py = sy0 + off.y
+                            if (px > edgeMargin && px < aw - edgeMargin && py > edgeMargin && py < ah - edgeMargin) {
+                                satActive.add(Point(px, py))
+                            }
+                        }
                     }
-                    val initNextArr = Array(activeIndices.size) { k ->
-                        val si = activeIndices[k]
-                        Point(
-                            clampD(curX[si] + vx[si], 1.0, (aw - 2).toDouble()),
-                            clampD(curY[si] + vy[si], 1.0, (ah - 2).toDouble())
-                        )
+
+                    val totalLk = activeIndices.size + satActive.size
+                    val prevArr = Array(totalLk) { k ->
+                        if (k < activeIndices.size) {
+                            val si = activeIndices[k]
+                            Point(curX[si], curY[si])
+                        } else {
+                            satActive[k - activeIndices.size]
+                        }
+                    }
+                    val initNextArr = Array(totalLk) { k ->
+                        if (k < activeIndices.size) {
+                            val si = activeIndices[k]
+                            Point(
+                                clampD(curX[si] + vx[si], 1.0, (aw - 2).toDouble()),
+                                clampD(curY[si] + vy[si], 1.0, (ah - 2).toDouble())
+                            )
+                        } else {
+                            val sp = satActive[k - activeIndices.size]
+                            Point(
+                                clampD(sp.x + vx[0], 1.0, (aw - 2).toDouble()),
+                                clampD(sp.y + vy[0], 1.0, (ah - 2).toDouble())
+                            )
+                        }
                     }
 
                     val pMat = MatOfPoint2f(*prevArr)
@@ -497,15 +643,22 @@ object OpenCvVisionEngine {
 
                     try {
                         Video.calcOpticalFlowPyrLK(
-                            prevMat, curMat, pMat, nMat, stF, errF, winSize, 3, lkCriteria,
+                            prevMat, curMat, pMat, nMat, stF, errF, winSize, pyrLevels, lkCriteria,
                             Video.OPTFLOW_USE_INITIAL_FLOW, 1e-4
                         )
-                        Video.calcOpticalFlowPyrLK(curMat, prevMat, nMat, bMat, stB, errB, winSize, 3, lkCriteria)
+                        Video.calcOpticalFlowPyrLK(curMat, prevMat, nMat, bMat, stB, errB, winSize, pyrLevels, lkCriteria)
 
                         val nextPts = nMat.toArray()
                         val backPts = bMat.toArray()
                         val sf = stF.toArray()
                         val sb = stB.toArray()
+
+                        val okIds = ArrayList<Int>(activeIndices.size)
+                        val okPrev = ArrayList<Point>(activeIndices.size)
+                        val okNext = ArrayList<Point>(activeIndices.size)
+                        val okConfs = HashMap<Int, Double>(activeIndices.size)
+                        val okHitEdge = HashMap<Int, Boolean>(activeIndices.size)
+                        val okNextMap = HashMap<Int, Point>(activeIndices.size)
 
                         for (k in activeIndices.indices) {
                             val si = activeIndices[k]
@@ -515,24 +668,148 @@ object OpenCvVisionEngine {
                             val okStatus = sf.getOrNull(k)?.toInt() == 1 && sb.getOrNull(k)?.toInt() == 1
                             val fbErr = if (okStatus && b.x.isFinite() && b.y.isFinite()) hypot(p.x - b.x, p.y - b.y) else 999.0
                             val jump = if (okStatus && n.x.isFinite() && n.y.isFinite()) hypot(n.x - p.x, n.y - p.y) else 999.0
-                            val hitEdge = n.x <= 3.0 || n.x >= aw - 4.0 || n.y <= 3.0 || n.y >= ah - 4.0
-
+                            val hitEdge = !n.x.isFinite() || !n.y.isFinite() ||
+                                n.x <= edgeMargin || n.x >= aw - edgeMargin ||
+                                n.y <= edgeMargin || n.y >= ah - edgeMargin
                             if (okStatus && fbErr <= maxFbErr && jump <= maxJump) {
+                                okIds.add(si)
+                                okPrev.add(p)
+                                okNext.add(n)
+                                okNextMap[si] = n
+                                okConfs[si] = clampD(1.0 - (fbErr / (maxFbErr * 1.35)), 0.35, 1.0)
+                                okHitEdge[si] = hitEdge
+                            }
+                        }
+
+                        // Drift-cancelling re-lock against reference keyframe (when scale drift < 12%)
+                        stepsSinceRef++
+                        if (stepsSinceRef >= 3 && okIds.isNotEmpty()) {
+                            val relockIds = okIds.filter { si ->
+                                refValid[si] && okHitEdge[si] != true &&
+                                    (curScale[si] / max(0.1, refScale[si])) in 0.88..1.12
+                            }
+                            if (relockIds.isNotEmpty()) {
+                                val rPrev = Array(relockIds.size) { j -> Point(refX[relockIds[j]], refY[relockIds[j]]) }
+                                val rInit = Array(relockIds.size) { j ->
+                                    val np = okNextMap[relockIds[j]]!!
+                                    Point(np.x, np.y)
+                                }
+                                val rpMat = MatOfPoint2f(*rPrev)
+                                val rnMat = MatOfPoint2f(*rInit)
+                                val rbMat = MatOfPoint2f()
+                                val rsf = MatOfByte()
+                                val rsb = MatOfByte()
+                                val refErrF = MatOfFloat()
+                                val refErrB = MatOfFloat()
+                                try {
+                                    Video.calcOpticalFlowPyrLK(
+                                        refMat, curMat, rpMat, rnMat, rsf, refErrF, winSize, pyrLevels, lkCriteria,
+                                        Video.OPTFLOW_USE_INITIAL_FLOW, 1e-4
+                                    )
+                                    Video.calcOpticalFlowPyrLK(curMat, refMat, rnMat, rbMat, rsb, refErrB, winSize, pyrLevels, lkCriteria)
+                                    val rNext = rnMat.toArray()
+                                    val rBack = rbMat.toArray()
+                                    val rsfA = rsf.toArray()
+                                    val rsbA = rsb.toArray()
+                                    for (j in relockIds.indices) {
+                                        val si = relockIds[j]
+                                        val okR = rsfA.getOrNull(j)?.toInt() == 1 && rsbA.getOrNull(j)?.toInt() == 1
+                                        if (!okR) continue
+                                        val rn = rNext[j]
+                                        val rb = rBack[j]
+                                        if (!rn.x.isFinite() || !rn.y.isFinite() || !rb.x.isFinite() || !rb.y.isFinite()) continue
+                                        val rFb = hypot(rPrev[j].x - rb.x, rPrev[j].y - rb.y)
+                                        val curPt = okNextMap[si] ?: continue
+                                        val delta = hypot(rn.x - curPt.x, rn.y - curPt.y)
+                                        if (rFb <= maxFbErr * 1.15 && delta <= max(2.8, min(aw, ah) * 0.012)) {
+                                            val blended = Point(curPt.x * 0.35 + rn.x * 0.65, curPt.y * 0.35 + rn.y * 0.65)
+                                            okNextMap[si] = blended
+                                            val posInOk = okIds.indexOf(si)
+                                            if (posInOk >= 0) okNext[posInOk] = blended
+                                        }
+                                    }
+                                } finally {
+                                    rpMat.release()
+                                    rnMat.release()
+                                    rbMat.release()
+                                    rsf.release()
+                                    rsb.release()
+                                    refErrF.release()
+                                    refErrB.release()
+                                }
+                            }
+                        }
+
+                        // Compute per-point optical-flow expansion scale & roll rotation
+                        val stepSimMap = if (useSingleSatRing && okIds.size == 1) {
+                            val p0 = okPrev[0]
+                            val n0 = okNext[0]
+                            val ratios = ArrayList<Double>(4)
+                            val angs = ArrayList<Double>(4)
+                            for (sIdx in satActive.indices) {
+                                val k = activeIndices.size + sIdx
+                                val okS = sf.getOrNull(k)?.toInt() == 1 && sb.getOrNull(k)?.toInt() == 1
+                                if (!okS) continue
+                                val sp = prevArr[k]
+                                val sn = nextPts[k]
+                                val sbPt = backPts[k]
+                                if (!sn.x.isFinite() || !sn.y.isFinite() || !sbPt.x.isFinite() || !sbPt.y.isFinite()) continue
+                                if (hypot(sp.x - sbPt.x, sp.y - sbPt.y) > maxFbErr * 1.4) continue
+                                val pdx = sp.x - p0.x
+                                val pdy = sp.y - p0.y
+                                val dp = hypot(pdx, pdy)
+                                val ndx = sn.x - n0.x
+                                val ndy = sn.y - n0.y
+                                val dn = hypot(ndx, ndy)
+                                if (dp >= 4.0 && dn > 1.0) {
+                                    val r = dn / dp
+                                    val da = wrapAngleDeg(Math.toDegrees(atan2(ndy, ndx) - atan2(pdy, pdx)))
+                                    if (r in 0.85..1.18 && abs(da) <= 15.0) {
+                                        ratios.add(r)
+                                        angs.add(da)
+                                    }
+                                }
+                            }
+                            if (ratios.size >= 2) {
+                                ratios.sort()
+                                angs.sort()
+                                mapOf(0 to StepSim(clampD(ratios[ratios.size / 2], 0.88, 1.15), clampD(angs[angs.size / 2], -10.0, 10.0)))
+                            } else emptyMap()
+                        } else {
+                            computeStepSim(okIds, okPrev, okNext, max(aw, ah) * 0.55)
+                        }
+
+                        var needRefRefresh = stepsSinceRef >= 10
+                        for (k in activeIndices.indices) {
+                            val si = activeIndices[k]
+                            val n = okNextMap[si]
+                            if (n != null) {
+                                val hitEdge = okHitEdge[si] == true
                                 val stepVx = n.x - curX[si]
                                 val stepVy = n.y - curY[si]
-                                vx[si] = vx[si] * 0.35 + stepVx * 0.65
-                                vy[si] = vy[si] * 0.35 + stepVy * 0.65
-                                curX[si] = clampD(n.x, 1.0, (aw - 2).toDouble())
-                                curY[si] = clampD(n.y, 1.0, (ah - 2).toDouble())
+                                vx[si] = vx[si] * 0.25 + stepVx * 0.75
+                                vy[si] = vy[si] * 0.25 + stepVy * 0.75
+                                curX[si] = n.x
+                                curY[si] = n.y
                                 coastStreak[si] = 0
-                                val conf = clampD(1.0 - (fbErr / (maxFbErr * 1.35)), 0.35, 1.0)
+                                val sim = stepSimMap[si]
+                                val rawStepSc = sim?.scale ?: 1.0
+                                val smoothedStepSc = prevStepScale[si] * 0.2 + rawStepSc * 0.8
+                                prevStepScale[si] = smoothedStepSc
+                                curScale[si] = clampD(curScale[si] * smoothedStepSc, 0.25, 6.0)
+                                curRotDeg[si] = clampD(curRotDeg[si] + (sim?.dRotDeg ?: 0.0), -180.0, 180.0)
+                                if ((curScale[si] / max(0.1, refScale[si])) !in 0.89..1.11) {
+                                    needRefRefresh = true
+                                }
+                                val depthZ = camDist * (1.0 - 1.0 / curScale[si])
                                 sampleMaps[si][fNum] = NativeVisionAlgorithms.TrackSample(
                                     frame = fNum,
                                     x = r1(toPx(curX[si])),
                                     y = r1(toPy(curY[si])),
-                                    z = r1(camDist * 0.0),
-                                    scale = 1.0,
-                                    score = r2(conf),
+                                    z = r1(depthZ),
+                                    scale = r3(curScale[si]),
+                                    rotation = r2(curRotDeg[si]),
+                                    score = r2(okConfs[si] ?: 0.8),
                                     coasting = false
                                 )
                                 if (hitEdge) {
@@ -540,26 +817,47 @@ object OpenCvVisionEngine {
                                     alive[si] = false
                                 }
                             } else {
-                                val nearEdge = curX[si] <= aw * 0.05 || curX[si] >= aw * 0.95 ||
-                                    curY[si] <= ah * 0.05 || curY[si] >= ah * 0.95
-                                if (!nearEdge && coastStreak[si] < maxCoastFrames) {
+                                refValid[si] = false
+                                val nextPredX = curX[si] + vx[si]
+                                val nextPredY = curY[si] + vy[si]
+                                val leavesEdge = nextPredX <= edgeMargin || nextPredX >= aw - edgeMargin ||
+                                    nextPredY <= edgeMargin || nextPredY >= ah - edgeMargin
+                                val nearEdge = curX[si] <= aw * 0.08 || curX[si] >= aw * 0.92 ||
+                                    curY[si] <= ah * 0.08 || curY[si] >= ah * 0.92
+                                if (!nearEdge && !leavesEdge && coastStreak[si] < maxCoastFrames) {
                                     coastStreak[si]++
-                                    curX[si] = clampD(curX[si] + vx[si], 1.0, (aw - 2).toDouble())
-                                    curY[si] = clampD(curY[si] + vy[si], 1.0, (ah - 2).toDouble())
-                                    vx[si] *= 0.9
-                                    vy[si] *= 0.9
+                                    curX[si] = nextPredX
+                                    curY[si] = nextPredY
+                                    curScale[si] = clampD(curScale[si] * prevStepScale[si], 0.25, 6.0)
+                                    val depthZ = camDist * (1.0 - 1.0 / curScale[si])
+                                    vx[si] *= 0.92
+                                    vy[si] *= 0.92
                                     sampleMaps[si][fNum] = NativeVisionAlgorithms.TrackSample(
                                         frame = fNum,
                                         x = r1(toPx(curX[si])),
                                         y = r1(toPy(curY[si])),
-                                        z = 0.0,
-                                        scale = 1.0,
+                                        z = r1(depthZ),
+                                        scale = r3(curScale[si]),
+                                        rotation = r2(curRotDeg[si]),
                                         score = r2(max(0.15, 0.45 - coastStreak[si] * 0.05)),
                                         coasting = true
                                     )
                                 } else {
-                                    exitedFlags[si] = hitEdge || nearEdge
+                                    exitedFlags[si] = leavesEdge || nearEdge
                                     alive[si] = false
+                                }
+                            }
+                        }
+                        if (needRefRefresh && okIds.isNotEmpty()) {
+                            curMat.copyTo(refMat)
+                            stepsSinceRef = 0
+                            for (si in 0 until nSeeds) {
+                                val goodNow = okNextMap.containsKey(si) && okHitEdge[si] != true
+                                refValid[si] = goodNow
+                                if (goodNow) {
+                                    refX[si] = curX[si]
+                                    refY[si] = curY[si]
+                                    refScale[si] = curScale[si]
                                 }
                             }
                         }
@@ -583,6 +881,7 @@ object OpenCvVisionEngine {
             } finally {
                 prevMat.release()
                 curMat.release()
+                refMat.release()
             }
         }
 
@@ -969,6 +1268,9 @@ object OpenCvVisionEngine {
             val label: String,
             var curAx: Double,
             var curAy: Double,
+            var curScale: Double = 1.0,
+            var prevStepScale: Double = 1.0,
+            var curRotDeg: Double = 0.0,
             var vx: Double = 0.0,
             var vy: Double = 0.0,
             val colorHex: String,
@@ -984,8 +1286,11 @@ object OpenCvVisionEngine {
         private var prevFrameNum = -1
         private var prevMat: Mat? = null
         private val byteScratch = ByteArray(aw * ah)
-        private val maxFbErr = max(1.6, min(aw, ah) * 0.015)
-        private val winSize = Size(15.0, 15.0)
+        private val maxFbErr = clampD(min(aw, ah) * 0.0065, 0.85, 2.0)
+        private val winDim = clampD(min(aw, ah) * 0.072, 17.0, 25.0).roundToInt().let { if (it % 2 == 0) it + 1 else it }
+        private val winSize = Size(winDim.toDouble(), winDim.toDouble())
+        private val pyrLevels = 4
+        private val edgeMargin = max(6.0, winDim * 0.42)
         private val camDist = (projHeight * 0.5) / kotlin.math.tan(Math.toRadians(22.5))
 
         private fun toPx(ax: Double): Double = ax * projScaleX + projOffsetX
@@ -1062,71 +1367,161 @@ object OpenCvVisionEngine {
 
                 try {
                     Video.calcOpticalFlowPyrLK(
-                        pm, curMat, pMat, nMat, stF, errF, winSize, 3, lkCriteria,
+                        pm, curMat, pMat, nMat, stF, errF, winSize, pyrLevels, lkCriteria,
                         Video.OPTFLOW_USE_INITIAL_FLOW, 1e-4
                     )
-                    Video.calcOpticalFlowPyrLK(curMat, pm, nMat, bMat, stB, errB, winSize, 3, lkCriteria)
+                    Video.calcOpticalFlowPyrLK(curMat, pm, nMat, bMat, stB, errB, winSize, pyrLevels, lkCriteria)
                     val nextPts = nMat.toArray()
                     val backPts = bMat.toArray()
                     val sf = stF.toArray()
                     val sb = stB.toArray()
                     val maxStep = max(aw, ah) * 0.25
 
+                    val okIdx = ArrayList<Int>(activeTracks.size)
+                    val okConfs = DoubleArray(activeTracks.size)
+                    val okHit = BooleanArray(activeTracks.size)
+                    val isOk = BooleanArray(activeTracks.size)
+
                     for (i in activeTracks.indices) {
-                        val trk = activeTracks[i]
                         val p = prevArr[i]
                         val n = nextPts[i]
                         val b = backPts[i]
                         val ok = sf.getOrNull(i)?.toInt() == 1 && sb.getOrNull(i)?.toInt() == 1
                         val fbErr = if (ok && b.x.isFinite() && b.y.isFinite()) hypot(p.x - b.x, p.y - b.y) else 999.0
                         val jump = if (ok && n.x.isFinite() && n.y.isFinite()) hypot(n.x - p.x, n.y - p.y) else 999.0
-                        val hitEdge = n.x <= 4.0 || n.x >= aw - 5.0 || n.y <= 4.0 || n.y >= ah - 5.0
-
+                        val hitEdge = !n.x.isFinite() || !n.y.isFinite() ||
+                            n.x <= edgeMargin || n.x >= aw - edgeMargin ||
+                            n.y <= edgeMargin || n.y >= ah - edgeMargin
                         if (ok && fbErr <= maxFbErr && jump <= maxStep) {
-                            trk.vx = trk.vx * 0.35 + ((n.x - trk.curAx) / frameDelta) * 0.65
-                            trk.vy = trk.vy * 0.35 + ((n.y - trk.curAy) / frameDelta) * 0.65
-                            trk.curAx = clampD(n.x, 1.0, (aw - 2).toDouble())
-                            trk.curAy = clampD(n.y, 1.0, (ah - 2).toDouble())
+                            isOk[i] = true
+                            okIdx.add(i)
+                            okConfs[i] = clampD(1.0 - (fbErr / (maxFbErr * 1.35)), 0.4, 1.0)
+                            okHit[i] = hitEdge
+                        }
+                    }
+
+                    // Estimate per-track expansion ratio & camera roll delta from co-moving neighbor pairs
+                    val stepScales = DoubleArray(activeTracks.size) { 1.0 }
+                    val stepRots = DoubleArray(activeTracks.size) { 0.0 }
+                    if (okIdx.size >= 2) {
+                        val minBaseDist = max(8.0, min(aw, ah) * 0.04)
+                        val maxLocalDist = max(aw, ah) * 0.52
+                        val globalRatios = ArrayList<Double>()
+                        val globalAngs = ArrayList<Double>()
+                        val localRatios = Array(activeTracks.size) { ArrayList<Double>() }
+                        val localAngs = Array(activeTracks.size) { ArrayList<Double>() }
+                        for (a in 0 until okIdx.size) {
+                            val ia = okIdx[a]
+                            for (b in a + 1 until okIdx.size) {
+                                val ib = okIdx[b]
+                                val pdx = prevArr[ib].x - prevArr[ia].x
+                                val pdy = prevArr[ib].y - prevArr[ia].y
+                                val dp = hypot(pdx, pdy)
+                                if (dp < minBaseDist) continue
+                                val ndx = nextPts[ib].x - nextPts[ia].x
+                                val ndy = nextPts[ib].y - nextPts[ia].y
+                                val dn = hypot(ndx, ndy)
+                                if (!dn.isFinite() || dn <= 1.0) continue
+                                val r = dn / dp
+                                val dAng = wrapAngleDeg(Math.toDegrees(atan2(ndy, ndx) - atan2(pdy, pdx)))
+                                if (r in 0.78..1.28 && abs(dAng) <= 18.0) {
+                                    globalRatios.add(r)
+                                    globalAngs.add(dAng)
+                                    if (dp <= maxLocalDist) {
+                                        localRatios[ia].add(r)
+                                        localRatios[ib].add(r)
+                                        localAngs[ia].add(dAng)
+                                        localAngs[ib].add(dAng)
+                                    }
+                                }
+                            }
+                        }
+                        if (globalRatios.isNotEmpty()) {
+                            globalRatios.sort()
+                            globalAngs.sort()
+                            val gMed = globalRatios[globalRatios.size / 2]
+                            val gAngMed = globalAngs[globalAngs.size / 2]
+                            for (idxOk in okIdx) {
+                                val loc = localRatios[idxOk]
+                                val raw = if (loc.size >= 2) {
+                                    loc.sort()
+                                    loc[loc.size / 2] * 0.72 + gMed * 0.28
+                                } else {
+                                    gMed
+                                }
+                                val lAng = localAngs[idxOk]
+                                val rawAng = if (lAng.size >= 2) {
+                                    lAng.sort()
+                                    lAng[lAng.size / 2] * 0.72 + gAngMed * 0.28
+                                } else {
+                                    gAngMed
+                                }
+                                stepScales[idxOk] = clampD(raw, 0.85, 1.18)
+                                stepRots[idxOk] = clampD(rawAng, -12.0, 12.0)
+                            }
+                        }
+                    }
+
+                    for (i in activeTracks.indices) {
+                        val trk = activeTracks[i]
+                        if (isOk[i]) {
+                            val n = nextPts[i]
+                            trk.vx = trk.vx * 0.25 + ((n.x - trk.curAx) / frameDelta) * 0.75
+                            trk.vy = trk.vy * 0.25 + ((n.y - trk.curAy) / frameDelta) * 0.75
+                            trk.curAx = n.x
+                            trk.curAy = n.y
                             trk.coastStreak = 0
-                            val conf = clampD(1.0 - (fbErr / (maxFbErr * 1.35)), 0.4, 1.0)
+                            val perFrameSc = Math.pow(stepScales[i], 1.0 / frameDelta)
+                            trk.prevStepScale = trk.prevStepScale * 0.2 + perFrameSc * 0.8
+                            trk.curScale = clampD(trk.curScale * stepScales[i], 0.25, 6.0)
+                            trk.curRotDeg = clampD(trk.curRotDeg + stepRots[i], -180.0, 180.0)
+                            val depthZ = camDist * (1.0 - 1.0 / trk.curScale)
                             trk.points.add(
                                 NativeVisionAlgorithms.TrackSample(
                                     frame = frameNum,
                                     x = r1(toPx(trk.curAx)),
                                     y = r1(toPy(trk.curAy)),
-                                    z = r1(camDist * 0.0),
-                                    scale = 1.0,
-                                    score = r2(conf),
+                                    z = r1(depthZ),
+                                    scale = r3(trk.curScale),
+                                    rotation = r2(trk.curRotDeg),
+                                    score = r2(okConfs[i]),
                                     coasting = false
                                 )
                             )
-                            if (hitEdge) {
+                            if (okHit[i]) {
                                 trk.exitedEdge = true
                                 finishedTracks.add(trk)
                             } else {
                                 keep.add(trk)
                             }
                         } else {
-                            val nearEdge = trk.curAx <= aw * 0.05 || trk.curAx >= aw * 0.95 ||
-                                trk.curAy <= ah * 0.05 || trk.curAy >= ah * 0.95
-                            if (!nearEdge && trk.coastStreak < 2) {
+                            val predX = trk.curAx + trk.vx * frameDelta
+                            val predY = trk.curAy + trk.vy * frameDelta
+                            val leavesEdge = predX <= edgeMargin || predX >= aw - edgeMargin ||
+                                predY <= edgeMargin || predY >= ah - edgeMargin
+                            val nearEdge = trk.curAx <= aw * 0.08 || trk.curAx >= aw * 0.92 ||
+                                trk.curAy <= ah * 0.08 || trk.curAy >= ah * 0.92
+                            if (!nearEdge && !leavesEdge && trk.coastStreak < 2) {
                                 trk.coastStreak++
-                                trk.curAx = clampD(trk.curAx + trk.vx * frameDelta, 1.0, (aw - 2).toDouble())
-                                trk.curAy = clampD(trk.curAy + trk.vy * frameDelta, 1.0, (ah - 2).toDouble())
+                                trk.curAx = predX
+                                trk.curAy = predY
+                                trk.curScale = clampD(trk.curScale * Math.pow(trk.prevStepScale, frameDelta.toDouble()), 0.25, 6.0)
+                                val depthZ = camDist * (1.0 - 1.0 / trk.curScale)
                                 trk.points.add(
                                     NativeVisionAlgorithms.TrackSample(
                                         frame = frameNum,
                                         x = r1(toPx(trk.curAx)),
                                         y = r1(toPy(trk.curAy)),
-                                        z = 0.0,
-                                        scale = 1.0,
+                                        z = r1(depthZ),
+                                        scale = r3(trk.curScale),
+                                        rotation = r2(trk.curRotDeg),
                                         score = 0.35,
                                         coasting = true
                                     )
                                 )
                                 keep.add(trk)
                             } else {
-                                trk.exitedEdge = hitEdge || nearEdge
+                                trk.exitedEdge = leavesEdge || nearEdge
                                 finishedTracks.add(trk)
                             }
                         }

@@ -47,17 +47,34 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -159,6 +176,7 @@ class MainActivity : ComponentActivity() {
     private var ttsReady: Boolean = false
     private var isFullviewMode by mutableStateOf(false)
     private var rootBackdropColor by mutableStateOf(ComposeColor(0xFF0B0E14))
+    private var isInitialWebReady by mutableStateOf(false)
     @Volatile
     private var isActivityPaused: Boolean = false
     private val pendingJsLock = Any()
@@ -489,6 +507,12 @@ class MainActivity : ComponentActivity() {
         })
 
         setContent {
+            LaunchedEffect(Unit) {
+                kotlinx.coroutines.delay(6000L)
+                if (!isInitialWebReady) {
+                    isInitialWebReady = true
+                }
+            }
             val baseModifier = Modifier
                 .fillMaxSize()
                 .background(if (isFullviewMode) ComposeColor.Black else rootBackdropColor)
@@ -497,7 +521,8 @@ class MainActivity : ComponentActivity() {
             } else {
                 baseModifier.windowInsetsPadding(WindowInsets.safeDrawing)
             }
-            Box(modifier = rootModifier) {
+            Box(modifier = Modifier.fillMaxSize().background(ComposeColor(0xFF0B0E14))) {
+                Box(modifier = rootModifier) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
@@ -558,6 +583,28 @@ class MainActivity : ComponentActivity() {
                                     val host = request?.url?.host ?: return false
                                     return host != MediaStorageHelper.APP_HOST
                                 }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    super.onPageFinished(view, url)
+                                    if (isInitialWebReady) return
+                                    val reveal = {
+                                        view?.postDelayed({
+                                            runOnUiThread { isInitialWebReady = true }
+                                        }, 120L) ?: runOnUiThread { isInitialWebReady = true }
+                                    }
+                                    if (view != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                        view.postVisualStateCallback(
+                                            1L,
+                                            object : WebView.VisualStateCallback() {
+                                                override fun onComplete(requestId: Long) {
+                                                    reveal()
+                                                }
+                                            }
+                                        )
+                                    } else {
+                                        reveal()
+                                    }
+                                }
                             }
 
                             webChromeClient = object : WebChromeClient() {
@@ -598,6 +645,42 @@ class MainActivity : ComponentActivity() {
                         container
                     }
                 )
+                }
+
+                AnimatedVisibility(
+                    visible = !isInitialWebReady,
+                    exit = fadeOut(animationSpec = tween(durationMillis = 260))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(ComposeColor(0xFF0B0E14))
+                            .testTag("launch_splash_overlay"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_lukris_fg),
+                            contentDescription = stringResource(id = R.string.splash_logo_cd),
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.size(112.dp)
+                        )
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Spacer(modifier = Modifier.height(176.dp))
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .testTag("launch_splash_spinner"),
+                                color = ComposeColor(0xFFE2E8F0),
+                                trackColor = ComposeColor(0x26FFFFFF),
+                                strokeWidth = 2.5.dp
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -983,6 +1066,7 @@ class MainActivity : ComponentActivity() {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             evalJs("window.__mfNative && window.__mfNative.onMemoryTrim && window.__mfNative.onMemoryTrim($level);")
         }
+        nativeGpuPreview?.trimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
             webView?.clearCache(false)
         }

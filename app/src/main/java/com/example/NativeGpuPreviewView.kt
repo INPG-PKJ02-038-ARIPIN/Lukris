@@ -995,13 +995,16 @@ class NativeGpuPreviewView(
     @Volatile private var textureEpoch = 1
     private val aiMaskTextures = HashMap<String, AiMaskTexEntry>()
     private val pendingDeleteTexIds = ConcurrentLinkedQueue<Int>()
+    private val imageCacheLock = Any()
     private val imageCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
         override fun entryRemoved(evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?) {
             if (evicted && oldValue !== newValue) {
-                try {
-                    if (!oldValue.isRecycled) oldValue.recycle()
-                } catch (_: Exception) {}
+                synchronized(imageCacheLock) {
+                    try {
+                        if (!oldValue.isRecycled) oldValue.recycle()
+                    } catch (_: Exception) {}
+                }
             }
         }
     }
@@ -1446,9 +1449,16 @@ class NativeGpuPreviewView(
                 if (entry.latestRequestedToken != token) {
                     // Superseded while decoding Base64
                 } else {
-                val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                val maxSide = maxUploadBitmapSideForQuality()
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                var sample = 1
+                while (bounds.outWidth / sample > maxSide * 2 || bounds.outHeight / sample > maxSide * 2) {
+                    sample *= 2
+                }
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
                 if (decoded != null) {
-                    val maxSide = maxUploadBitmapSideForQuality()
                     val bmp = if (decoded.width > maxSide || decoded.height > maxSide) {
                         val s = min(maxSide.toFloat() / decoded.width, maxSide.toFloat() / decoded.height)
                         val nw = max(2, (decoded.width * s).roundToInt())
@@ -1546,17 +1556,32 @@ class NativeGpuPreviewView(
         for (key in uploadedTextures.keys.toList()) {
             if (!activeKeys.contains(key)) {
                 val removed = uploadedTextures.remove(key) ?: continue
-                if (removed.texId != 0) {
-                    pendingDeleteTexIds.offer(removed.texId)
-                    removed.texId = 0
+                var pb: Bitmap? = null
+                synchronized(removed) {
+                    removed.latestRequestedToken = ""
+                    if (removed.texId != 0) {
+                        pendingDeleteTexIds.offer(removed.texId)
+                        removed.texId = 0
+                    }
+                    pb = removed.pendingBmp
+                    removed.pendingBmp = null
+                    removed.dirty = false
                 }
-                val pb = removed.pendingBmp
-                removed.pendingBmp = null
-                if (pb != null && !pb.isRecycled) {
-                    try { pb.recycle() } catch (_: Exception) {}
+                if (pb != null && !pb!!.isRecycled) {
+                    try { pb!!.recycle() } catch (_: Exception) {}
                 }
             }
         }
+    }
+
+    fun trimMemory(level: Int) {
+        try {
+            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+                imageCache.evictAll()
+            } else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                imageCache.trimToSize(max(4 * 1024 * 1024, imageCache.maxSize() / 2))
+            }
+        } catch (_: Exception) {}
     }
 
     fun captureSnapshotBase64(maxW: Int, maxH: Int): String {
@@ -4676,18 +4701,23 @@ class NativeGpuPreviewView(
             existing.lastUsedSeq = ++slotSeqCounter
             return existing.texId
         }
-        val bmp = imageCache.get(mediaId) ?: return null
-        if (bmp.isRecycled) return null
-        GLES20.glGenTextures(1, tempIntArr, 0)
-        val texId = tempIntArr[0]
-        if (texId == 0) return null
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
-        imageTextures[mediaId] = ImageTexEntry(texId, ++slotSeqCounter, bmp.byteCount)
+        val texId: Int
+        val uploadedBytes: Int
+        synchronized(imageCacheLock) {
+            val bmp = imageCache.get(mediaId) ?: return null
+            if (bmp.isRecycled) return null
+            GLES20.glGenTextures(1, tempIntArr, 0)
+            texId = tempIntArr[0]
+            if (texId == 0) return null
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
+            uploadedBytes = bmp.byteCount
+        }
+        imageTextures[mediaId] = ImageTexEntry(texId, ++slotSeqCounter, uploadedBytes)
 
         if (imageTextures.size > maxGpuFileTextures) {
             val oldestKey = imageTextures.entries.minByOrNull { it.value.lastUsedSeq }?.key

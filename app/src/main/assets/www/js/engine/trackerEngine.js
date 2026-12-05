@@ -795,6 +795,123 @@ export function interpolateSceneTrackPoints(points) {
   return out;
 }
 
+/**
+ * Computes pairwise neighbor-distance expansion scale & depth Z for multi-point tracks
+ * whenever incoming track points have flat scale (e.g. legacy cached tracks or 1.0 LK fallback).
+ */
+export function estimateSceneTracksScale(tracks, projWidth = 1080, projHeight = 1920) {
+  if (!Array.isArray(tracks) || tracks.length < 2) return tracks || [];
+  let maxDev = 0;
+  for (const t of tracks) {
+    for (const p of t?.points || []) {
+      const dev = Math.abs((Number(p?.scale) || 1) - 1);
+      if (dev > maxDev) maxDev = dev;
+    }
+  }
+  if (maxDev > 0.03) return tracks;
+
+  const camDist = (Math.max(64, projHeight) * 0.5) / Math.tan((22.5 * Math.PI) / 180);
+  const minDist = Math.max(18, Math.min(projWidth, projHeight) * 0.04);
+  const maxLocalDist = Math.max(projWidth, projHeight) * 0.55;
+
+  const frameMap = new Map();
+  for (let ti = 0; ti < tracks.length; ti++) {
+    const pts = tracks[ti]?.points || [];
+    for (let pi = 0; pi < pts.length; pi++) {
+      const pt = pts[pi];
+      if (!pt || pt.coasting) continue;
+      let bucket = frameMap.get(pt.frame);
+      if (!bucket) {
+        bucket = new Map();
+        frameMap.set(pt.frame, bucket);
+      }
+      bucket.set(ti, pt);
+    }
+  }
+
+  const sortedFrames = Array.from(frameMap.keys()).sort((a, b) => a - b);
+  if (sortedFrames.length < 2) return tracks;
+
+  const curScale = new Float64Array(tracks.length).fill(1.0);
+  const prevStep = new Float64Array(tracks.length).fill(1.0);
+  const scaleByTrackFrame = Array.from({ length: tracks.length }, () => new Map());
+
+  for (let fi = 0; fi < sortedFrames.length; fi++) {
+    const f = sortedFrames[fi];
+    const curBucket = frameMap.get(f);
+    if (fi > 0) {
+      const prevBucket = frameMap.get(sortedFrames[fi - 1]);
+      const shared = [];
+      for (const [ti, pt] of curBucket.entries()) {
+        const prevPt = prevBucket?.get(ti);
+        if (prevPt) shared.push({ ti, prevPt, pt });
+      }
+      if (shared.length >= 2) {
+        const globalRatios = [];
+        const localRatios = new Map();
+        for (let a = 0; a < shared.length; a++) {
+          for (let b = a + 1; b < shared.length; b++) {
+            const sa = shared[a];
+            const sb = shared[b];
+            const dp = Math.hypot(sa.prevPt.x - sb.prevPt.x, sa.prevPt.y - sb.prevPt.y);
+            if (dp < minDist) continue;
+            const dn = Math.hypot(sa.pt.x - sb.pt.x, sa.pt.y - sb.pt.y);
+            if (!Number.isFinite(dn) || dn <= 1) continue;
+            const r = dn / dp;
+            if (r >= 0.78 && r <= 1.28) {
+              globalRatios.push(r);
+              if (dp <= maxLocalDist) {
+                if (!localRatios.has(sa.ti)) localRatios.set(sa.ti, []);
+                if (!localRatios.has(sb.ti)) localRatios.set(sb.ti, []);
+                localRatios.get(sa.ti).push(r);
+                localRatios.get(sb.ti).push(r);
+              }
+            }
+          }
+        }
+        if (globalRatios.length > 0) {
+          globalRatios.sort((x, y) => x - y);
+          const gMed = globalRatios[globalRatios.length >> 1];
+          for (const s of shared) {
+            const loc = localRatios.get(s.ti);
+            let raw = gMed;
+            if (loc && loc.length >= 2) {
+              loc.sort((x, y) => x - y);
+              raw = loc[loc.length >> 1] * 0.72 + gMed * 0.28;
+            }
+            const stepSc = clamp(prevStep[s.ti] * 0.3 + raw * 0.7, 0.85, 1.18);
+            prevStep[s.ti] = stepSc;
+            curScale[s.ti] = clamp(curScale[s.ti] * stepSc, 0.25, 6.0);
+          }
+        }
+      }
+    }
+    for (const ti of curBucket.keys()) {
+      scaleByTrackFrame[ti].set(f, curScale[ti]);
+    }
+  }
+
+  return tracks.map((t, ti) => {
+    const pts = t?.points || [];
+    if (!pts.length) return t;
+    const sMap = scaleByTrackFrame[ti];
+    const baseSc = sMap.get(pts[0].frame) || 1.0;
+    let lastSc = 1.0;
+    const nextPts = pts.map((pt) => {
+      const rawSc = sMap.get(pt.frame);
+      const normSc = rawSc != null ? clamp(rawSc / Math.max(0.1, baseSc), 0.25, 6.0) : lastSc;
+      lastSc = normSc;
+      const depthZ = camDist * (1 - 1 / normSc);
+      return {
+        ...pt,
+        scale: Number(normSc.toFixed(3)),
+        z: Number(depthZ.toFixed(1))
+      };
+    });
+    return { ...t, points: nextPts };
+  });
+}
+
 export class TrackerEngine {
   constructor(renderer) {
     this.renderer = renderer;
@@ -1460,6 +1577,9 @@ export class TrackerEngine {
       applyTilt3D = false,
       autoTrim = true,
       maxEndFrame = null,
+      projWidth = 1080,
+      projHeight = 1920,
+      exitedEdge = Boolean(trackResult?.exitedEdge),
       exitMode = 'passBy' // 'passBy' | 'fadeTrim' | 'slideTrim' | 'none'
     } = options;
 
@@ -1471,10 +1591,13 @@ export class TrackerEngine {
       ...(targetLayer.keyframes || {}),
       x: [],
       y: [],
-      ...(use3DDepth ? { z: [] } : {}),
+      ...(use3DDepth ? { z: [] } : { z: [] }),
       ...(applyScale && !use3DDepth ? { scaleX: [], scaleY: [] } : {}),
       ...(applyTilt3D ? { rotation: [], rotX: [], rotY: [] } : {})
     };
+    if (!use3DDepth) {
+      delete targetLayer.keyframes.z;
+    }
 
     const baseSX = targetLayer.transform?.scaleX ?? 1;
     const baseSY = targetLayer.transform?.scaleY ?? 1;
@@ -1482,9 +1605,11 @@ export class TrackerEngine {
     const baseRot = targetLayer.transform?.rotation ?? 0;
     const baseRotX = targetLayer.transform?.rotX ?? 0;
     const baseRotY = targetLayer.transform?.rotY ?? 0;
+    const halfW = Math.max(64, Number(projWidth) || 1080) * 0.5;
+    const halfH = Math.max(64, Number(projHeight) || 1920) * 0.5;
 
     for (const pt of pts) {
-      const sc = pt.scale || 1;
+      const sc = Math.max(0.15, Number(pt.scale) || 1);
       if (use3DDepth) {
         // Place at true 3D depth Z so perspective scales automatically and camera orbit produces 3D parallax
         const wx = (pt.x + offsetX * sc) / sc;
@@ -1524,91 +1649,172 @@ export class TrackerEngine {
       const midF = Math.round(clampedStart + (clampedEnd - clampedStart) * 0.58);
       KeyframeEngine.setKeyframe(targetLayer, 'opacity', clampedStart, baseOp, 'smooth');
       if (midF > clampedStart && midF < clampedEnd) {
-        KeyframeEngine.setKeyframe(targetLayer, 'opacity', midF, Number((baseOp * 0.48).toFixed(3)), 'smooth');
+        KeyframeEngine.setKeyframe(targetLayer, 'opacity', midF, Number((baseOp * 0.45).toFixed(3)), 'smooth');
       }
       KeyframeEngine.setKeyframe(targetLayer, 'opacity', clampedEnd, 0, 'linear');
     };
 
-    if (exitMode === 'passBy' && pts.length >= 2 && span >= 4) {
-      // Natural roadside/world pass-by: continue perspective motion + expansion past exit while fading smoothly
-      const lookbackIdx = Math.max(0, pts.length - Math.min(6, pts.length));
-      const pPrev = pts[lookbackIdx];
-      const pLast = pts[pts.length - 1];
-      const df = Math.max(1, pLast.frame - pPrev.frame);
-      const vx = (pLast.x - pPrev.x) / df;
-      const vy = (pLast.y - pPrev.y) / df;
-      const prevSc = Math.max(0.2, pPrev.scale || 1);
-      const lastSc = Math.max(0.2, pLast.scale || 1);
-      const scaleRate = clamp(Math.pow(lastSc / prevSc, 1 / df), 0.985, 1.045);
+    // Estimate clean exit velocity from non-coasting samples (avoiding border-stalled last 1-2 samples)
+    const computeExitMotion = () => {
+      const solid = pts.filter((p) => !p.coasting);
+      const src = solid.length >= 2 ? solid : pts;
+      const pEnd = src[src.length - 1];
+      const endIdx = src.length - 1;
+      const startIdx = Math.max(0, endIdx - Math.min(10, Math.max(3, Math.round(src.length * 0.25))));
+      const pStart = src[startIdx];
+      const df = Math.max(1, pEnd.frame - pStart.frame);
+      const vx = (pEnd.x - pStart.x) / df;
+      const vy = (pEnd.y - pStart.y) / df;
+      const scStart = Math.max(0.2, Number(pStart.scale) || 1);
+      const scEnd = Math.max(0.2, Number(pEnd.scale) || 1);
+      const scaleRate = clamp(Math.pow(scEnd / scStart, 1 / df), 0.985, 1.055);
+      return { pLast: pts[pts.length - 1], vx, vy, lastSc: Math.max(0.2, Number(pts[pts.length - 1].scale) || 1), scaleRate };
+    };
 
-      const rawTail = clamp(Math.round(span * 0.25), 10, 22);
+    // Estimate outward normal toward the nearest canvas border so stalled border points exit cleanly off-screen
+    const computeNearestBorderDir = (px, py) => {
+      const dLeft = Math.abs(px - (-halfW));
+      const dRight = Math.abs(halfW - px);
+      const dTop = Math.abs(py - (-halfH));
+      const dBottom = Math.abs(halfH - py);
+      const m = Math.min(dLeft, dRight, dTop, dBottom);
+      if (m === dTop) return { dx: 0, dy: -1, edge: 'top' };
+      if (m === dBottom) return { dx: 0, dy: 1, edge: 'bottom' };
+      if (m === dLeft) return { dx: -1, dy: 0, edge: 'left' };
+      return { dx: 1, dy: 0, edge: 'right' };
+    };
+
+    if (exitMode === 'passBy' && pts.length >= 2 && span >= 4) {
+      const { pLast, vx, vy, lastSc, scaleRate } = computeExitMotion();
+      const rawTail = clamp(Math.round(span * 0.25), 10, 24);
       const availTail = maxEndFrame != null ? Math.max(0, Math.round(maxEndFrame) - lastF) : rawTail;
       const tailFrames = Math.min(rawTail, availTail);
       finalEndF = lastF + tailFrames;
+
+      const nearCanvasEdge = exitedEdge ||
+        Math.abs(pLast.x) >= halfW * 0.74 ||
+        Math.abs(pLast.y) >= halfH * 0.74;
 
       if (tailFrames >= 2) {
         const lastX = KeyframeEngine.getValueAtFrame(targetLayer, 'x', lastF, pLast.x);
         const lastY = KeyframeEngine.getValueAtFrame(targetLayer, 'y', lastF, pLast.y);
         const lastZ = use3DDepth ? KeyframeEngine.getValueAtFrame(targetLayer, 'z', lastF, baseZ + (pLast.z || 0)) : 0;
         const speed = Math.hypot(vx, vy);
-        // If object was nearly stationary at clip end, gently sweep outward toward its quadrant
-        const fallbackDirX = Math.abs(pLast.x) > 10 ? Math.sign(pLast.x) : 1;
-        const effVx = speed >= 0.35 ? vx : fallbackDirX * 1.4;
-        const effVy = speed >= 0.35 ? vy : 0.35;
+        const borderDir = computeNearestBorderDir(pLast.x, pLast.y);
         const passScaleRate = scaleRate > 1.002 ? scaleRate : 1.012;
+        const finalSc = clamp(lastSc * Math.pow(passScaleRate, tailFrames), 0.25, 6.0);
 
-        // Add pass-by tail keyframes (two checkpoints for smooth perspective curve)
+        let effVx = vx;
+        let effVy = vy;
+        if (speed < 0.8) {
+          const fallbackSpeed = Math.max(6.0, Math.min(halfW, halfH) * 0.025);
+          effVx = borderDir.dx * fallbackSpeed;
+          effVy = borderDir.dy * fallbackSpeed;
+        } else if (nearCanvasEdge) {
+          // Ensure velocity never stalls or rebounds inward against the border
+          const dotOut = vx * borderDir.dx + vy * borderDir.dy;
+          if (dotOut < 1.5) {
+            const boost = Math.max(5.0, speed * 0.85);
+            effVx = vx + borderDir.dx * boost;
+            effVy = vy + borderDir.dy * boost;
+          }
+        }
+
+        // Guarantee full off-screen clearance (including scaled text bounding size) when exiting an edge
+        const estLayerHalfW = Math.max(120, (Number(targetLayer.width) || 320) * 0.5 * baseSX * finalSc);
+        const estLayerHalfH = Math.max(70, (Number(targetLayer.height) || Number(targetLayer.textProps?.fontSize) * 1.8 || 120) * 0.5 * baseSY * finalSc);
+        const endAccel = 1 + 0.045 * tailFrames;
+        let targetEndScreenX = pLast.x + offsetX * finalSc + effVx * tailFrames * endAccel;
+        let targetEndScreenY = pLast.y + offsetY * finalSc + effVy * tailFrames * endAccel;
+
+        if (nearCanvasEdge) {
+          if (borderDir.edge === 'top' || effVy < -1.0) {
+            const clearTopY = -halfH - estLayerHalfH - 48;
+            if (borderDir.edge === 'top' && targetEndScreenY > clearTopY) {
+              targetEndScreenY = clearTopY;
+            }
+          }
+          if (borderDir.edge === 'bottom' || effVy > 1.0) {
+            const clearBotY = halfH + estLayerHalfH + 48;
+            if (borderDir.edge === 'bottom' && targetEndScreenY < clearBotY) {
+              targetEndScreenY = clearBotY;
+            }
+          }
+          if (borderDir.edge === 'left' || effVx < -1.0) {
+            const clearLeftX = -halfW - estLayerHalfW - 48;
+            if (borderDir.edge === 'left' && targetEndScreenX > clearLeftX) {
+              targetEndScreenX = clearLeftX;
+            }
+          }
+          if (borderDir.edge === 'right' || effVx > 1.0) {
+            const clearRightX = halfW + estLayerHalfW + 48;
+            if (borderDir.edge === 'right' && targetEndScreenX < clearRightX) {
+              targetEndScreenX = clearRightX;
+            }
+          }
+        }
+
+        const startScreenX = use3DDepth ? (pLast.x + offsetX * lastSc) : lastX;
+        const startScreenY = use3DDepth ? (pLast.y + offsetY * lastSc) : lastY;
+        const totalDx = targetEndScreenX - startScreenX;
+        const totalDy = targetEndScreenY - startScreenY;
+
         const midT = Math.max(1, Math.round(tailFrames * 0.5));
         for (const t of [midT, tailFrames]) {
           const kfFrame = lastF + t;
-          const accel = 1 + 0.045 * t;
-          const endSc = clamp(lastSc * Math.pow(passScaleRate, t), 0.35, 5.0);
+          const frac = t / tailFrames;
+          const easeFrac = frac * (0.72 + 0.28 * frac);
+          const curSc = clamp(lastSc * Math.pow(passScaleRate, t), 0.25, 6.0);
+          const pScreenX = startScreenX + totalDx * easeFrac;
+          const pScreenY = startScreenY + totalDy * easeFrac;
           if (use3DDepth) {
-            const pScreenX = pLast.x + effVx * t * accel;
-            const pScreenY = pLast.y + effVy * t * accel;
-            const wx = (pScreenX + offsetX * endSc) / endSc;
-            const wy = (pScreenY + offsetY * endSc) / endSc;
-            const zDelta = (endSc - lastSc) * 140;
-            KeyframeEngine.setKeyframe(targetLayer, 'x', kfFrame, Number(wx.toFixed(1)), 'smooth');
-            KeyframeEngine.setKeyframe(targetLayer, 'y', kfFrame, Number(wy.toFixed(1)), 'smooth');
-            KeyframeEngine.setKeyframe(targetLayer, 'z', kfFrame, Number((lastZ + zDelta).toFixed(1)), 'smooth');
+            const wx = pScreenX / curSc;
+            const wy = pScreenY / curSc;
+            const camDist = halfH / Math.tan((22.5 * Math.PI) / 180);
+            const zAtT = baseZ + camDist * (1 - 1 / curSc);
+            KeyframeEngine.setKeyframe(targetLayer, 'x', kfFrame, Number(wx.toFixed(1)), 'linear');
+            KeyframeEngine.setKeyframe(targetLayer, 'y', kfFrame, Number(wy.toFixed(1)), 'linear');
+            KeyframeEngine.setKeyframe(targetLayer, 'z', kfFrame, Number((Number.isFinite(zAtT) ? zAtT : lastZ).toFixed(1)), 'linear');
           } else {
-            KeyframeEngine.setKeyframe(targetLayer, 'x', kfFrame, Number((lastX + effVx * t * accel).toFixed(1)), 'smooth');
-            KeyframeEngine.setKeyframe(targetLayer, 'y', kfFrame, Number((lastY + effVy * t * accel).toFixed(1)), 'smooth');
+            KeyframeEngine.setKeyframe(targetLayer, 'x', kfFrame, Number(pScreenX.toFixed(1)), 'linear');
+            KeyframeEngine.setKeyframe(targetLayer, 'y', kfFrame, Number(pScreenY.toFixed(1)), 'linear');
             if (applyScale) {
-              KeyframeEngine.setKeyframe(targetLayer, 'scaleX', kfFrame, Number((baseSX * endSc).toFixed(3)), 'smooth');
-              KeyframeEngine.setKeyframe(targetLayer, 'scaleY', kfFrame, Number((baseSY * endSc).toFixed(3)), 'smooth');
+              KeyframeEngine.setKeyframe(targetLayer, 'scaleX', kfFrame, Number((baseSX * curSc).toFixed(3)), 'linear');
+              KeyframeEngine.setKeyframe(targetLayer, 'scaleY', kfFrame, Number((baseSY * curSc).toFixed(3)), 'linear');
             }
           }
         }
         if (autoTrim) targetLayer.endFrame = finalEndF;
       }
 
-      const totalSpan = Math.max(4, finalEndF - firstF);
-      const fadeFrames = clamp(Math.round(totalSpan * 0.42), Math.min(12, totalSpan - 1), 40);
+      const fadeFrames = tailFrames >= 4
+        ? clamp(Math.round(tailFrames * 0.85), 4, 24)
+        : clamp(Math.round(span * 0.22), Math.min(6, span - 1), 18);
       applySmoothFadeOut(finalEndF - fadeFrames, finalEndF);
     } else if (exitMode === 'fadeTrim' && span >= 6) {
       const fadeFrames = clamp(Math.round(span * 0.35), Math.min(10, span - 1), 32);
       applySmoothFadeOut(lastF - fadeFrames, lastF);
     } else if (exitMode === 'slideTrim' && pts.length >= 2 && span >= 6) {
-      const pPrev = pts[Math.max(0, pts.length - 4)];
-      const pLast = pts[pts.length - 1];
-      const df = Math.max(1, pLast.frame - pPrev.frame);
-      const vx = (pLast.x - pPrev.x) / df;
-      const vy = (pLast.y - pPrev.y) / df;
-      const rawTail = clamp(Math.round(span * 0.25), 6, 18);
+      const { pLast, vx, vy, lastSc, scaleRate } = computeExitMotion();
+      const rawTail = clamp(Math.round(span * 0.25), 8, 20);
       const availTail = maxEndFrame != null ? Math.max(0, Math.round(maxEndFrame) - lastF) : rawTail;
       const exitSpan = Math.min(rawTail, availTail);
       const slideEndF = lastF + exitSpan;
       const mag = Math.hypot(vx, vy);
-      const dirX = mag > 0.4 ? vx / mag : 1;
-      const dirY = mag > 0.4 ? vy / mag : 0;
-      const extraDist = Math.max(160, mag * exitSpan * 2.1);
+      const borderDir = computeNearestBorderDir(pLast.x, pLast.y);
+      const dirX = mag > 0.6 ? vx / mag : borderDir.dx;
+      const dirY = mag > 0.6 ? vy / mag : borderDir.dy;
+      const extraDist = Math.max(halfH * 0.45, mag * exitSpan * 2.2);
       const lastX = KeyframeEngine.getValueAtFrame(targetLayer, 'x', lastF, pLast.x);
       const lastY = KeyframeEngine.getValueAtFrame(targetLayer, 'y', lastF, pLast.y);
       if (exitSpan >= 2) {
         KeyframeEngine.setKeyframe(targetLayer, 'x', slideEndF, Number((lastX + dirX * extraDist).toFixed(1)), 'easeIn');
         KeyframeEngine.setKeyframe(targetLayer, 'y', slideEndF, Number((lastY + dirY * extraDist).toFixed(1)), 'easeIn');
+        if (applyScale && !use3DDepth) {
+          const endSc = clamp(lastSc * Math.pow(scaleRate, exitSpan), 0.25, 6.0);
+          KeyframeEngine.setKeyframe(targetLayer, 'scaleX', slideEndF, Number((baseSX * endSc).toFixed(3)), 'easeIn');
+          KeyframeEngine.setKeyframe(targetLayer, 'scaleY', slideEndF, Number((baseSY * endSc).toFixed(3)), 'easeIn');
+        }
       }
       const fadeSpan = Math.max(exitSpan, Math.min(16, Math.round(span * 0.3)));
       applySmoothFadeOut(slideEndF - fadeSpan, slideEndF);
@@ -1666,9 +1872,9 @@ export class TrackerEngine {
     const effScaleY = (tf.scaleY || 1) * (videoLayer.flipY ? -1 : 1);
     const dispW = Math.max(64, drawableW * Math.abs(effScaleX));
     const dispH = Math.max(64, drawableH * Math.abs(effScaleY));
-    const analysisScale = Math.min(0.4, 280 / Math.max(dispW, dispH));
-    const aw = Math.max(120, Math.round(drawableW * analysisScale));
-    const ah = Math.max(84, Math.round(drawableH * analysisScale));
+    const analysisScale = Math.min(0.65, 512 / Math.max(dispW, dispH));
+    const aw = clamp(Math.round(drawableW * analysisScale), 160, 640);
+    const ah = clamp(Math.round(drawableH * analysisScale), 120, 640);
 
     const projScaleX = (drawableW * effScaleX) / aw;
     const projOffsetX = -0.5 * drawableW * effScaleX - (tf.anchorX || 0) * effScaleX + (tf.x || 0);
@@ -1827,7 +2033,7 @@ export class TrackerEngine {
     const span = Math.max(1, endF - startF + 1);
     const effStep = sampleStep != null
       ? clamp(Math.round(sampleStep), 1, 6)
-      : (span <= 45 ? 1 : span <= 240 ? 2 : 3);
+      : (span <= 450 ? 1 : span <= 900 ? 2 : 3);
 
     const nativeResult = await this._tryTrackSceneNative({
       project,
@@ -2192,8 +2398,8 @@ export class TrackerEngine {
     extraMeta = null
   }) {
     // Smooth, interpolate across every integer frame, and strip temporary template buffers
-    const preTracks = kept.map((t, idx) => {
-      const smoothed = smoothTrackedPoints(t.points, t.points[0]?.frame ?? startFrame, 0.52);
+    const rawPreTracks = kept.map((t, idx) => {
+      const smoothed = smoothTrackedPoints(t.points, t.points[0]?.frame ?? startFrame, 0.28);
       const densePts = interpolateSceneTrackPoints(smoothed);
       const avgScore = densePts.reduce((acc, p) => acc + (p.score || 0), 0) / Math.max(1, densePts.length);
       return {
@@ -2207,6 +2413,7 @@ export class TrackerEngine {
         points: densePts
       };
     });
+    const preTracks = estimateSceneTracksScale(rawPreTracks, projWidth, projHeight);
 
     const foe = estimateFocusOfExpansion(preTracks, projWidth, projHeight);
     const tracks = preTracks.map((t) => {
@@ -2220,7 +2427,7 @@ export class TrackerEngine {
           ...pt,
           rotX: orient.rotX,
           rotY: orient.rotY,
-          rotation: orient.rotation
+          rotation: Number(((Number(pt.rotation) || 0) + (orient.rotation || 0)).toFixed(2))
         }))
       };
     });
@@ -2254,24 +2461,35 @@ export class TrackerEngine {
       offsetX = 0,
       offsetY = 0,
       applyScale = true,
-      use3DDepth = true,
+      use3DDepth = false,
       autoTrim = true,
       maxEndFrame = null,
+      projWidth = 1080,
+      projHeight = 1920,
       exitMode = 'passBy'
     } = options;
 
-    const orient = resolveSurfaceOrientation(surfaceMode, trackItem, customTilt);
+    // Enrich legacy cached flat-scale tracks on the fly if multi-point scene data is available
+    let effectiveItem = trackItem;
+    if (Array.isArray(sceneTrack?.tracks) && sceneTrack.tracks.length >= 2) {
+      const enriched = estimateSceneTracksScale(sceneTrack.tracks, projWidth, projHeight);
+      const matched = enriched.find((t) => t && t.id === trackItem.id);
+      if (matched) effectiveItem = matched;
+    }
+
+    const orient = resolveSurfaceOrientation(surfaceMode, effectiveItem, customTilt);
     const normalizedTrack = {
       sourceLayerId: sceneTrack?.sourceLayerId || targetLayer.pinnedSourceLayerId,
-      anchorFrame: trackItem.startFrame,
-      startFrame: trackItem.startFrame,
-      endFrame: trackItem.endFrame,
-      avgConfidence: trackItem.avgConfidence || 0.9,
-      points: trackItem.points.map((pt) => ({
+      anchorFrame: effectiveItem.startFrame,
+      startFrame: effectiveItem.startFrame,
+      endFrame: effectiveItem.endFrame,
+      exitedEdge: Boolean(effectiveItem.exitedEdge),
+      avgConfidence: effectiveItem.avgConfidence || 0.9,
+      points: effectiveItem.points.map((pt) => ({
         ...pt,
         rotX: orient.rotX,
         rotY: orient.rotY,
-        rotation: orient.rotation
+        rotation: Number(((Number(pt.rotation) || 0) + (orient.rotation || 0)).toFixed(2))
       }))
     };
 
@@ -2283,6 +2501,9 @@ export class TrackerEngine {
       applyTilt3D: true,
       autoTrim,
       maxEndFrame,
+      projWidth,
+      projHeight,
+      exitedEdge: Boolean(effectiveItem.exitedEdge),
       exitMode
     });
     if (ok) {
@@ -2318,21 +2539,21 @@ export class TrackerEngine {
   _buildNativeProjectionParams(project, videoLayer, mediaItem, refFrame, targetAw = 224) {
     const fps = Math.max(1, project.fps || 30);
     const drawableInit = this.renderer?.resolveLayerDrawable?.(videoLayer, refFrame, fps, new Map(mediaItem ? [[mediaItem.id, mediaItem]] : []));
-    const srcW = Math.max(64, Number(mediaItem?.width) || drawableInit?.w || project.width || 1280);
-    const srcH = Math.max(64, Number(mediaItem?.height) || drawableInit?.h || project.height || 720);
-    const aw = clamp(Math.round(targetAw), 120, 320);
-    const ah = Math.max(84, Math.round((srcH / srcW) * aw));
+    const srcW = Math.max(64, drawableInit?.w || Number(videoLayer?.width) || Number(mediaItem?.width) || project.width || 1280);
+    const srcH = Math.max(64, drawableInit?.h || Number(videoLayer?.height) || Number(mediaItem?.height) || project.height || 720);
+    const aw = clamp(Math.round(targetAw), 120, 512);
+    const ah = clamp(Math.round((srcH / srcW) * aw), 84, 512);
     const tf = KeyframeEngine.getTransformAtFrame(videoLayer, refFrame);
-    const dispW = srcW * (Number(tf?.scaleX) || 1);
-    const dispH = srcH * (Number(tf?.scaleY) || 1);
-    const flipX = videoLayer.flipX ? -1 : 1;
-    const flipY = videoLayer.flipY ? -1 : 1;
+    const effScaleX = (Number(tf?.scaleX) || 1) * (videoLayer.flipX ? -1 : 1);
+    const effScaleY = (Number(tf?.scaleY) || 1) * (videoLayer.flipY ? -1 : 1);
     const cx = Number(tf?.x) || 0;
     const cy = Number(tf?.y) || 0;
-    const projScaleX = (dispW * flipX) / aw;
-    const projScaleY = (dispH * flipY) / ah;
-    const projOffsetX = cx - (dispW * flipX) * 0.5;
-    const projOffsetY = cy - (dispH * flipY) * 0.5;
+    const ax = Number(tf?.anchorX) || 0;
+    const ay = Number(tf?.anchorY) || 0;
+    const projScaleX = (srcW * effScaleX) / aw;
+    const projScaleY = (srcH * effScaleY) / ah;
+    const projOffsetX = -0.5 * srcW * effScaleX - ax * effScaleX + cx;
+    const projOffsetY = -0.5 * srcH * effScaleY - ay * effScaleY + cy;
     return {
       aw,
       ah,
@@ -2395,7 +2616,7 @@ export class TrackerEngine {
     }
     const mediaItem = mediaMap?.get(videoLayer.mediaId);
     const fNum = clamp(Math.round(frame ?? videoLayer.startFrame ?? 0), Math.round(videoLayer.startFrame || 0), Math.round(videoLayer.endFrame || 0));
-    const meta = this._buildNativeProjectionParams(project, videoLayer, mediaItem, fNum, 240);
+    const meta = this._buildNativeProjectionParams(project, videoLayer, mediaItem, fNum, 480);
     const srcSec = this._computeSourceSecAtFrame(videoLayer, fNum, meta.fps, mediaItem);
 
     const bridge = globalThis.window?.AndroidBridge;
@@ -2503,8 +2724,10 @@ export class TrackerEngine {
     }
     this.cancelled = false;
     const mediaItem = mediaMap?.get(videoLayer.mediaId);
-    const specInfo = this._buildSampleSpecs(videoLayer, project, mediaItem, anchorFrame, 150);
-    const meta = this._buildNativeProjectionParams(project, videoLayer, mediaItem, specInfo.anchorFrame, 240);
+    const specInfo = this._buildSampleSpecs(videoLayer, project, mediaItem, anchorFrame, 240);
+    const sampleCount = specInfo.sampleSpecs?.length || 0;
+    const targetAw = sampleCount <= 120 ? 448 : sampleCount <= 190 ? 384 : 336;
+    const meta = this._buildNativeProjectionParams(project, videoLayer, mediaItem, specInfo.anchorFrame, targetAw);
 
     const bridge = globalThis.window?.AndroidBridge;
     const jobs = this._ensureNativeJobMap();
@@ -2556,10 +2779,12 @@ export class TrackerEngine {
     });
 
     const rawTracks = Array.isArray(payload?.tracks) ? payload.tracks : [];
-    const formatted = rawTracks
+    const rawFormatted = rawTracks
       .filter((t) => Array.isArray(t.points) && t.points.length >= 1)
       .map((t, idx) => {
-        const pts = [...t.points].sort((a, b) => a.frame - b.frame);
+        const sorted = [...t.points].sort((a, b) => a.frame - b.frame);
+        const smoothed = smoothTrackedPoints(sorted, specInfo.anchorFrame, 0.22);
+        const pts = interpolateSceneTrackPoints(smoothed);
         const avgConf = pts.reduce((acc, p) => acc + (Number(p.score) || 0.8), 0) / Math.max(1, pts.length);
         return {
           id: t.id || `mx_${idx + 1}`,
@@ -2573,6 +2798,7 @@ export class TrackerEngine {
           points: pts
         };
       });
+    const formatted = estimateSceneTracksScale(rawFormatted, project.width || 1080, project.height || 1920);
 
     const sceneData = {
       sourceLayerId: videoLayer.id,
@@ -2613,8 +2839,10 @@ export class TrackerEngine {
     }
     this.cancelled = false;
     const mediaItem = mediaMap?.get(videoLayer.mediaId);
-    const specInfo = this._buildSampleSpecs(videoLayer, project, mediaItem, anchorFrame, 150);
-    const meta = this._buildNativeProjectionParams(project, videoLayer, mediaItem, specInfo.anchorFrame, 240);
+    const specInfo = this._buildSampleSpecs(videoLayer, project, mediaItem, anchorFrame, 240);
+    const sampleCount = specInfo.sampleSpecs?.length || 0;
+    const targetAw = sampleCount <= 120 ? 448 : sampleCount <= 190 ? 384 : 336;
+    const meta = this._buildNativeProjectionParams(project, videoLayer, mediaItem, specInfo.anchorFrame, targetAw);
 
     const bridge = globalThis.window?.AndroidBridge;
     const jobs = this._ensureNativeJobMap();

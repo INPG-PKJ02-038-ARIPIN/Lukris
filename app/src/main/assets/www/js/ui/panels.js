@@ -145,6 +145,17 @@ export class PanelsUI {
     this.favoritesByCat = this._loadCatalogFavorites();
   }
 
+  _setBoundedCache(map, key, val, maxEntries = 64) {
+    if (!map) return;
+    if (map.has(key)) map.delete(key);
+    while (map.size >= maxEntries) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+    map.set(key, val);
+  }
+
   isSheetOpen(sheetId) {
     if (typeof document === 'undefined') return false;
     const el = document.getElementById(sheetId);
@@ -166,8 +177,11 @@ export class PanelsUI {
       case 'easeOut': return [0, 0, 0.58, 1];
       case 'easeInOut': return [0.42, 0, 0.58, 1];
       case 'smooth': return [0.25, 0.1, 0.25, 1];
-      case 'easeOutBack': return [0.34, 1.45, 0.64, 1];
+      case 'easeOutBack':
+      case 'spring':
+        return [0.34, 1.45, 0.64, 1];
       case 'anticipate': return [0.36, -0.35, 0.65, 1];
+      case 'hold': return [0, 0, 1, 1];
       case 'cubicBezier':
       default: {
         const b = Array.isArray(curBez) && curBez.length >= 4 ? curBez : [0.42, 0, 0.58, 1];
@@ -342,7 +356,7 @@ export class PanelsUI {
     }
 
     const url = c.toDataURL('image/jpeg', 0.82);
-    this.filterThumbCache.set(fp.id, url);
+    this._setBoundedCache(this.filterThumbCache, fp.id, url, 64);
     return url;
   }
 
@@ -1028,7 +1042,7 @@ export class PanelsUI {
     ctx.restore();
 
     const url = c.toDataURL('image/png');
-    this.textTplThumbCache.set(tpl.id, url);
+    this._setBoundedCache(this.textTplThumbCache, tpl.id, url, 64);
     return url;
   }
 
@@ -1117,7 +1131,7 @@ export class PanelsUI {
                 <div class="mf-tile-stage has-async-thumb ${cachedUrl ? 'is-thumb-loaded' : ''}">
                   <div class="mf-tile-skeleton"></div>
                   <img ${cachedUrl ? `src="${cachedUrl}"` : ''} data-tpl-thumb="${tpl.id}" data-tpl-loaded="${cachedUrl ? '1' : '0'}" class="mf-tile-thumb" alt="${this.esc(tpl.label)}" decoding="async" />
-                  ${this._renderTileOverlaysHtml('textTemplate', tpl.id, { isPro: tpl.isPro, bottomBadgeHtml: bottomBadge })}
+                  ${this._renderTileOverlaysHtml('textTemplate', tpl.id, { isPro: false, bottomBadgeHtml: bottomBadge })}
                 </div>
                 ${this._renderCardMetaHtml(tpl.categoryLabel, tpl.label)}
               </div>
@@ -1688,45 +1702,42 @@ export class PanelsUI {
         <div class="small text-secondary mb-2" style="font-size:0.7rem;">
           <i class="bi ${isTextLayer ? 'bi-type text-primary' : 'bi-play-circle text-info'} me-1"></i>${
             isTextLayer
-              ? `<strong>Animation</strong> — pilih mode <strong>1 Kalimat / Per Huruf / Per Kata / Per Baris / Gelombang</strong>, tap kartu untuk preview, lalu <strong class="text-info">+</strong> ke <strong>${this.esc(layer.name)}</strong>.`
+              ? `<strong>Animation</strong> — pilih mode <strong>1 Kalimat / Per Huruf / Per Kata / Per Baris / Gelombang</strong>, lalu klik preset untuk menerapkan ke <strong>${this.esc(layer.name)}</strong>.`
               : isMediaLayer
-                ? `<strong>Animation</strong> — menganimasikan item <strong>${this.esc(layer.name)}</strong> sendiri. Tap untuk <strong>preview</strong>, tekan <strong class="text-info">+</strong> untuk menerapkan.`
+                ? `<strong>Animation</strong> — menganimasikan item <strong>${this.esc(layer.name)}</strong>. Klik preset untuk langsung menerapkan &amp; preview.`
                 : canApplyToLayer
-                  ? `Tap kartu untuk <strong>preview</strong> animation, tekan tombol <strong class="text-info">+</strong> di pojok kanan bawah untuk menerapkan ke <strong>${this.esc(layer.name)}</strong>.`
-                  : 'Tap kartu untuk <strong>preview</strong> animation. Pilih item video, gambar, teks, atau shape di timeline lalu tekan <strong class="text-info">+</strong> untuk menerapkan.'
+                  ? `Klik preset untuk langsung menerapkan &amp; preview animation ke <strong>${this.esc(layer.name)}</strong>.`
+                  : 'Klik kartu untuk <strong>preview</strong> animation, atau pilih item video, gambar, teks, stiker, atau shape di timeline terlebih dahulu.'
           }
         </div>
 
         <div class="mf-tile-grid mf-anim-tile-grid mb-2">
           ${canApplyToLayer ? `
-            <div role="button" tabindex="0" class="mf-preview-tile ${!activeTabPresetId ? 'active' : ''}" data-clear-tile="${this.activeAnimTab}" aria-label="Tanpa animation ${this.activeAnimTab === 'combo' ? 'loop' : this.activeAnimTab}">
+            <div role="button" tabindex="0" class="mf-preview-tile ${!activeTabPresetId ? 'active' : ''}" data-clear-tile="${this.activeAnimTab}" aria-label="None (${this.activeAnimTab === 'combo' ? 'loop' : this.activeAnimTab})">
               <div class="mf-tile-stage">
                 <i class="bi bi-slash-circle text-secondary fs-5"></i>
               </div>
-              ${this._renderCardMetaHtml('Reset', 'Tanpa')}
+              ${this._renderCardMetaHtml('Reset', 'None')}
             </div>
           ` : ''}
           ${animItems.map((a) => {
             const tileUnit = getTileTextUnit(a.id);
             const unitMeta = getUnitMeta(tileUnit);
             const animCatLabel = a.multiStage ? 'Multi' : (a.target === 'text' ? (a.cat === 'combo' ? 'Loop' : 'Teks') : (a.cat === 'in' ? 'In' : a.cat === 'out' ? 'Out' : 'Loop'));
-            const multiBadge = a.multiStage ? '<span class="badge bg-info text-dark position-absolute top-0 start-0 m-1" style="font-size:0.46rem;z-index:6;">GSAP Multi</span>' : '';
+            const multiBadge = a.multiStage ? '<span class="badge bg-info text-dark position-absolute top-0 start-0 m-1" style="font-size:0.46rem;z-index:6;">Multi</span>' : '';
             return `
-            <div role="button" tabindex="0" class="mf-preview-tile has-add-btn ${isPresetActive(a.id) ? 'active' : ''} ${previewAnimSpec?.presetId === a.id ? 'is-previewing' : ''}" data-anim-preview="${a.id}" aria-label="Preview ${a.label}">
+            <div role="button" tabindex="0" class="mf-preview-tile ${isPresetActive(a.id) ? 'active' : ''} ${previewAnimSpec?.presetId === a.id ? 'is-previewing' : ''}" data-anim-preview="${a.id}" aria-label="Terapkan ${a.label}">
               <div class="mf-tile-stage ${isTextLayer ? 'mf-anim-text-stage' : ''}">
                 ${isTextLayer
                   ? renderTextChipInnerHtml(a, tileUnit)
                   : `<div class="mf-anim-clip-chip ${a.animClass}" style="background:linear-gradient(135deg, ${a.color}, #2563eb);"><i class="bi bi-image-fill"></i></div>`
                 }
-                ${this._renderTileOverlaysHtml('animation', a.id, { isPro: a.isPro, bottomBadgeHtml: multiBadge })}
+                ${this._renderTileOverlaysHtml('animation', a.id, { isPro: false, bottomBadgeHtml: multiBadge })}
                 ${isTextLayer ? `
                   <button type="button" class="mf-anim-unit-toggle ${tileUnit !== 'sentence' ? 'is-char' : ''}" data-anim-unit-toggle="${a.id}" title="Mode teks: ${unitMeta.label}" aria-label="Ganti mode unit teks untuk ${a.label}">
                     ${unitMeta.short}
                   </button>
                 ` : ''}
-                <button type="button" class="mf-tile-add-btn" data-preset="${a.id}" title="Apply ${a.label}" aria-label="Apply ${a.label}">
-                  <i class="bi bi-plus-lg"></i>
-                </button>
               </div>
               ${this._renderCardMetaHtml(animCatLabel, a.label)}
             </div>
@@ -1770,7 +1781,7 @@ export class PanelsUI {
               <div class="form-check form-switch mb-0">
                 <input class="form-check-input" type="checkbox" id="chkBeatSyncEnabled" ${bs.enabled ? 'checked' : ''} />
                 <label class="form-check-label small fw-semibold text-warning" for="chkBeatSyncEnabled">
-                  <i class="bi bi-music-note-beamed me-1"></i>Beat Sync (GSAP)
+                  <i class="bi bi-music-note-beamed me-1"></i>Beat Sync
                 </label>
               </div>
               <div class="d-flex align-items-center gap-1">
@@ -1943,7 +1954,7 @@ export class PanelsUI {
           ${(() => {
             const visibleList = isTextLayer ? list.filter((k) => !k.presetTag) : list;
             if (visibleList.length === 0) {
-              return `<span class="small text-secondary">${isTextLayer ? 'Animasi teks diatur langsung melalui panel Animation Text.' : 'Tekan tombol + di pojok kanan bawah kartu untuk menerapkan animasi atau tambah keyframe manual.'}</span>`;
+              return `<span class="small text-secondary">${isTextLayer ? 'Animasi teks diatur langsung melalui panel Animation.' : 'Klik kartu preset di atas untuk menerapkan animasi atau tambah keyframe manual.'}</span>`;
             }
             return visibleList.map((k) => {
               const valLabel = isColorProp
@@ -1974,34 +1985,6 @@ export class PanelsUI {
     const switchAnimTab = (nextTab) => {
       this.app.stopTemplateLivePreview({ skipRender: true });
       this.activeAnimTab = nextTab;
-      if (nextTab === 'out' && canApplyToLayer && layer.presetInId && !layer.presetOutId && !layer._userClearedOut) {
-        const autoOutId = KeyframeEngine.getComplementaryOutPreset(layer.presetInId, layer.type);
-        const defaultOutDur = this.getDefaultAnimDurationFrames(layer, 'out', autoOutId);
-        const rawOutDur = (this.presetDurUserSet?.out && Number(this.presetDurByTab?.out) > 0)
-          ? Number(this.presetDurByTab.out)
-          : defaultOutDur;
-        const outDur = KeyframeEngine.getClampedPresetDuration(layer, 'out', rawOutDur);
-        if (!this.presetDurByTab) this.presetDurByTab = { in: null, out: null, combo: null };
-        this.presetDurByTab.out = outDur;
-        if (isTextLayer) {
-          const inheritedUnit = getTileTextUnit(layer.presetInId) || layer.textAnimUnit || 'sentence';
-          layer.textAnimUnit = inheritedUnit;
-          this.textAnimUnitByPreset[autoOutId] = inheritedUnit;
-        }
-        this.app.mutateProject(() => {
-          layer.activePresetId = autoOutId;
-          KeyframeEngine.applyPreset(layer, autoOutId, this.app.project.width, this.app.project.height, outDur);
-        }, { preserveTemplatePreview: true });
-        this.app.startTemplateLivePreview({
-          kind: 'layerAnimation',
-          category: 'out',
-          layerId: layer.id,
-          durationFrames: outDur
-        });
-        this.app.showToast(`Animation Out "${getPresetLabel(autoOutId)}" diterapkan otomatis`);
-        this.renderKeyframesPanel();
-        return;
-      }
       this.app.renderPreview();
       this.renderKeyframesPanel();
     };
@@ -2459,7 +2442,7 @@ export class PanelsUI {
         if (nextEnabled && (!this.app.project?.beatMarkers || this.app.project.beatMarkers.length === 0)) {
           this.app.showToast('Beat Sync aktif — ketuk Deteksi Beat Audio untuk hasil musik');
         } else {
-          this.app.showToast(nextEnabled ? 'Beat Sync GSAP diaktifkan' : 'Beat Sync dimatikan');
+          this.app.showToast(nextEnabled ? 'Beat Sync diaktifkan' : 'Beat Sync dimatikan');
         }
       });
       body.querySelector('#btnBeatSyncAutoDetect')?.addEventListener('click', async () => {
@@ -2584,43 +2567,30 @@ export class PanelsUI {
       };
     });
 
-    this.bindTemplatePreviewTiles(body, '[data-anim-preview]', (tile, isPreviewing) => {
-      if (!isPreviewing) {
-        this.app.stopTemplateLivePreview();
-        return;
-      }
-      const pid = tile.dataset.animPreview;
-      const pCatPrev = KeyframeEngine.getPresetCategory(pid);
-      const tabKeyPrev = pCatPrev !== 'none' ? pCatPrev : this.activeAnimTab;
-      const durF = this.presetDurUserSet?.[tabKeyPrev]
-        ? (Number(body.querySelector('#presetDurFrames')?.value) || effectiveDur)
-        : this.getDefaultAnimDurationFrames(layer, tabKeyPrev, pid);
-      if (!this.presetDurUserSet?.[tabKeyPrev]) {
-        syncDurationControlsUI(KeyframeEngine.getClampedPresetDuration(layer, tabKeyPrev, durF));
-      }
-      this.app.startTemplateLivePreview({
-        kind: 'animation',
-        presetId: pid,
-        durationFrames: durF,
-        layerId: canApplyToLayer ? layer.id : null,
-        textAnimUnit: isTextLayer ? getTileTextUnit(pid) : undefined
-      });
-    });
-
-    body.querySelectorAll('[data-preset]').forEach((btn) => {
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        if (!canApplyToLayer) {
-          this.app.showToast('Pilih item video, gambar, teks, atau shape di timeline terlebih dahulu');
-          return;
-        }
-        const pid = btn.dataset.preset;
+    body.querySelectorAll('[data-anim-preview]').forEach((tile) => {
+      tile.onclick = (e) => {
+        if (e.target.closest('.mf-anim-unit-toggle') || e.target.closest('.mf-tile-fav-btn')) return;
+        const pid = tile.dataset.animPreview;
+        if (!pid) return;
         const pCat = KeyframeEngine.getPresetCategory(pid);
         const tabKey = pCat !== 'none' ? pCat : this.activeAnimTab;
         const rawDur = this.presetDurUserSet?.[tabKey]
           ? (Number(body.querySelector('#presetDurFrames')?.value) || effectiveDur)
           : this.getDefaultAnimDurationFrames(layer, tabKey, pid);
         const durF = KeyframeEngine.getClampedPresetDuration(layer, pCat, rawDur);
+
+        if (!canApplyToLayer) {
+          this.app.startTemplateLivePreview({
+            kind: 'animation',
+            presetId: pid,
+            durationFrames: durF,
+            layerId: null,
+            textAnimUnit: isTextLayer ? getTileTextUnit(pid) : undefined
+          });
+          this.app.showToast('Pilih item video, gambar, teks, stiker, atau shape di timeline untuk menerapkan animasi');
+          return;
+        }
+
         if (!this.presetDurByTab) this.presetDurByTab = { in: null, out: null, combo: null };
         if (pCat !== 'none') {
           this.activeAnimTab = pCat;
@@ -2631,7 +2601,7 @@ export class PanelsUI {
         }
         const selectedUnit = isTextLayer ? getTileTextUnit(pid) : null;
         this._flashAnimDurCard = true;
-        const tileLabel = btn.closest('.mf-preview-tile')?.querySelector('.mf-tile-label')?.textContent || pid;
+        const tileLabel = tile.querySelector('.mf-tile-label')?.textContent || pid;
         this.app.mutateProject(() => {
           layer.activePresetId = pid;
           if (isTextLayer && selectedUnit) {
@@ -2653,7 +2623,13 @@ export class PanelsUI {
           layerId: layer.id,
           durationFrames: durF
         });
-        this.app.showToast(`Animation "${tileLabel}" (${(durF / fps).toFixed(2)}s) diterapkan — atur durasi & kurva di bawah`);
+        this.app.showToast(`Animation "${tileLabel}" (${(durF / fps).toFixed(2)}s) diterapkan`);
+      };
+      tile.onkeydown = (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          tile.click();
+        }
       };
     });
 
@@ -2682,10 +2658,11 @@ export class PanelsUI {
     let curMode = easingMode;
 
     const render = () => {
-      const p1x = toSvgX(bez[0]);
-      const p1y = toSvgY(bez[1]);
-      const p2x = toSvgX(bez[2]);
-      const p2y = toSvgY(bez[3]);
+      const displayBez = curMode === 'cubicBezier' ? bez : this.getBezierForEasingMode(curMode, bez);
+      const p1x = toSvgX(displayBez[0]);
+      const p1y = toSvgY(displayBez[1]);
+      const p2x = toSvgX(displayBez[2]);
+      const p2y = toSvgY(displayBez[3]);
       const readout = rootEl?.querySelector('#lblEaseReadout');
       if (readout) {
         readout.textContent = curMode === 'cubicBezier'
@@ -2714,21 +2691,18 @@ export class PanelsUI {
       const curvePath = curMode === 'cubicBezier'
         ? `M ${padX} ${padTop + boxH} C ${p1x.toFixed(1)} ${p1y.toFixed(1)}, ${p2x.toFixed(1)} ${p2y.toFixed(1)}, ${padX + boxW} ${padTop}`
         : pts.join(' ');
-      const showHandles = curMode !== 'hold' && curMode !== 'spring';
 
       svg.innerHTML = `
         ${gridLines}
-        ${showHandles ? `
-          <line x1="${padX}" y1="${padTop + boxH}" x2="${p1x}" y2="${p1y}" stroke="#7C4DFF" stroke-width="1.3" stroke-dasharray="2,2" />
-          <line x1="${padX + boxW}" y1="${padTop}" x2="${p2x}" y2="${p2y}" stroke="#FFAB40" stroke-width="1.3" stroke-dasharray="2,2" />
-        ` : ''}
+        <line x1="${padX}" y1="${padTop + boxH}" x2="${p1x}" y2="${p1y}" stroke="#7C4DFF" stroke-width="1.3" stroke-dasharray="2,2" />
+        <line x1="${padX + boxW}" y1="${padTop}" x2="${p2x}" y2="${p2y}" stroke="#FFAB40" stroke-width="1.3" stroke-dasharray="2,2" />
         <path d="${curvePath}" fill="none" stroke="#A3FF12" stroke-width="2.8" stroke-linecap="round" />
         <circle cx="${padX}" cy="${padTop + boxH}" r="3.2" fill="#A3FF12" />
         <circle cx="${padX + boxW}" cy="${padTop}" r="3.2" fill="#A3FF12" />
-        ${showHandles ? `
-          <circle cx="${p1x}" cy="${p1y}" r="8" fill="#7C4DFF" stroke="#fff" stroke-width="1.8" data-handle="1" style="cursor:grab;" />
-          <circle cx="${p2x}" cy="${p2y}" r="8" fill="#FFAB40" stroke="#fff" stroke-width="1.8" data-handle="2" style="cursor:grab;" />
-        ` : `<text x="${W / 2}" y="${H - 6}" text-anchor="middle" fill="#94a3b8" font-size="9">${curMode} (switch preset or pick Custom to drag)</text>`}
+        <circle cx="${p1x}" cy="${p1y}" r="22" fill="transparent" data-handle="1" style="cursor:grab;" />
+        <circle cx="${p1x}" cy="${p1y}" r="8" fill="#7C4DFF" stroke="#fff" stroke-width="1.8" data-handle="1" style="cursor:grab;" />
+        <circle cx="${p2x}" cy="${p2y}" r="22" fill="transparent" data-handle="2" style="cursor:grab;" />
+        <circle cx="${p2x}" cy="${p2y}" r="8" fill="#FFAB40" stroke="#fff" stroke-width="1.8" data-handle="2" style="cursor:grab;" />
       `;
     };
     render();
@@ -2771,63 +2745,95 @@ export class PanelsUI {
 
     let activeHandle = null;
     const origBez = [...bez];
-    svg.onpointerdown = (e) => {
-      const h = e.target.getAttribute('data-handle');
-      if (h) {
-        curMode = 'cubicBezier';
-        const sel = rootEl?.querySelector('#kfEasingSel');
-        if (sel) sel.value = 'cubicBezier';
-        activeHandle = Number(h);
-        try { svg.setPointerCapture(e.pointerId); } catch {}
-      }
-    };
-    svg.onpointermove = (e) => {
-      if (!activeHandle) return;
+    const toSvgPoint = (clientX, clientY) => {
       const rect = svg.getBoundingClientRect();
-      const vx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * W;
-      const vy = ((e.clientY - rect.top) / Math.max(1, rect.height)) * H;
+      return {
+        vx: ((clientX - rect.left) / Math.max(1, rect.width)) * W,
+        vy: ((clientY - rect.top) / Math.max(1, rect.height)) * H
+      };
+    };
+    const updateBezCoords = (vx, vy) => {
       const nx = Math.max(0, Math.min(1, Number(((vx - padX) / boxW).toFixed(2))));
       const ny = Math.max(-0.65, Math.min(1.65, Number((((padTop + boxH) - vy) / boxH).toFixed(2))));
       if (activeHandle === 1) {
         bez[0] = nx; bez[1] = ny;
-        const xEl = rootEl?.querySelector('#bzX1');
-        const yEl = rootEl?.querySelector('#bzY1');
-        if (xEl) xEl.value = nx;
-        if (yEl) yEl.value = ny;
       } else {
         bez[2] = nx; bez[3] = ny;
-        const xEl = rootEl?.querySelector('#bzX2');
-        const yEl = rootEl?.querySelector('#bzY2');
-        if (xEl) xEl.value = nx;
-        if (yEl) yEl.value = ny;
       }
-      render();
+      const x1El = rootEl?.querySelector('#bzX1');
+      const y1El = rootEl?.querySelector('#bzY1');
+      const x2El = rootEl?.querySelector('#bzX2');
+      const y2El = rootEl?.querySelector('#bzY2');
+      if (x1El) x1El.value = bez[0];
+      if (y1El) y1El.value = bez[1];
+      if (x2El) x2El.value = bez[2];
+      if (y2El) y2El.value = bez[3];
     };
-    const finishHandle = () => {
-      if (activeHandle) {
-        const nextBez = [...bez];
-        if (typeof this._activeCurveCommitFn === 'function') {
-          if (kfAtCur) kfAtCur.bezier = [...origBez];
-          this._activeCurveCommitFn('cubicBezier', nextBez);
-        } else {
-          const selectedKfs = this.app.timelineView?.selectedKfs || [];
-          if (selectedKfs.length > 1) {
-            this.app.setSelectedKeyframesEasingAction(selectedKfs, 'cubicBezier', nextBez);
-          } else {
-            if (kfAtCur) kfAtCur.bezier = [...origBez];
-            this.app.mutateProject(() => {
-              if (kfAtCur) {
-                kfAtCur.bezier = nextBez;
-                kfAtCur.easing = 'cubicBezier';
-              } else if (layer) {
-                KeyframeEngine.setKeyframe(layer, prop, frame, curVal, 'cubicBezier', nextBez);
-              }
-              if (layer?.type === 'camera') TimelineEngine.syncLayerToCamera(this.app.project, layer);
-            });
-          }
+    svg.onpointerdown = (e) => {
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      const targetHandleAttr = e.target?.getAttribute?.('data-handle');
+      let picked = targetHandleAttr ? Number(targetHandleAttr) : 0;
+      const { vx, vy } = toSvgPoint(e.clientX, e.clientY);
+      const curDisp = curMode === 'cubicBezier' ? bez : this.getBezierForEasingMode(curMode, bez);
+      if (!picked) {
+        const d1 = Math.hypot(vx - toSvgX(curDisp[0]), vy - toSvgY(curDisp[1]));
+        const d2 = Math.hypot(vx - toSvgX(curDisp[2]), vy - toSvgY(curDisp[3]));
+        const minDist = Math.min(d1, d2);
+        if (minDist <= 34) {
+          picked = d1 <= d2 ? 1 : 2;
         }
       }
+      if (!picked) return;
+      if (curMode !== 'cubicBezier') {
+        bez[0] = curDisp[0];
+        bez[1] = curDisp[1];
+        bez[2] = curDisp[2];
+        bez[3] = curDisp[3];
+        curMode = 'cubicBezier';
+        const sel = rootEl?.querySelector('#kfEasingSel');
+        if (sel) sel.value = 'cubicBezier';
+      }
+      activeHandle = picked;
+      try { svg.setPointerCapture(e.pointerId); } catch {}
+      updateBezCoords(vx, vy);
+      render();
+    };
+    svg.onpointermove = (e) => {
+      if (!activeHandle) return;
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+      const { vx, vy } = toSvgPoint(e.clientX, e.clientY);
+      updateBezCoords(vx, vy);
+      render();
+    };
+    const finishHandle = (e) => {
+      if (!activeHandle) return;
+      if (e?.pointerId !== undefined) {
+        try { svg.releasePointerCapture(e.pointerId); } catch {}
+      }
+      const nextBez = [...bez];
       activeHandle = null;
+      if (typeof this._activeCurveCommitFn === 'function') {
+        if (kfAtCur) kfAtCur.bezier = [...origBez];
+        this._activeCurveCommitFn('cubicBezier', nextBez);
+      } else {
+        const selectedKfs = this.app.timelineView?.selectedKfs || [];
+        if (selectedKfs.length > 1) {
+          this.app.setSelectedKeyframesEasingAction(selectedKfs, 'cubicBezier', nextBez);
+        } else {
+          if (kfAtCur) kfAtCur.bezier = [...origBez];
+          this.app.mutateProject(() => {
+            if (kfAtCur) {
+              kfAtCur.bezier = nextBez;
+              kfAtCur.easing = 'cubicBezier';
+            } else if (layer) {
+              KeyframeEngine.setKeyframe(layer, prop, frame, curVal, 'cubicBezier', nextBez);
+            }
+            if (layer?.type === 'camera') TimelineEngine.syncLayerToCamera(this.app.project, layer);
+          });
+        }
+      }
     };
     svg.onpointerup = finishHandle;
     svg.onpointercancel = () => { activeHandle = null; };

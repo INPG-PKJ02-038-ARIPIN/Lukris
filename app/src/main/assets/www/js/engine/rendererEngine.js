@@ -520,6 +520,36 @@ export class RendererEngine {
     this.lastRenderCamHit = null;
     this._charGlyphCache = new Map();
     this._charAtlasCache = new Map();
+    this._fontCacheEpoch = 1;
+  }
+
+  _getLruEntry(map, key) {
+    if (!map || !map.has(key)) return undefined;
+    const val = map.get(key);
+    map.delete(key);
+    map.set(key, val);
+    return val;
+  }
+
+  _setLruEntry(map, key, val, maxEntries = 48, onEvict = null) {
+    if (!map) return;
+    if (map.has(key)) {
+      const prev = map.get(key);
+      map.delete(key);
+      if (prev && prev !== val && onEvict) {
+        try { onEvict(prev, key); } catch {}
+      }
+    }
+    while (map.size >= maxEntries) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldVal = map.get(oldestKey);
+      map.delete(oldestKey);
+      if (oldVal && onEvict) {
+        try { onEvict(oldVal, oldestKey); } catch {}
+      }
+    }
+    map.set(key, val);
   }
 
   ensurePreviewCompositor() {
@@ -4335,7 +4365,7 @@ export class RendererEngine {
         });
     }
     if (this.imageCache.has(mediaItem.id)) {
-      const existing = this.imageCache.get(mediaItem.id);
+      const existing = this._getLruEntry(this.imageCache, mediaItem.id);
       if (existing.dataset.srcUrl === urlStr && existing.dataset.failed !== '1') {
         return existing;
       }
@@ -4370,7 +4400,7 @@ export class RendererEngine {
       img.dataset.failed = '1';
     };
     img.src = urlStr;
-    this.imageCache.set(mediaItem.id, img);
+    this._setLruEntry(this.imageCache, mediaItem.id, img, 48);
     return img;
   }
 
@@ -5064,9 +5094,16 @@ export class RendererEngine {
   }
 
   clearFontRasterCache() {
+    this._fontCacheEpoch = (this._fontCacheEpoch || 1) + 1;
     if (this.rasterCache) {
-      this.rasterCache.clear();
+      this._clearCanvasMap(this.rasterCache, (v) => v?.canvas);
     }
+    this._clearCharTextCaches();
+    if (this._envSpriteCache) {
+      this._clearCanvasMap(this._envSpriteCache);
+    }
+    this.invalidateNativeStaticScene?.();
+    this.invalidateNativeBakedChunk?.();
   }
 
   _buildCanvasFontString(tp) {
@@ -5298,9 +5335,10 @@ export class RendererEngine {
     const shOffY = shActive ? (Number(tp.shadowOffsetY ?? 3)) : 0;
     const shCol = tp.shadowColor || 'rgba(0,0,0,0.6)';
     const align = tp.align || 'center';
-    const sig = `${lines.join('\n')}|${w}|${h}|${fontSpec}|${resolvedTextColor}|${fillOpacity}|${gradOn ? `${gradCol2}@${gradAngle}` : ''}|${align}|${align === 'justify' ? justifyW : 0}|${strokeActive ? 1 : 0}|${strokeW}|${strokeCol}|${strokeOpacity}|${sGradOn ? `${sGradCol2}@${sGradAngle}` : ''}|${shActive ? 1 : 0}|${shBlur}|${shOffX}|${shOffY}|${shCol}|${letterSpacing}|${wordSpacing}|${startY}|${xOffset}|${curveDeg}|${tp.underline ? 1 : 0}`;
+    const fontEpoch = this._fontCacheEpoch || 1;
+    const sig = `f${fontEpoch}|${lines.join('\n')}|${w}|${h}|${fontSpec}|${resolvedTextColor}|${fillOpacity}|${gradOn ? `${gradCol2}@${gradAngle}` : ''}|${align}|${align === 'justify' ? justifyW : 0}|${strokeActive ? 1 : 0}|${strokeW}|${strokeCol}|${strokeOpacity}|${sGradOn ? `${sGradCol2}@${sGradAngle}` : ''}|${shActive ? 1 : 0}|${shBlur}|${shOffX}|${shOffY}|${shCol}|${letterSpacing}|${wordSpacing}|${startY}|${xOffset}|${curveDeg}|${tp.underline ? 1 : 0}`;
 
-    let entry = this._charGlyphCache.get(layer.id);
+    let entry = this._getLruEntry(this._charGlyphCache, layer.id);
     if (!entry || entry.sig !== sig || !entry.glyphToWord) {
       const mCtx = this._getGlyphMeasureCtx();
       mCtx.save();
@@ -5379,7 +5417,7 @@ export class RendererEngine {
         glyphToLine,
         spriteMap: null
       };
-      this._charGlyphCache.set(layer.id, entry);
+      this._setLruEntry(this._charGlyphCache, layer.id, entry, 24, (oldEntry) => this._releaseCharGlyphEntry(oldEntry));
     }
 
     if (needSprites && !entry.spriteMap) {
@@ -5537,9 +5575,10 @@ export class RendererEngine {
     const padTop = mTop;
     const padBottom = mBottom;
 
-    const measureSig = `${baseTp.text || ''}|${baseTp.textCase || ''}|${baseTp._rev || 0}|${fontSpec}|${lineHeight}|${letterSpacing}|${wordSpacing}|${baselineShift}|${curveDeg}|${mTop},${mRight},${mBottom},${mLeft}|${strokeExtra}|${layer.width || 0}|${layer.height || 0}`;
+    const fontEpoch = this._fontCacheEpoch || 1;
+    const measureSig = `f${fontEpoch}|${baseTp.text || ''}|${baseTp.textCase || ''}|${baseTp._rev || 0}|${fontSpec}|${lineHeight}|${letterSpacing}|${wordSpacing}|${baselineShift}|${curveDeg}|${mTop},${mRight},${mBottom},${mLeft}|${strokeExtra}|${layer.width || 0}|${layer.height || 0}`;
     if (!this._charMeasureCache) this._charMeasureCache = new Map();
-    let mCached = this._charMeasureCache.get(layer.id);
+    let mCached = this._getLruEntry(this._charMeasureCache, layer.id);
     if (!mCached || mCached.sig !== measureSig) {
       const lines = this._formatRichTextLines(baseTp);
       const unitLayout = this._extractTextUnitLayout(lines);
@@ -5602,8 +5641,8 @@ export class RendererEngine {
     );
     if (!cachedEntry?.glyphs?.length || !cachedEntry?.spriteMap?.size) return null;
 
-    let atlasEntry = this._charAtlasCache.get(layer.id);
-    if (!atlasEntry || atlasEntry.sig !== cachedEntry.sig) {
+      let atlasEntry = this._getLruEntry(this._charAtlasCache, layer.id);
+      if (!atlasEntry || atlasEntry.sig !== cachedEntry.sig) {
       const gutter = 2;
       const maxDim = 2048;
       let curX = gutter;
@@ -5646,7 +5685,7 @@ export class RendererEngine {
       }
       const nextToken = ((atlasEntry?.token || 0) + 1);
       atlasEntry = { sig: cachedEntry.sig, atlasCanvas, uvMap, token: nextToken };
-      this._charAtlasCache.set(layer.id, atlasEntry);
+      this._setLruEntry(this._charAtlasCache, layer.id, atlasEntry, 16, (oldAtlas) => this._releaseCanvas(oldAtlas?.atlasCanvas));
     }
 
     const baseModel = Mat4.identity();
@@ -5764,7 +5803,7 @@ export class RendererEngine {
       ? (!isExport ? Math.round(frame) : (Math.round(frame * 2) / 2))
       : 0;
 
-    let key = `${layer.type}|${w}|${h}|${rasterScale}|${animColor || ''}|${fxSubFrame}`;
+    let key = `f${this._fontCacheEpoch || 1}|${layer.type}|${w}|${h}|${rasterScale}|${animColor || ''}|${fxSubFrame}`;
     if (ts) {
       key += `|ts:${ts.fontSize},${ts.fontWeight},${ts.letterSpacing},${ts.wordSpacing},${ts.lineHeight},${ts.baselineShift},${ts.outlineEnabled ? 1 : 0},${ts.strokeWidth},${ts.strokeColor},${ts.strokeOpacity},${ts.strokeBlur},${ts.strokeGlow},${ts.strokeGradientEnabled ? 1 : 0},${ts.strokeGradientColor2},${ts.strokeGradientAngle},${ts.gradientEnabled ? 1 : 0},${ts.gradientColor2},${ts.gradientAngle},${ts.color},${ts.textFillOpacity},${ts.textBlur},${ts.textGlow},${ts.glowEnabled ? 1 : 0},${ts.glowColor},${ts.glowRadius},${ts.shadowEnabled ? 1 : 0},${ts.shadowColorRgba},${ts.shadowBlur},${ts.shadowOffsetX},${ts.shadowOffsetY},${ts.textShadowBlur},${ts.strokeShadowBlur},${ts.fxTextGlow},${ts.fxStrokeGlow},${ts.fxTextMotionBlur},${ts.fxStrokeMotionBlur},${ts.fxTextRgbSplit},${ts.fxStrokeRgbSplit},${ts.fxTextDisplacement},${ts.fxStrokeDisplacement},${ts.fxTextWave},${ts.fxStrokeWave}`;
     }
@@ -6332,7 +6371,7 @@ export class RendererEngine {
 
     ctx.restore();
     c._mfVersion = (c._mfVersion || 0) + 1;
-    this.rasterCache.set(layer.id, { key, canvas: c, drawW: cw, drawH: ch, contentW: w, contentH: h });
+    this._setLruEntry(this.rasterCache, layer.id, { key, canvas: c, drawW: cw, drawH: ch, contentW: w, contentH: h }, 48, (oldEntry) => this._releaseCanvas(oldEntry?.canvas));
     return c;
   }
 
@@ -6353,7 +6392,7 @@ export class RendererEngine {
   _getMissingMediaCanvas(layer, item) {
     if (!this._missingMediaCanvasCache) this._missingMediaCanvasCache = new Map();
     const key = `${item?.id || layer?.id || 'missing'}_${item?.name || layer?.name || ''}`;
-    const existing = this._missingMediaCanvasCache.get(key);
+    const existing = this._getLruEntry(this._missingMediaCanvasCache, key);
     if (existing) return existing;
     if (typeof document === 'undefined') return null;
 
@@ -6383,7 +6422,7 @@ export class RendererEngine {
       ctx.fillText('Ketuk "Temukan File" untuk hubungkan ulang', c.width / 2, c.height / 2 + 36);
     }
     c._mfVersion = `missing_${key}`;
-    this._missingMediaCanvasCache.set(key, c);
+    this._setLruEntry(this._missingMediaCanvasCache, key, c, 16, (oldCanvas) => this._releaseCanvas(oldCanvas));
     return c;
   }
 
@@ -6440,7 +6479,7 @@ export class RendererEngine {
           thumbImg.dataset.srcUrl = item.thumbUrl;
           thumbImg.onload = () => this.onMediaFrameReady?.(item);
           thumbImg.src = item.thumbUrl;
-          this.videoThumbFallbackCache.set(item.id, thumbImg);
+          this._setLruEntry(this.videoThumbFallbackCache, item.id, thumbImg, 32);
         }
         if (thumbImg.complete && thumbImg.naturalWidth > 0) {
           return { el: thumbImg, w: layer.width || item.width || thumbImg.naturalWidth, h: layer.height || item.height || thumbImg.naturalHeight, token: item.thumbUrl };
@@ -6872,8 +6911,7 @@ export class RendererEngine {
         ]
       : [0.02, 0.03, 0.04];
     if (cache) {
-      if (cache.size >= 256) cache.clear();
-      cache.set(key, rgb);
+      this._setLruEntry(cache, key, rgb, 128);
     }
     return rgb;
   }

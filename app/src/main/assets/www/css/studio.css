@@ -1052,6 +1052,16 @@ html.mf-theme-light .mf-ruler-track {
   box-shadow: inset 0 0 0 2px var(--mf-accent);
 }
 
+.mf-track-lane.same-row-drop-target {
+  background: rgba(var(--mf-accent-rgb), 0.16) !important;
+  box-shadow: inset 0 0 0 1.5px var(--mf-accent);
+}
+
+html.mf-theme-light .mf-track-lane.same-row-drop-target {
+  background: rgba(var(--mf-accent-rgb), 0.14) !important;
+  box-shadow: inset 0 0 0 1.5px rgba(var(--mf-accent-rgb), 0.85);
+}
+
 .mf-clip {
   position: absolute;
   top: 5px;
@@ -1647,7 +1657,15 @@ html.mf-theme-light .mf-ruler-track {
   border: 1px solid var(--mf-border);
   border-radius: 8px;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
   display: block;
+}
+
+.mf-bezier-svg * {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .mf-ease-preview-track {

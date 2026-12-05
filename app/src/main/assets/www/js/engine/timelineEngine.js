@@ -1251,7 +1251,158 @@ export const TimelineEngine = {
     return { changed, prevFps, fps: targetFps };
   },
 
-  addLayer(project, layer) {
+  intervalsOverlap(aStart, aEnd, bStart, bEnd) {
+    return aStart < bEnd && aEnd > bStart;
+  },
+
+  getOverlayLaneTypeKey(layer) {
+    if (!layer) return 'single:unknown';
+    const isSticker = layer.type === 'image' && (
+      Boolean(layer.isSticker) ||
+      Boolean(layer.stickerSource) ||
+      String(layer.name || '').toLowerCase().includes('stiker')
+    );
+    if (isSticker) return 'sticker';
+    if (layer.type === 'text' || layer.type === 'shape' || layer.type === 'image' || layer.type === 'video' || layer.type === 'adjustment') {
+      return layer.type;
+    }
+    return `single:${layer.id}`;
+  },
+
+  isMergeableOverlayLayer(layer) {
+    if (!layer || layer.trackRole === 'main' || layer.type === 'audio') return false;
+    return !this.getOverlayLaneTypeKey(layer).startsWith('single:');
+  },
+
+  buildOverlayRows(project) {
+    if (!project || !Array.isArray(project.layers)) return [];
+    const rows = [];
+    const rowById = new Map();
+    for (let idx = 0; idx < project.layers.length; idx++) {
+      const l = project.layers[idx];
+      if (!l || l.trackRole === 'main' || l.type === 'audio') continue;
+      const typeKey = this.getOverlayLaneTypeKey(l);
+      const mergeable = !typeKey.startsWith('single:');
+      if (!mergeable) {
+        const soloId = `srow_${l.id}`;
+        l.overlayRowId = soloId;
+        const row = { rowId: soloId, typeKey, layers: [l], topLayerIndex: idx, mergeable: false };
+        rows.push(row);
+        rowById.set(soloId, row);
+        continue;
+      }
+      let targetRowId = l.overlayRowId || uid('orow');
+      let existingRow = rowById.get(targetRowId) || null;
+      if (!existingRow) {
+        l.overlayRowId = targetRowId;
+        const row = { rowId: targetRowId, typeKey, layers: [l], topLayerIndex: idx, mergeable: true };
+        rows.push(row);
+        rowById.set(targetRowId, row);
+      } else if (
+        existingRow.typeKey !== typeKey ||
+        existingRow.layers.some((sib) => this.intervalsOverlap(l.startFrame, l.endFrame, sib.startFrame, sib.endFrame))
+      ) {
+        targetRowId = uid('orow');
+        l.overlayRowId = targetRowId;
+        const row = { rowId: targetRowId, typeKey, layers: [l], topLayerIndex: idx, mergeable: true };
+        rows.push(row);
+        rowById.set(targetRowId, row);
+      } else {
+        existingRow.layers.push(l);
+      }
+    }
+    for (const r of rows) {
+      if (r.layers.length > 1) {
+        r.layers.sort((a, b) => (a.startFrame - b.startFrame) || (a.endFrame - b.endFrame));
+      }
+    }
+    return rows;
+  },
+
+  findCompatibleFreeOverlayRowId(project, layer, startFrame, endFrame, excludeLayerId = null) {
+    if (!this.isMergeableOverlayLayer(layer)) return null;
+    const typeKey = this.getOverlayLaneTypeKey(layer);
+    const rows = this.buildOverlayRows(project);
+    for (const r of rows) {
+      if (!r.mergeable || r.typeKey !== typeKey) continue;
+      const hasOverlap = r.layers.some((sib) =>
+        sib.id !== excludeLayerId && this.intervalsOverlap(startFrame, endFrame, sib.startFrame, sib.endFrame)
+      );
+      if (!hasOverlap) return r.rowId;
+    }
+    return null;
+  },
+
+  getOverlayRowSiblings(project, layer, rowIdOverride = null) {
+    if (!project || !Array.isArray(project.layers) || !layer) return [];
+    if (!this.isMergeableOverlayLayer(layer)) return [];
+    const targetRowId = rowIdOverride || layer.overlayRowId;
+    if (!targetRowId) return [];
+    const typeKey = this.getOverlayLaneTypeKey(layer);
+    return project.layers
+      .filter((l) =>
+        l &&
+        l.id !== layer.id &&
+        l.trackRole !== 'main' &&
+        l.type !== 'audio' &&
+        l.overlayRowId === targetRowId &&
+        this.getOverlayLaneTypeKey(l) === typeKey
+      )
+      .sort((a, b) => (a.startFrame - b.startFrame) || (a.endFrame - b.endFrame));
+  },
+
+  resolveNonOverlappingRowStart(project, movingLayerId, len, desiredStart, rowIdOverride = null) {
+    const safeLen = Math.max(5, Math.round(len || 5));
+    const raw = Math.max(0, Math.round(desiredStart || 0));
+    const movingLayer = project?.layers?.find((l) => l.id === movingLayerId);
+    if (!movingLayer) return raw;
+    const others = this.getOverlayRowSiblings(project, movingLayer, rowIdOverride);
+    if (others.length === 0) return raw;
+
+    const slots = [];
+    let cursor = 0;
+    for (const c of others) {
+      if (c.startFrame - cursor >= safeLen) {
+        slots.push([cursor, c.startFrame - safeLen]);
+      }
+      cursor = Math.max(cursor, c.endFrame);
+    }
+    slots.push([cursor, Infinity]);
+
+    let bestStart = cursor;
+    let bestDist = Infinity;
+    for (const [minS, maxS] of slots) {
+      const clamped = Math.max(minS, Math.min(maxS, raw));
+      const dist = Math.abs(clamped - raw);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestStart = clamped;
+      }
+    }
+    return bestStart;
+  },
+
+  detachLayerToNewOverlayRow(project, layerId) {
+    const layer = project?.layers?.find((l) => l.id === layerId);
+    if (!layer || layer.trackRole === 'main' || layer.type === 'audio') return false;
+    const sibs = this.getOverlayRowSiblings(project, layer);
+    if (sibs.length === 0) return false;
+    layer.overlayRowId = uid('orow');
+    return true;
+  },
+
+  addLayer(project, layer, options = {}) {
+    if (layer && layer.trackRole !== 'main' && layer.type !== 'audio') {
+      if (this.isMergeableOverlayLayer(layer)) {
+        if (!layer.overlayRowId || options.forceNewRow) {
+          layer.overlayRowId = options.forceNewRow
+            ? uid('orow')
+            : (this.findCompatibleFreeOverlayRowId(project, layer, layer.startFrame, layer.endFrame, layer.id) || uid('orow'));
+        }
+      } else {
+        layer.overlayRowId = `srow_${layer.id}`;
+      }
+    }
     project.layers.unshift(layer);
     this.ensureProjectDuration(project, layer.endFrame);
     return layer;
@@ -1280,6 +1431,9 @@ export const TimelineEngine = {
     const copy = deepClone(project.layers[idx]);
     copy.id = uid('layer');
     copy.name = `${copy.name} Copy`;
+    if (copy.trackRole !== 'main' && copy.type !== 'audio') {
+      copy.overlayRowId = this.isMergeableOverlayLayer(copy) ? uid('orow') : `srow_${copy.id}`;
+    }
     if (copy.type !== 'adjustment' && copy.type !== 'audio' && copy.type !== 'camera' && copy.type !== 'environment') {
       copy.transform.x += 24;
       copy.transform.y += 24;
@@ -1468,11 +1622,18 @@ export const TimelineEngine = {
         ? origOffset
         : origOffset + Math.round((f - origStart) * spd);
 
+    if (orig.trackRole !== 'main' && orig.type !== 'audio' && !orig.overlayRowId) {
+      orig.overlayRowId = this.isMergeableOverlayLayer(orig) ? uid('orow') : `srow_${orig.id}`;
+    }
+
     const right = deepClone(orig);
     right.id = uid('layer');
     right.name = `${orig.name} (2)`;
     right.startFrame = f;
     right.mediaOffsetFrames = rightOffset;
+    if (orig.trackRole !== 'main' && orig.type !== 'audio') {
+      right.overlayRowId = orig.overlayRowId;
+    }
     orig.mediaOffsetFrames = leftOffset;
 
     // Reset inner seam transitions on split (keep outer In on left half, outer Out on right half)
@@ -1495,10 +1656,19 @@ export const TimelineEngine = {
     const len = layer.endFrame - oldStart;
     const rawStart = Math.max(0, Math.round(newStartFrame));
 
-    const snapInfo = this.snapFrameWithMeta(project, layerId, rawStart, len, playheadFrame, threshold, snapEnabled);
+    let snapInfo = this.snapFrameWithMeta(project, layerId, rawStart, len, playheadFrame, threshold, snapEnabled);
     let targetStart = snapInfo.startFrame;
     if (layer.trackRole === 'main' && project.settings?.rippleMode === false) {
       targetStart = this.resolveNonOverlappingMainStart(project, layerId, len, targetStart);
+    } else if (this.isMergeableOverlayLayer(layer) && layer.overlayRowId) {
+      targetStart = this.resolveNonOverlappingRowStart(project, layerId, len, targetStart, layer.overlayRowId);
+      const siblings = this.getOverlayRowSiblings(project, layer);
+      const targetEnd = targetStart + len;
+      if (siblings.some((s) => s.endFrame === targetStart)) {
+        snapInfo = { ...snapInfo, snapped: true, guideFrame: targetStart, kind: 'row-sibling', label: 'Sejajar Horizontal' };
+      } else if (siblings.some((s) => s.startFrame === targetEnd)) {
+        snapInfo = { ...snapInfo, snapped: true, guideFrame: targetEnd, kind: 'row-sibling', label: 'Sejajar Horizontal' };
+      }
     }
     const delta = targetStart - oldStart;
     layer.startFrame = targetStart;
@@ -1521,12 +1691,28 @@ export const TimelineEngine = {
     if (!layer || layer.locked) return { startFrame: 0, endFrame: 0, snapInfo: { snapped: false, guideFrame: null, kind: null, label: null } };
     const isRight = edge === 'right';
     const minLen = 5;
-    const rawTarget = Math.max(0, Math.round(newFrame));
+    let rawTarget = Math.max(0, Math.round(newFrame));
+
+    let sibMinStart = 0;
+    let sibMaxEnd = Infinity;
+    if (this.isMergeableOverlayLayer(layer) && layer.overlayRowId) {
+      const siblings = this.getOverlayRowSiblings(project, layer);
+      const leftSib = [...siblings].reverse().find((s) => s.endFrame <= layer.startFrame);
+      const rightSib = siblings.find((s) => s.startFrame >= layer.endFrame);
+      if (leftSib) sibMinStart = Math.max(0, leftSib.endFrame);
+      if (rightSib) sibMaxEnd = Math.max(layer.startFrame + minLen, rightSib.startFrame);
+    }
+
     const bounds = isRight
-      ? { minFrame: layer.startFrame + minLen }
-      : { maxFrame: layer.endFrame - minLen };
+      ? { minFrame: layer.startFrame + minLen, ...(Number.isFinite(sibMaxEnd) ? { maxFrame: sibMaxEnd } : {}) }
+      : { minFrame: sibMinStart, maxFrame: layer.endFrame - minLen };
+    if (bounds.minFrame !== undefined) rawTarget = Math.max(bounds.minFrame, rawTarget);
+    if (bounds.maxFrame !== undefined) rawTarget = Math.min(bounds.maxFrame, rawTarget);
+
     const edgeSnap = this.snapEdgeFrameWithMeta(project, layerId, rawTarget, playheadFrame, snapEnabled, threshold, bounds);
-    const snappedTarget = edgeSnap.frame;
+    let snappedTarget = edgeSnap.frame;
+    if (bounds.minFrame !== undefined) snappedTarget = Math.max(bounds.minFrame, snappedTarget);
+    if (bounds.maxFrame !== undefined) snappedTarget = Math.min(bounds.maxFrame, snappedTarget);
 
     const wasmRes = WasmBridge.trimBounds(
       isRight,
@@ -1539,21 +1725,32 @@ export const TimelineEngine = {
       playheadFrame
     );
     if (wasmRes) {
-      layer.startFrame = wasmRes.startFrame;
-      layer.endFrame = wasmRes.endFrame;
-      layer.mediaOffsetFrames = wasmRes.mediaOffsetFrames;
+      let nextStart = wasmRes.startFrame;
+      let nextEnd = wasmRes.endFrame;
+      let nextOffset = wasmRes.mediaOffsetFrames;
+      if (!isRight && nextStart < sibMinStart) {
+        const clampDiff = sibMinStart - nextStart;
+        nextStart = Math.min(nextEnd - minLen, sibMinStart);
+        nextOffset = Math.max(0, nextOffset + Math.round(clampDiff * (layer.speed || 1)));
+      }
+      if (isRight && Number.isFinite(sibMaxEnd) && nextEnd > sibMaxEnd) {
+        nextEnd = Math.max(nextStart + minLen, sibMaxEnd);
+      }
+      layer.startFrame = nextStart;
+      layer.endFrame = nextEnd;
+      layer.mediaOffsetFrames = nextOffset;
       if (isRight) this.ensureProjectDuration(project, layer.endFrame);
       return { startFrame: layer.startFrame, endFrame: layer.endFrame, snapInfo: edgeSnap };
     }
 
     if (!isRight) {
       const maxStart = layer.endFrame - minLen;
-      const clamped = Math.max(0, Math.min(snappedTarget, maxStart));
+      const clamped = Math.max(sibMinStart, Math.min(snappedTarget, maxStart));
       const diff = clamped - layer.startFrame;
       layer.startFrame = clamped;
       layer.mediaOffsetFrames = Math.max(0, (layer.mediaOffsetFrames || 0) + Math.round(diff * (layer.speed || 1)));
     } else {
-      layer.endFrame = Math.max(layer.startFrame + minLen, snappedTarget);
+      layer.endFrame = Math.min(sibMaxEnd, Math.max(layer.startFrame + minLen, snappedTarget));
       this.ensureProjectDuration(project, layer.endFrame);
     }
     return { startFrame: layer.startFrame, endFrame: layer.endFrame, snapInfo: edgeSnap };
@@ -1585,17 +1782,35 @@ export const TimelineEngine = {
   collectSnapPoints(project, excludeLayerId = null, playheadFrame = 0) {
     const points = [];
     const safePlayhead = Math.max(0, Math.round(Number(playheadFrame) || 0));
-    points.push({ frame: safePlayhead, kind: 'playhead', label: 'Playhead', priority: 0 });
+    const excludedLayer = Array.isArray(project?.layers)
+      ? project.layers.find((l) => l && l.id === excludeLayerId)
+      : null;
+    const excludedRowId = (excludedLayer && this.isMergeableOverlayLayer(excludedLayer)) ? excludedLayer.overlayRowId : null;
+    const excludedTypeKey = excludedRowId ? this.getOverlayLaneTypeKey(excludedLayer) : null;
 
     if (Array.isArray(project?.layers)) {
       for (const l of project.layers) {
         if (!l || l.id === excludeLayerId) continue;
         const sf = Math.max(0, Math.round(Number(l.startFrame) || 0));
         const ef = Math.max(0, Math.round(Number(l.endFrame) || 0));
-        points.push({ frame: sf, kind: 'clip', label: 'Clip', priority: 1 });
-        points.push({ frame: ef, kind: 'clip', label: 'Clip', priority: 1 });
+        const isSameRowSib = Boolean(
+          excludedRowId &&
+          l.overlayRowId === excludedRowId &&
+          l.trackRole !== 'main' &&
+          l.type !== 'audio' &&
+          this.getOverlayLaneTypeKey(l) === excludedTypeKey
+        );
+        if (isSameRowSib) {
+          points.push({ frame: sf, kind: 'row-sibling', label: 'Sejajar Horizontal', priority: 0 });
+          points.push({ frame: ef, kind: 'row-sibling', label: 'Sejajar Horizontal', priority: 0 });
+        } else {
+          points.push({ frame: sf, kind: 'clip', label: 'Clip', priority: 1 });
+          points.push({ frame: ef, kind: 'clip', label: 'Clip', priority: 1 });
+        }
       }
     }
+
+    points.push({ frame: safePlayhead, kind: 'playhead', label: 'Playhead', priority: 0 });
 
     if (Array.isArray(project?.markers)) {
       for (const m of project.markers) {
@@ -3151,6 +3366,8 @@ export const TimelineEngine = {
   dropLayerInTimeline(project, layerId, {
     targetRole = null,
     targetLayerIndex = null,
+    targetOverlayRowId = null,
+    targetOverlayType = null,
     targetStartFrame = null,
     dragCenterFrame = null
   } = {}) {
@@ -3164,6 +3381,7 @@ export const TimelineEngine = {
     if (targetRole === 'main') {
       if (layer.type !== 'video' && layer.type !== 'image') return false;
       layer.trackRole = 'main';
+      layer.overlayRowId = null;
       if (!project.layers.some((l) => l.id === layer.id)) {
         project.layers.push(layer);
       }
@@ -3185,16 +3403,28 @@ export const TimelineEngine = {
       return true;
     }
 
+    const canMergeRow = Boolean(
+      targetOverlayRowId &&
+      targetOverlayType &&
+      this.getOverlayLaneTypeKey(layer) === targetOverlayType &&
+      !String(targetOverlayType).startsWith('single:')
+    );
+
     if (targetRole === 'overlay' && layer.trackRole === 'main') {
       layer.trackRole = 'overlay';
-      const nextS = Math.max(0, Math.round(targetStartFrame ?? oldStart));
+      const nextRowId = canMergeRow ? targetOverlayRowId : uid('orow');
+      layer.overlayRowId = nextRowId;
+      const desiredS = Math.max(0, Math.round(targetStartFrame ?? oldStart));
+      const nextS = canMergeRow
+        ? this.resolveNonOverlappingRowStart(project, layer.id, len, desiredS, nextRowId)
+        : desiredS;
       layer.startFrame = nextS;
       layer.endFrame = nextS + len;
       this.shiftLayerKeyframes(layer, nextS - oldStart);
       if (project.settings?.rippleMode !== false) {
         this.reflowMainTrack(project, 0);
       }
-      if (Number.isInteger(targetLayerIndex)) {
+      if (!canMergeRow && Number.isInteger(targetLayerIndex)) {
         this.moveLayerToIndex(project, layer.id, targetLayerIndex);
       }
       this.normalizeTrackZOrder(project);
@@ -3202,8 +3432,24 @@ export const TimelineEngine = {
       return true;
     }
 
+    if (canMergeRow && layer.trackRole !== 'main' && layer.type !== 'audio') {
+      layer.overlayRowId = targetOverlayRowId;
+      const desiredS = Math.max(0, Math.round(targetStartFrame ?? oldStart));
+      const nextS = this.resolveNonOverlappingRowStart(project, layer.id, len, desiredS, targetOverlayRowId);
+      layer.startFrame = nextS;
+      layer.endFrame = nextS + len;
+      if (nextS !== oldStart) {
+        this.shiftLayerKeyframes(layer, nextS - oldStart);
+      }
+      this.ensureProjectDuration(project, layer.endFrame);
+      return true;
+    }
+
     if (Number.isFinite(targetStartFrame)) {
-      const nextS = Math.max(0, Math.round(targetStartFrame));
+      let nextS = Math.max(0, Math.round(targetStartFrame));
+      if (this.isMergeableOverlayLayer(layer) && layer.overlayRowId && !Number.isInteger(targetLayerIndex)) {
+        nextS = this.resolveNonOverlappingRowStart(project, layer.id, len, nextS, layer.overlayRowId);
+      }
       if (nextS !== oldStart) {
         layer.startFrame = nextS;
         layer.endFrame = nextS + len;
@@ -3216,9 +3462,15 @@ export const TimelineEngine = {
     if (Number.isInteger(targetLayerIndex)) {
       const targetLayer = project.layers[targetLayerIndex];
       const sameZone = targetLayer && ((layer.type === 'audio') === (targetLayer.type === 'audio'));
-      if (sameZone && this.moveLayerToIndex(project, layer.id, targetLayerIndex)) {
-        this.normalizeTrackZOrder(project);
-        changed = true;
+      if (sameZone) {
+        if (this.isMergeableOverlayLayer(layer) && this.getOverlayRowSiblings(project, layer).length > 0) {
+          layer.overlayRowId = uid('orow');
+          changed = true;
+        }
+        if (this.moveLayerToIndex(project, layer.id, targetLayerIndex)) {
+          this.normalizeTrackZOrder(project);
+          changed = true;
+        }
       }
     }
 
@@ -3227,21 +3479,11 @@ export const TimelineEngine = {
 
   findTransitionJunctions(project) {
     if (!project || !Array.isArray(project.layers)) return [];
-    const hasExplicitMain = project.layers.some((l) => l.trackRole === 'main');
-    const groups = hasExplicitMain
-      ? [
-          project.layers.filter((l) => l.trackRole === 'main'),
-          project.layers.filter((l) => l.trackRole !== 'main' && (l.type === 'video' || l.type === 'image')),
-          project.layers.filter((l) => l.type === 'text'),
-          project.layers.filter((l) => l.type === 'shape'),
-          project.layers.filter((l) => l.type === 'adjustment')
-        ]
-      : [
-          project.layers.filter((l) => l.type === 'video' || l.type === 'image'),
-          project.layers.filter((l) => l.type === 'text'),
-          project.layers.filter((l) => l.type === 'shape'),
-          project.layers.filter((l) => l.type === 'adjustment')
-        ];
+    const groups = [this.getMainTrackClips(project)];
+    const overlayRows = this.buildOverlayRows(project);
+    for (const r of overlayRows) {
+      if (r.layers.length >= 2) groups.push(r.layers);
+    }
     const junctions = [];
     const fps = Math.max(1, project.fps || 30);
 

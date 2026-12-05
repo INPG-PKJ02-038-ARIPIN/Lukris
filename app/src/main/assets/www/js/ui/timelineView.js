@@ -661,10 +661,13 @@ export class TimelineView {
     });
     this.headersList?.querySelectorAll('.mf-track-header-item[data-layer-id]').forEach((el) => {
       const id = el.dataset.layerId;
-      el.classList.toggle('selected', id === layerId || this.selectedLayerIds.has(id));
+      const rowIds = el.dataset.rowLayerIds ? el.dataset.rowLayerIds.split(',') : [id];
+      const hasSel = rowIds.some((rid) => rid && (rid === layerId || this.selectedLayerIds.has(rid)));
+      el.classList.toggle('selected', hasSel);
     });
-    this.lanesList?.querySelectorAll('.mf-track-lane[data-lane-type="single"]').forEach((el) => {
-      el.classList.toggle('selected', el.dataset.layerId === layerId);
+    this.lanesList?.querySelectorAll('.mf-track-lane[data-lane-type="single"], .mf-track-lane[data-lane-type="overlay-row"]').forEach((el) => {
+      const hasClipSel = Boolean(el.querySelector('.mf-clip.selected, .mf-clip.multi-selected'));
+      el.classList.toggle('selected', hasClipSel || el.dataset.layerId === layerId);
     });
     const mainLane = this.lanesList?.querySelector('.mf-track-lane.main-track');
     const mainHdr = this.headersList?.querySelector('.mf-track-header-item.main-track');
@@ -2270,6 +2273,182 @@ export class TimelineView {
     dragHandle.addEventListener('pointercancel', finishReorder);
   }
 
+  _appendOverlayRow(project, rowSpec, selectedLayerId, audioEngine, mediaMap, junctionByLeftId) {
+    const layers = rowSpec?.layers || [];
+    if (layers.length === 0) return;
+    if (layers.length === 1 && !rowSpec.mergeable) {
+      this._appendSingleLayerRow(project, layers[0], selectedLayerId, audioEngine, mediaMap, junctionByLeftId);
+      return;
+    }
+    const leadLayer = layers.find((l) => l.id === selectedLayerId) || layers[0];
+    const layerIndex = Number.isInteger(rowSpec.topLayerIndex)
+      ? rowSpec.topLayerIndex
+      : project.layers.findIndex((l) => l.id === leadLayer.id);
+    const isSelected = layers.some((l) => l.id === selectedLayerId);
+    const isCompact = layers.every((l) => Boolean(l.trackCompact));
+    const anyMuted = layers.some((l) => Boolean(l.audioProps?.muted));
+    const anyHidden = layers.some((l) => !l.visible);
+    const anyLocked = layers.some((l) => Boolean(l.locked));
+    const expandedLayer = layers.find((l) => Boolean(l.kfExpanded)) || null;
+    const zone = 'overlay';
+
+    const hdr = document.createElement('div');
+    hdr.className = `mf-track-header-item zone-${zone} d-flex align-items-center justify-content-between ${isSelected ? 'selected' : ''} ${leadLayer.parentId ? 'child-layer' : ''} ${isCompact ? 'compact' : ''}`.trim();
+    hdr.dataset.index = String(layerIndex);
+    hdr.dataset.layerId = leadLayer.id;
+    hdr.dataset.rowLayerIds = layers.map((l) => l.id).join(',');
+    hdr.dataset.overlayRowId = rowSpec.rowId;
+    hdr.dataset.overlayType = rowSpec.typeKey;
+    hdr.dataset.layerType = leadLayer.type;
+    hdr.dataset.zone = zone;
+
+    const hasTrackStatusAlert = anyMuted || anyHidden || anyLocked || Boolean(expandedLayer);
+    const wheelDotClass = anyLocked
+      ? 'is-locked'
+      : anyMuted
+        ? 'is-muted'
+        : anyHidden
+          ? 'is-hidden'
+          : expandedLayer
+            ? 'is-kf'
+            : '';
+    const titleLabel = layers.length > 1
+      ? `${leadLayer.name} (+${layers.length - 1})`
+      : leadLayer.name;
+
+    hdr.innerHTML = `
+      <button type="button" class="mf-drag-handle flex-shrink-0" title="Geser naik/turun urutan track (${this.escapeHtml(titleLabel)})" aria-label="Geser urutan track ${this.escapeHtml(titleLabel)}">
+        <i class="bi bi-grip-vertical"></i>
+      </button>
+      <button type="button" class="mf-track-wheel-btn flex-shrink-0 ${hasTrackStatusAlert ? 'has-alert' : ''}" data-act="open-wheel" title="${this.escapeHtml(titleLabel)} · Buka Roda Kontrol" aria-label="Buka Roda Kontrol Track ${this.escapeHtml(titleLabel)}">
+        <i class="bi bi-sliders"></i>
+        ${wheelDotClass ? `<span class="mf-wheel-status-dot ${wheelDotClass}"></span>` : ''}
+      </button>
+    `;
+
+    const dragHandle = hdr.querySelector('.mf-drag-handle');
+    this._bindTrackHeaderDrag(dragHandle, zone, layerIndex, leadLayer.id);
+
+    hdr.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-act="open-wheel"]');
+      if (btn) {
+        e.stopPropagation();
+        const curSelId = this.cb.getSelectedLayerId?.() || selectedLayerId;
+        const targetInitial = layers.find((l) => l.id === curSelId) || leadLayer;
+        this.openTrackWheelMenu(btn, `layer:${targetInitial.id}`, layers.length > 1 ? `${targetInitial.name} (${layers.length} item)` : targetInitial.name, () => {
+          const curProject = this._lastRenderContext?.project || project;
+          const liveLayer = curProject.layers.find((l) => l.id === targetInitial.id) || targetInitial;
+          const liveKfs = KeyframeEngine.getAllKeyframeFrames(
+            liveLayer,
+            KeyframeEngine.getTimelineKeyframeFilterOpts(liveLayer)
+          ).length > 0;
+          const liveKfExpanded = Boolean(liveLayer.kfExpanded);
+          const liveMuted = Boolean(liveLayer.audioProps?.muted);
+          const liveCompact = Boolean(liveLayer.trackCompact);
+          const actions = [
+            {
+              icon: liveKfExpanded ? 'bi-diamond-fill' : 'bi-diamond-half',
+              label: 'Keyframe',
+              stateClass: liveKfExpanded ? 'is-kf-open' : (liveKfs ? 'is-active' : ''),
+              title: liveKfExpanded ? 'Tutup Lane Keyframe' : 'Buka Lane Keyframe',
+              onClick: () => this.cb.onToggleKfExpanded?.(liveLayer.id)
+            }
+          ];
+          if (liveLayer.type === 'video') {
+            actions.push(
+              {
+                icon: liveMuted ? 'bi-volume-mute-fill' : 'bi-volume-up-fill',
+                label: liveMuted ? 'Unmute' : 'Mute',
+                stateClass: liveMuted ? 'is-muted' : 'is-active',
+                title: liveMuted ? 'Aktifkan Suara' : 'Bisukan Track',
+                onClick: () => this.cb.onToggleMute?.(liveLayer.id)
+              },
+              {
+                icon: 'bi-music-note-beamed',
+                label: 'Pisah Audio',
+                stateClass: liveLayer.audioDetached ? 'is-active' : '',
+                title: 'Pisah Audio Video ke Track Bawah',
+                onClick: () => {
+                  this.closeTrackWheelMenu();
+                  this.cb.onDetachAudio?.(liveLayer.id);
+                }
+              }
+            );
+          }
+          if (layers.length > 1) {
+            actions.push({
+              icon: 'bi-view-stacked',
+              label: 'Pisah Baris',
+              stateClass: '',
+              title: 'Pisahkan item terpilih ke baris sendiri',
+              onClick: () => {
+                this.closeTrackWheelMenu();
+                this.cb.onDetachOverlayRow?.(liveLayer.id);
+              }
+            });
+          }
+          actions.push(
+            {
+              icon: liveLayer.visible ? 'bi-eye-fill' : 'bi-eye-slash',
+              label: liveLayer.visible ? 'Tampil' : 'Sembunyi',
+              stateClass: liveLayer.visible ? 'is-active' : 'is-muted',
+              title: liveLayer.visible ? 'Sembunyikan Track' : 'Tampilkan Track',
+              onClick: () => this.cb.onToggleVisibility?.(liveLayer.id)
+            },
+            {
+              icon: liveLayer.locked ? 'bi-lock-fill' : 'bi-unlock',
+              label: liveLayer.locked ? 'Terkunci' : 'Kunci',
+              stateClass: liveLayer.locked ? 'is-locked' : '',
+              title: liveLayer.locked ? 'Buka Kunci Track' : 'Kunci Track',
+              onClick: () => this.cb.onToggleLock?.(liveLayer.id)
+            },
+            {
+              icon: liveCompact ? 'bi-arrows-expand' : 'bi-arrows-collapse',
+              label: liveCompact ? 'Lebar' : 'Ringkas',
+              stateClass: liveCompact ? 'is-compact' : '',
+              title: liveCompact ? 'Perbesar Tinggi Track' : 'Perkecil Tinggi Track',
+              onClick: () => this.cb.onToggleTrackCompact?.(liveLayer.id)
+            }
+          );
+          return actions;
+        });
+        return;
+      }
+      this.cb.onSelectLayer(leadLayer.id);
+    });
+    this.headersList.appendChild(hdr);
+
+    const lane = document.createElement('div');
+    lane.className = `mf-track-lane zone-${zone} ${isSelected ? 'selected' : ''} ${isCompact ? 'compact' : ''}`.trim();
+    lane.dataset.laneType = 'overlay-row';
+    lane.dataset.zone = zone;
+    lane.dataset.overlayRowId = rowSpec.rowId;
+    lane.dataset.overlayType = rowSpec.typeKey;
+    lane.dataset.layerId = leadLayer.id;
+    lane.dataset.layerIndex = String(layerIndex);
+
+    for (let i = 0; i < layers.length; i++) {
+      const clipLayer = layers[i];
+      const clipSelected = clipLayer.id === selectedLayerId;
+      const { clip, leftTrim, rightTrim, waveEntry, filmEntry } = this._buildClipElement(
+        project, clipLayer, clipSelected, audioEngine, mediaMap
+      );
+      this.bindClipGestures(clip, leftTrim, rightTrim, project, clipLayer, waveEntry, filmEntry, lane, null);
+      lane.appendChild(clip);
+
+      const junc = junctionByLeftId.get(clipLayer.id);
+      if (junc) {
+        this._appendSeamButton(lane, junc);
+      }
+    }
+
+    this.lanesList.appendChild(lane);
+
+    if (expandedLayer) {
+      this._appendKeyframeSubLanes(project, expandedLayer);
+    }
+  }
+
   _appendSingleLayerRow(project, layer, selectedLayerId, audioEngine, mediaMap, junctionByLeftId) {
     const layerIndex = project.layers.findIndex((l) => l.id === layer.id);
     const isSelected = layer.id === selectedLayerId;
@@ -2738,14 +2917,14 @@ export class TimelineView {
     const junctionByLeftId = new Map(junctions.map((j) => [j.leftId, j]));
 
     const mainClips = TimelineEngine.getMainTrackClips(project);
-    const nonMainOverlays = project.layers.filter((l) => l.trackRole !== 'main' && l.type !== 'audio');
+    const overlayRows = TimelineEngine.buildOverlayRows(project);
     const audioLayers = project.layers.filter((l) => l.trackRole !== 'main' && l.type === 'audio');
 
     const zoneOrder = this._resolveZoneOrder(project);
     for (const z of zoneOrder) {
       if (z === 'overlay') {
-        for (const layer of nonMainOverlays) {
-          this._appendSingleLayerRow(project, layer, selectedLayerId, audioEngine, mediaMap, junctionByLeftId);
+        for (const rowSpec of overlayRows) {
+          this._appendOverlayRow(project, rowSpec, selectedLayerId, audioEngine, mediaMap, junctionByLeftId);
         }
       } else if (z === 'main') {
         this._appendMainTrackRow(project, mainClips, selectedLayerId, audioEngine, mediaMap, junctionByLeftId);
@@ -3454,7 +3633,7 @@ export class TimelineView {
     const clearDropHighlights = () => {
       const padLeft = this._getPadLeft();
       this.lanesList.querySelectorAll('.mf-track-lane').forEach((ln) => {
-        ln.classList.remove('drop-target', 'main-drop-target');
+        ln.classList.remove('drop-target', 'main-drop-target', 'same-row-drop-target');
       });
       this.lanesList.querySelector('.mf-track-lane.main-track .mf-reorder-indicator')?.classList.add('d-none');
       clip.style.transform = '';
@@ -3718,15 +3897,35 @@ export class TimelineView {
           snapThreshold,
           snapActive
         );
-        const dragStart = snapMeta.startFrame;
+        let dragStart = snapMeta.startFrame;
+        const ownTypeKey = TimelineEngine.getOverlayLaneTypeKey(layer);
+        const targetRowId = targetOverlayLane?.dataset?.overlayRowId || null;
+        const targetRowType = targetOverlayLane?.dataset?.overlayType || null;
+        const isSameTypeMerge = Boolean(
+          targetRowId &&
+          targetRowType === ownTypeKey &&
+          !ownTypeKey.startsWith('single:')
+        );
+        if (isSameTypeMerge) {
+          targetOverlayLane.classList.add('same-row-drop-target');
+          dragStart = TimelineEngine.resolveNonOverlappingRowStart(project, layer.id, len, dragStart, targetRowId);
+        }
         this._showSnapGuide(snapActive ? snapMeta : null);
         clip.classList.add('mf-clip-dragging-reorder');
         clip.style.left = `${frameToTimelineX(dragStart, this.pxPerFrame, padLeft)}px`;
         clip.style.transform = `translateY(${dy}px) scale(1.03)`;
         const tgtIdx = targetOverlayLane?.dataset?.layerIndex !== undefined ? Number(targetOverlayLane.dataset.layerIndex) : null;
-        pendingDrop = { targetRole: 'overlay', targetLayerIndex: Number.isInteger(tgtIdx) ? tgtIdx : null, targetStartFrame: dragStart };
+        pendingDrop = {
+          targetRole: 'overlay',
+          targetLayerIndex: Number.isInteger(tgtIdx) ? tgtIdx : null,
+          targetOverlayRowId: isSameTypeMerge ? targetRowId : null,
+          targetOverlayType: isSameTypeMerge ? targetRowType : null,
+          targetStartFrame: dragStart,
+          isSameTypeMerge
+        };
         const snapTag = snapMeta.snapped && snapActive ? ` · Snap: ${snapMeta.label}` : bypassSuffix;
-        this._showTooltip(`${finePrefix}Overlay @ ${formatDurationShort(dragStart, fps)}${snapTag}`, clip, 'drag');
+        const actionTag = isSameTypeMerge ? 'Gabung Baris (Sejajar)' : 'Overlay';
+        this._showTooltip(`${finePrefix}${actionTag} @ ${formatDurationShort(dragStart, fps)}${snapTag}`, clip, 'drag');
         return;
       }
 
@@ -3801,10 +4000,40 @@ export class TimelineView {
         this._showSnapGuide(snapActive ? activeSnapInfo : null);
 
         const ownZone = layer.type === 'audio' ? 'audio' : 'overlay';
-        if (layer.trackRole !== 'main' && hoveredLane && hoveredLane !== laneEl && hoveredLane.dataset.laneType === 'single' && hoveredLane.dataset.zone === ownZone) {
+        const hoveredType = hoveredLane?.dataset?.laneType;
+        if (
+          layer.trackRole !== 'main' &&
+          hoveredLane &&
+          hoveredLane !== laneEl &&
+          (hoveredType === 'single' || hoveredType === 'overlay-row') &&
+          hoveredLane.dataset.zone === ownZone
+        ) {
           const targetIdx = Number(hoveredLane.dataset.layerIndex);
-          if (Number.isInteger(targetIdx)) {
-            const zoneLanes = lanes.filter((ln) => ln.dataset.laneType === 'single' && ln.dataset.zone === ownZone);
+          const ownTypeKey = ownZone === 'overlay' ? TimelineEngine.getOverlayLaneTypeKey(layer) : null;
+          const targetRowId = hoveredLane.dataset.overlayRowId || null;
+          const targetRowType = hoveredLane.dataset.overlayType || null;
+          const isSameTypeMerge = Boolean(
+            ownZone === 'overlay' &&
+            hoveredType === 'overlay-row' &&
+            targetRowId &&
+            targetRowType === ownTypeKey &&
+            !String(ownTypeKey).startsWith('single:')
+          );
+          if (isSameTypeMerge) {
+            const len = Math.max(5, layer.endFrame - layer.startFrame);
+            const resolvedStart = TimelineEngine.resolveNonOverlappingRowStart(project, layer.id, len, layer.startFrame, targetRowId);
+            hoveredLane.classList.add('same-row-drop-target');
+            clip.classList.add('mf-clip-dragging-reorder');
+            clip.style.transform = `translateY(${dy}px) scale(1.03)`;
+            pendingDrop = {
+              targetOverlayRowId: targetRowId,
+              targetOverlayType: targetRowType,
+              targetLayerIndex: Number.isInteger(targetIdx) ? targetIdx : null,
+              targetStartFrame: resolvedStart,
+              isSameTypeMerge: true
+            };
+          } else if (Number.isInteger(targetIdx)) {
+            const zoneLanes = lanes.filter((ln) => (ln.dataset.laneType === 'single' || ln.dataset.laneType === 'overlay-row') && ln.dataset.zone === ownZone);
             const zoneRank = zoneLanes.indexOf(hoveredLane) + 1;
             hoveredLane.classList.add('drop-target');
             clip.classList.add('mf-clip-dragging-reorder');
@@ -3891,7 +4120,9 @@ export class TimelineView {
       } else {
         const deltaMoveF = layer.startFrame - origStart;
         const dropLabel = pendingDrop
-          ? (pendingDrop.zoneRank === 1 ? ' · Pindah ke Track 1 (Teratas)' : ` · Pindah ke Track #${pendingDrop.zoneRank}`)
+          ? (pendingDrop.isSameTypeMerge
+              ? ' · Gabung Baris (Sejajar Horizontal)'
+              : (pendingDrop.zoneRank === 1 ? ' · Pindah ke Track 1 (Teratas)' : ` · Pindah ke Track #${pendingDrop.zoneRank}`))
           : '';
         this._showTooltip(
           `${finePrefix}${formatSignedDurationDelta(deltaMoveF, fps)} · ${formatDurationShort(layer.startFrame, fps)}–${formatDurationShort(layer.endFrame, fps)}${dropLabel}${snapTag}`,

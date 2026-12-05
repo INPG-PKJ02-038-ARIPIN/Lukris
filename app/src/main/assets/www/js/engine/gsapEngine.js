@@ -792,39 +792,47 @@ export const GsapMotionEngine = {
   },
 
   /**
-   * Applies optimized GSAP easing profiles to layer keyframes (covering Text, Image, Video, Shape, Stickers, and Multi-Stage Sequences).
+   * Applies optimized easing profiles to layer keyframes (covering Text, Image, Video, Shape, Stickers, and Multi-Stage Sequences).
    */
   enhancePresetKeyframesWithGsap(layer, category, presetId) {
     if (!layer?.keyframes || !category) return;
     const isSticker = Boolean(layer.isSticker || layer.stickerSource || (layer.type === 'image' && String(layer.name || '').toLowerCase().includes('stiker')));
     const isMultiStage = Boolean(presetId && (presetId.startsWith('seq') || presetId.startsWith('textSeq')));
-    const smoothIn = (presetId === 'bounceIn' || presetId === 'rubberIn' || presetId === 'popUp' || presetId === 'textPopBounce' || presetId === 'textElasticPop' || isSticker)
-      ? 'easeOutBack'
-      : 'easeOut';
-    const smoothOut = (presetId === 'shrinkBounceOut' || presetId === 'textZoomBurstOut') ? 'anticipate' : 'easeIn';
+    const isElasticIn = presetId === 'bounceIn' || presetId === 'rubberIn' || presetId === 'popUp' || presetId === 'textPopBounce' || presetId === 'textElasticPop' || isSticker;
+    const smoothIn = isElasticIn ? 'easeOutBack' : 'expoOut';
+    const smoothOut = (presetId === 'shrinkBounceOut' || presetId === 'textZoomBurstOut') ? 'anticipate' : 'expoIn';
 
     for (const prop of Object.keys(layer.keyframes)) {
       const list = layer.keyframes[prop];
       if (!Array.isArray(list) || list.length < 2) continue;
-      for (let i = 0; i < list.length - 1; i++) {
+      // Only enhance segments belonging strictly to this preset category
+      const taggedIdxs = [];
+      for (let i = 0; i < list.length; i++) {
+        if (list[i]?.presetTag === category) taggedIdxs.push(i);
+      }
+      if (taggedIdxs.length < 2) continue;
+      const lastTaggedIdx = taggedIdxs[taggedIdxs.length - 1];
+      for (let ti = 0; ti < taggedIdxs.length - 1; ti++) {
+        const i = taggedIdxs[ti];
         const kf = list[i];
-        if (!kf || kf.presetTag !== category) continue;
+        if (!kf || i >= lastTaggedIdx) continue;
         if (isMultiStage) {
-          // Multi-stage presets keep explicit segment curves; upgrade generic easeOut/easeIn to GSAP expo/back curves
           if (kf.easing === 'linear' && (prop === 'scaleX' || prop === 'scaleY' || prop === 'rotY' || prop === 'rotX')) {
             kf.easing = category === 'out' ? 'anticipate' : 'easeOutBack';
           }
           continue;
         }
-        if (category === 'in' && (prop === 'scaleX' || prop === 'scaleY') && i === 0 && (kf.easing === 'easeOut' || kf.easing === 'linear')) {
+        if (category === 'in' && (prop === 'scaleX' || prop === 'scaleY') && ti === 0 && (kf.easing === 'easeOut' || kf.easing === 'expoOut' || kf.easing === 'linear')) {
           if (presetId === 'zoomIn' || presetId === 'spinIn' || presetId === 'popUp' || presetId === 'bounceIn' || presetId === 'textPopBounce' || presetId === 'textElasticPop' || isSticker) {
             kf.easing = smoothIn;
           }
-        } else if (category === 'out' && (prop === 'scaleX' || prop === 'scaleY') && i === 0 && kf.easing === 'easeIn') {
-          kf.easing = smoothOut;
-        } else if (category === 'combo' && kf.easing === 'linear' && (prop === 'rotation' || prop === 'scaleX' || prop === 'scaleY' || prop === 'rotY')) {
+        } else if (category === 'out' && (prop === 'scaleX' || prop === 'scaleY' || prop === 'x' || prop === 'y' || prop === 'rotation') && ti === 0 && (kf.easing === 'easeIn' || kf.easing === 'expoIn')) {
+          if (prop === 'scaleX' || prop === 'scaleY' || kf.easing === 'easeIn') {
+            kf.easing = smoothOut;
+          }
+        } else if (category === 'combo' && kf.easing === 'linear' && (prop === 'rotation' || prop === 'scaleX' || prop === 'scaleY' || prop === 'rotY' || prop === 'x' || prop === 'y')) {
           if (presetId !== 'rotate360' && presetId !== 'shake' && presetId !== 'textWiggle') {
-            kf.easing = 'easeInOut';
+            kf.easing = 'sineInOut';
           }
         }
       }

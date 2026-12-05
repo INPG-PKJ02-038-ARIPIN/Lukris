@@ -746,8 +746,9 @@ export const ProjectStorage = {
 };
 
 export class HistoryManager {
-  constructor(limit = 25) {
-    this.limit = limit;
+  constructor(limit = 20, maxBytes = 4 * 1024 * 1024) {
+    this.limit = Math.max(1, Math.min(20, Number(limit) || 20));
+    this.maxBytes = Math.max(256 * 1024, Number(maxBytes) || (4 * 1024 * 1024));
     this.undoStack = [];
     this.redoStack = [];
   }
@@ -755,6 +756,54 @@ export class HistoryManager {
   clear() {
     this.undoStack = [];
     this.redoStack = [];
+  }
+
+  _byteSizeOf(str) {
+    return typeof str === 'string' ? str.length * 2 : 0;
+  }
+
+  _stackBytes(stack) {
+    if (!Array.isArray(stack) || stack.length === 0) return 0;
+    let total = 0;
+    for (let i = 0; i < stack.length; i++) {
+      total += this._byteSizeOf(stack[i]);
+    }
+    return total;
+  }
+
+  getStats() {
+    const undoBytes = this._stackBytes(this.undoStack);
+    const redoBytes = this._stackBytes(this.redoStack);
+    return {
+      undoCount: this.undoStack.length,
+      redoCount: this.redoStack.length,
+      limit: this.limit,
+      undoBytes,
+      redoBytes,
+      totalBytes: undoBytes + redoBytes,
+      maxBytes: this.maxBytes
+    };
+  }
+
+  _enforceBudget() {
+    while (this.undoStack.length > this.limit) {
+      this.undoStack.shift();
+    }
+    while (this.redoStack.length > this.limit) {
+      this.redoStack.shift();
+    }
+    let totalBytes = this._stackBytes(this.undoStack) + this._stackBytes(this.redoStack);
+    while (totalBytes > this.maxBytes && (this.undoStack.length > 1 || this.redoStack.length > 0)) {
+      if (this.redoStack.length > 0 && (this.undoStack.length <= 1 || this.redoStack.length >= this.undoStack.length)) {
+        const dropped = this.redoStack.shift();
+        totalBytes -= this._byteSizeOf(dropped);
+      } else if (this.undoStack.length > 1) {
+        const dropped = this.undoStack.shift();
+        totalBytes -= this._byteSizeOf(dropped);
+      } else {
+        break;
+      }
+    }
   }
 
   _serializeLightweight(project) {
@@ -778,10 +827,8 @@ export class HistoryManager {
       return;
     }
     this.undoStack.push(serialized);
-    if (this.undoStack.length > this.limit) {
-      this.undoStack.shift();
-    }
     this.redoStack = [];
+    this._enforceBudget();
   }
 
   canUndo() {
@@ -794,13 +841,17 @@ export class HistoryManager {
 
   undo(currentProject) {
     if (!this.canUndo()) return null;
+    const raw = this.undoStack.pop();
     this.redoStack.push(this._serializeLightweight(currentProject));
-    return this._restoreSnapshot(this.undoStack.pop(), currentProject);
+    this._enforceBudget();
+    return this._restoreSnapshot(raw, currentProject);
   }
 
   redo(currentProject) {
     if (!this.canRedo()) return null;
+    const raw = this.redoStack.pop();
     this.undoStack.push(this._serializeLightweight(currentProject));
-    return this._restoreSnapshot(this.redoStack.pop(), currentProject);
+    this._enforceBudget();
+    return this._restoreSnapshot(raw, currentProject);
   }
 }

@@ -173,7 +173,7 @@ class MotionFlowApp {
     this._loadedFontKeys = new Set();
     this.taskQueue = new TaskQueueManager((snap) => this.renderTaskQueueHud(snap));
 
-    this.history = new HistoryManager(25);
+    this.history = new HistoryManager(20, 4 * 1024 * 1024);
     this.audioEngine = new AudioEngine();
     this.renderer = new RendererEngine(
       document.getElementById('previewCanvas'),
@@ -371,16 +371,25 @@ class MotionFlowApp {
         const ok = TimelineEngine.dropLayerInTimeline(this.project, id, dropSpec);
         if (ok) {
           this.onTimelineMutated();
-          const msg = dropSpec.targetRole === 'main'
-            ? 'Moved clip to Main Track'
-            : dropSpec.targetRole === 'overlay'
-              ? 'Moved clip to Overlay track'
-              : 'Moved item in timeline';
+          const msg = dropSpec.isSameTypeMerge
+            ? 'Item digabung sejajar dalam 1 baris'
+            : dropSpec.targetRole === 'main'
+              ? 'Moved clip to Main Track'
+              : dropSpec.targetRole === 'overlay'
+                ? 'Moved clip to Overlay track'
+                : 'Moved item in timeline';
           this.showToast(msg);
         } else {
           this.refreshTimelineOnly();
         }
       },
+      onDetachOverlayRow: (id) => {
+        this.mutateProject(() => {
+          TimelineEngine.detachLayerToNewOverlayRow(this.project, id);
+        });
+        this.showToast('Item dipisahkan ke baris baru');
+      },
+      getSelectedLayerId: () => this.selectedLayerId,
       onToggleRippleMode: () => this.toggleRippleMode(),
       onToggleMainTrackProp: (prop) => this.toggleMainTrackProp(prop),
       onMainTrackThumbClick: () => this.handleMainTrackThumbClick(),
@@ -1550,20 +1559,36 @@ class MotionFlowApp {
 
   scheduleAutosave() {
     this._saveSeq += 1;
-    const seq = this._saveSeq;
     this.setSaveState(false);
     clearTimeout(this.autosaveTimer);
-    this.autosaveTimer = setTimeout(async () => {
-      try {
-        await ProjectStorage.saveProject(this.project);
-        if (seq === this._saveSeq) {
-          this.setSaveState(true);
-        }
-      } catch (err) {
-        console.error('Autosave failed:', err);
-        this.setSaveState(false);
-      }
+    this.autosaveTimer = setTimeout(() => {
+      this._flushCoalescedAutosave();
     }, 400);
+  }
+
+  async _flushCoalescedAutosave() {
+    if (this._saveInFlight) {
+      this._savePending = true;
+      return;
+    }
+    this._saveInFlight = true;
+    try {
+      do {
+        this._savePending = false;
+        const seq = this._saveSeq;
+        try {
+          await ProjectStorage.saveProject(this.project);
+          if (seq === this._saveSeq && !this._savePending) {
+            this.setSaveState(true);
+          }
+        } catch (err) {
+          console.error('Autosave failed:', err);
+          this.setSaveState(false);
+        }
+      } while (this._savePending);
+    } finally {
+      this._saveInFlight = false;
+    }
   }
 
   updateUndoRedoButtons() {
@@ -8056,24 +8081,43 @@ class MotionFlowApp {
     this.showToast(`Teks ter-pin diubah ke "${layer.name}" tanpa track ulang`);
   }
 
-  async ensureCanvasFontLoaded(family, weight = '400', italic = false) {
+  _invalidateAfterFontReady(shouldRender = true) {
+    this._nativeTexTokens?.clear?.();
+    this._lastNativeSceneJsonSent = '';
+    this.renderer?.clearFontRasterCache?.();
+    this.panels?.textTplThumbCache?.clear?.();
+    if (shouldRender && this.project) {
+      this.renderPreview();
+    }
+  }
+
+  async ensureCanvasFontLoaded(family, weight = '400', italic = false, deferRender = false) {
     if (!family || /^(sans-serif|serif|monospace|cursive|system-ui)$/i.test(String(family))) return;
     if (typeof document === 'undefined' || !document.fonts?.load) return;
     const w = weight || '400';
     const st = italic ? 'italic' : 'normal';
+    const descriptor = `${italic ? 'italic ' : ''}${w} 32px "${family}"`;
     const key = `${family}|${w}|${st}`;
-    if (this._loadedFontKeys.has(key)) return;
+    if (this._loadedFontKeys.has(key)) {
+      const stillLoaded = typeof document.fonts.check === 'function' ? document.fonts.check(descriptor) : true;
+      if (stillLoaded) return;
+      this._loadedFontKeys.delete(key);
+    }
     try {
       let timer = null;
       await Promise.race([
-        document.fonts.load(`${italic ? 'italic ' : ''}${w} 32px "${family}"`),
+        (async () => {
+          await document.fonts.load(descriptor);
+          if (document.fonts.ready) await document.fonts.ready;
+        })(),
         new Promise((resolve) => { timer = setTimeout(resolve, 2500); })
       ]).finally(() => {
         if (timer) clearTimeout(timer);
       });
       this._loadedFontKeys.add(key);
-      this.renderer?.clearFontRasterCache?.();
-      this.renderPreview();
+      if (!deferRender) {
+        this._invalidateAfterFontReady(true);
+      }
     } catch {}
   }
 
@@ -8082,10 +8126,13 @@ class MotionFlowApp {
     const promises = [];
     for (const l of layers) {
       if (l?.type === 'text' && l.textProps?.fontFamily) {
-        promises.push(this.ensureCanvasFontLoaded(l.textProps.fontFamily, l.textProps.fontWeight, l.textProps.italic));
+        promises.push(this.ensureCanvasFontLoaded(l.textProps.fontFamily, l.textProps.fontWeight, l.textProps.italic, true));
       }
     }
-    if (promises.length > 0) await Promise.allSettled(promises);
+    if (promises.length > 0) {
+      await Promise.allSettled(promises);
+      this._invalidateAfterFontReady(true);
+    }
   }
 
   async registerFontFace(fontItem) {
@@ -8093,6 +8140,8 @@ class MotionFlowApp {
       const face = new FontFace(fontItem.name, `url("${fontItem.url}")`);
       const loaded = await face.load();
       document.fonts.add(loaded);
+      this._loadedFontKeys?.add?.(`${fontItem.name}|400|normal`);
+      this._invalidateAfterFontReady(true);
     } catch {}
   }
 

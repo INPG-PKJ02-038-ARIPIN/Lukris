@@ -516,16 +516,21 @@ export const KeyframeEngine = {
       : Number(value);
     if (!isCol && !Number.isFinite(storedVal)) return null;
     const list = this.ensurePropTrack(target, prop);
-    const existing = list.find((k) => k.frame === f);
-    if (existing) {
-      existing.value = storedVal;
-      existing.easing = easing;
-      existing.bezier = [...bezier];
-      if (opts && Object.prototype.hasOwnProperty.call(opts, 'presetTag')) {
-        if (opts.presetTag) existing.presetTag = opts.presetTag;
-        else delete existing.presetTag;
+    const hasTagOpt = opts && Object.prototype.hasOwnProperty.call(opts, 'presetTag');
+    const reqTag = hasTagOpt ? (opts.presetTag || null) : undefined;
+    const existing = hasTagOpt
+      ? list.find((k) => k.frame === f && (k.presetTag || null) === reqTag)
+      : list.find((k) => k.frame === f && !k.presetTag);
+    const fallbackExisting = existing || (hasTagOpt ? null : list.find((k) => k.frame === f));
+    if (fallbackExisting) {
+      fallbackExisting.value = storedVal;
+      fallbackExisting.easing = easing;
+      fallbackExisting.bezier = [...bezier];
+      if (hasTagOpt) {
+        if (opts.presetTag) fallbackExisting.presetTag = opts.presetTag;
+        else delete fallbackExisting.presetTag;
       }
-      return existing;
+      return fallbackExisting;
     }
     const kf = {
       id: uid('kf'),
@@ -536,7 +541,8 @@ export const KeyframeEngine = {
     };
     if (opts?.presetTag) kf.presetTag = opts.presetTag;
     list.push(kf);
-    list.sort((a, b) => a.frame - b.frame);
+    const tagRank = (tag) => (tag === 'in' ? 0 : tag === 'combo' ? 1 : tag === 'out' ? 2 : 3);
+    list.sort((a, b) => (a.frame - b.frame) || (tagRank(a.presetTag) - tagRank(b.presetTag)));
     return kf;
   },
 
@@ -1116,15 +1122,17 @@ export const KeyframeEngine = {
     if (!layer) return { start: 0, end: 24 };
     const clipStart = Math.round(layer.startFrame ?? 0);
     const clipEnd = Math.max(clipStart + 2, Math.round(layer.endFrame ?? (clipStart + 24)));
+    const clipLen = clipEnd - clipStart;
     const inDur = layer.presetInId ? Math.max(0, Math.round(Number(layer.presetInDurFrames) || 0)) : 0;
     const outDur = layer.presetOutId ? Math.max(0, Math.round(Number(layer.presetOutDurFrames) || 0)) : 0;
-    const padIn = inDur > 0 ? Math.min(clipEnd - clipStart, inDur + 1) : 0;
-    const padOut = outDur > 0 ? Math.min(clipEnd - clipStart, outDur + 1) : 0;
+    // Align Loop flush with In end and Out start (zero dead seam frames)
+    const padIn = inDur > 0 ? Math.min(clipLen, inDur) : 0;
+    const padOut = outDur > 0 ? Math.min(clipLen, outDur) : 0;
     let loopStart = clipStart + padIn;
     let loopEnd = clipEnd - padOut;
-    if (loopEnd - loopStart < 4) {
-      loopStart = clipStart + (inDur > 0 ? Math.min(Math.floor((clipEnd - clipStart) * 0.3), inDur) : 0);
-      loopEnd = clipEnd - (outDur > 0 ? Math.min(Math.floor((clipEnd - clipStart) * 0.3), outDur) : 0);
+    if (loopEnd - loopStart < 3) {
+      loopStart = clipStart + (inDur > 0 ? Math.min(Math.floor(clipLen * 0.32), inDur) : 0);
+      loopEnd = clipEnd - (outDur > 0 ? Math.min(Math.floor(clipLen * 0.32), outDur) : 0);
     }
     if (loopEnd <= loopStart + 1) {
       loopStart = clipStart;
@@ -1372,134 +1380,143 @@ export const KeyframeEngine = {
 
     switch (presetId) {
       case 'fadeIn':
-        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', start, 0, 'sineInOut');
         sk('opacity', end, baseOp, 'linear');
         break;
       case 'fadeOut':
-        sk('opacity', outStart, baseOp, 'easeIn');
+        sk('opacity', outStart, baseOp, 'sineInOut');
         sk('opacity', outEnd, 0, 'linear');
         break;
       case 'slideInLeft':
-        sk('x', start, baseX - projectWidth * 0.65, 'easeOut');
+        sk('x', start, baseX - projectWidth * 0.65, 'expoOut');
         sk('x', end, baseX, 'linear');
         sk('opacity', start, 0, 'easeOut');
-        sk('opacity', Math.min(end, start + 8), baseOp, 'linear');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
         break;
       case 'slideInRight':
-        sk('x', start, baseX + projectWidth * 0.65, 'easeOut');
+        sk('x', start, baseX + projectWidth * 0.65, 'expoOut');
         sk('x', end, baseX, 'linear');
         sk('opacity', start, 0, 'easeOut');
-        sk('opacity', Math.min(end, start + 8), baseOp, 'linear');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
         break;
       case 'slideInUp':
-        sk('y', start, baseY + projectHeight * 0.55, 'easeOut');
+        sk('y', start, baseY + projectHeight * 0.55, 'expoOut');
         sk('y', end, baseY, 'linear');
         sk('opacity', start, 0, 'easeOut');
-        sk('opacity', Math.min(end, start + 8), baseOp, 'linear');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
         break;
       case 'slideInDown':
-        sk('y', start, baseY - projectHeight * 0.55, 'easeOut');
+        sk('y', start, baseY - projectHeight * 0.55, 'expoOut');
         sk('y', end, baseY, 'linear');
         sk('opacity', start, 0, 'easeOut');
-        sk('opacity', Math.min(end, start + 8), baseOp, 'linear');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
         break;
       case 'diagSlideIn':
-        sk('x', start, baseX - projectWidth * 0.45, 'easeOut');
+        sk('x', start, baseX - projectWidth * 0.45, 'expoOut');
         sk('x', end, baseX, 'linear');
-        sk('y', start, baseY + projectHeight * 0.28, 'easeOut');
+        sk('y', start, baseY + projectHeight * 0.28, 'expoOut');
         sk('y', end, baseY, 'linear');
-        sk('rotation', start, baseRot - 8, 'easeOut');
+        sk('rotation', start, baseRot - 8, 'expoOut');
         sk('rotation', end, baseRot, 'linear');
         sk('opacity', start, 0, 'easeOut');
         sk('opacity', inFadeEnd, baseOp, 'linear');
         break;
       case 'slideOutLeft':
-        sk('x', outStart, baseX, 'easeIn');
+        sk('x', outStart, baseX, 'expoIn');
         sk('x', outEnd, baseX - projectWidth * 0.65, 'linear');
+        sk('opacity', outStart, baseOp, 'hold');
+        sk('opacity', outFadeStart, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
         break;
       case 'slideOutRight':
-        sk('x', outStart, baseX, 'easeIn');
+        sk('x', outStart, baseX, 'expoIn');
         sk('x', outEnd, baseX + projectWidth * 0.65, 'linear');
+        sk('opacity', outStart, baseOp, 'hold');
+        sk('opacity', outFadeStart, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
         break;
       case 'slideOutUp':
-        sk('y', outStart, baseY, 'easeIn');
+        sk('y', outStart, baseY, 'expoIn');
         sk('y', outEnd, baseY - projectHeight * 0.55, 'linear');
+        sk('opacity', outStart, baseOp, 'hold');
         sk('opacity', outFadeStart, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
         break;
       case 'slideOutDown':
-        sk('y', outStart, baseY, 'easeIn');
+        sk('y', outStart, baseY, 'expoIn');
         sk('y', outEnd, baseY + projectHeight * 0.6, 'linear');
         sk('opacity', outStart, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
         break;
       case 'zoomIn':
-        sk('scaleX', start, 0.1, 'easeOut');
-        sk('scaleY', start, 0.1, 'easeOut');
+        sk('scaleX', start, Math.max(0.08, baseScaleX * 0.22), 'expoOut');
+        sk('scaleY', start, Math.max(0.08, baseScaleY * 0.22), 'expoOut');
         sk('scaleX', end, baseScaleX, 'linear');
         sk('scaleY', end, baseScaleY, 'linear');
         sk('opacity', start, 0, 'easeOut');
         sk('opacity', inFadeEnd, baseOp, 'linear');
         break;
       case 'zoomCrashIn':
-        sk('scaleX', start, baseScaleX * 1.85, 'easeOut');
-        sk('scaleY', start, baseScaleY * 1.85, 'easeOut');
+        sk('scaleX', start, baseScaleX * 1.85, 'expoOut');
+        sk('scaleY', start, baseScaleY * 1.85, 'expoOut');
         sk('scaleX', end, baseScaleX, 'linear');
         sk('scaleY', end, baseScaleY, 'linear');
         sk('opacity', start, 0, 'easeOut');
         sk('opacity', inFadeEnd, baseOp, 'linear');
         break;
       case 'zoomOut':
-        sk('scaleX', outStart, baseScaleX, 'easeIn');
-        sk('scaleY', outStart, baseScaleY, 'easeIn');
-        sk('scaleX', outEnd, 0.05, 'linear');
-        sk('scaleY', outEnd, 0.05, 'linear');
+        sk('scaleX', outStart, baseScaleX, 'expoIn');
+        sk('scaleY', outStart, baseScaleY, 'expoIn');
+        sk('scaleX', outEnd, Math.max(0.05, baseScaleX * 0.14), 'linear');
+        sk('scaleY', outEnd, Math.max(0.05, baseScaleY * 0.14), 'linear');
+        sk('opacity', outStart, baseOp, 'hold');
         sk('opacity', outFadeStart, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
         break;
       case 'zoomCrashOut':
-        sk('scaleX', outStart, baseScaleX, 'easeIn');
-        sk('scaleY', outStart, baseScaleY, 'easeIn');
+        sk('scaleX', outStart, baseScaleX, 'expoIn');
+        sk('scaleY', outStart, baseScaleY, 'expoIn');
         sk('scaleX', outEnd, baseScaleX * 1.68, 'linear');
         sk('scaleY', outEnd, baseScaleY * 1.68, 'linear');
         sk('opacity', outStart, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
         break;
       case 'spinIn':
-        sk('rotation', start, baseRot - 180, 'easeOut');
+        sk('rotation', start, baseRot - 180, 'expoOut');
         sk('rotation', end, baseRot, 'linear');
-        sk('scaleX', start, 0.2, 'easeOut');
-        sk('scaleY', start, 0.2, 'easeOut');
+        sk('scaleX', start, Math.max(0.12, baseScaleX * 0.24), 'expoOut');
+        sk('scaleY', start, Math.max(0.12, baseScaleY * 0.24), 'expoOut');
         sk('scaleX', end, baseScaleX, 'linear');
         sk('scaleY', end, baseScaleY, 'linear');
         sk('opacity', start, 0, 'easeOut');
         sk('opacity', inFadeEnd, baseOp, 'linear');
         break;
       case 'spinOut':
-        sk('rotation', outStart, baseRot, 'easeIn');
+        sk('rotation', outStart, baseRot, 'expoIn');
         sk('rotation', outEnd, baseRot + 180, 'linear');
-        sk('scaleX', outStart, baseScaleX, 'easeIn');
-        sk('scaleY', outStart, baseScaleY, 'easeIn');
+        sk('scaleX', outStart, baseScaleX, 'expoIn');
+        sk('scaleY', outStart, baseScaleY, 'expoIn');
         sk('scaleX', outEnd, 0.05, 'linear');
         sk('scaleY', outEnd, 0.05, 'linear');
+        sk('opacity', outStart, baseOp, 'hold');
         sk('opacity', outFadeStart, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
         break;
       case 'tilt3DIn':
         sk('rotY', start, baseRotY - 72, 'easeOutBack');
         sk('rotY', end, baseRotY, 'linear');
-        sk('scaleX', start, baseScaleX * 0.78, 'easeOut');
-        sk('scaleY', start, baseScaleY * 0.78, 'easeOut');
+        sk('scaleX', start, baseScaleX * 0.78, 'expoOut');
+        sk('scaleY', start, baseScaleY * 0.78, 'expoOut');
         sk('scaleX', end, baseScaleX, 'linear');
         sk('scaleY', end, baseScaleY, 'linear');
         sk('opacity', start, 0, 'easeOut');
         sk('opacity', inFadeEnd, baseOp, 'linear');
         break;
       case 'tilt3DOut':
-        sk('rotY', outStart, baseRotY, 'easeIn');
+        sk('rotY', outStart, baseRotY, 'expoIn');
         sk('rotY', outEnd, baseRotY + 75, 'linear');
-        sk('scaleX', outStart, baseScaleX, 'easeIn');
-        sk('scaleY', outStart, baseScaleY, 'easeIn');
+        sk('scaleX', outStart, baseScaleX, 'expoIn');
+        sk('scaleY', outStart, baseScaleY, 'expoIn');
         sk('scaleX', outEnd, baseScaleX * 0.75, 'linear');
         sk('scaleY', outEnd, baseScaleY * 0.75, 'linear');
         sk('opacity', outStart, baseOp, 'easeIn');
@@ -1507,11 +1524,11 @@ export const KeyframeEngine = {
         break;
       case 'swingIn': {
         const mid = start + Math.max(2, Math.round((end - start) * 0.62));
-        sk('rotation', start, baseRot - 18, 'easeOut');
-        sk('rotation', mid, baseRot + 5, 'easeInOut');
+        sk('rotation', start, baseRot - 18, 'expoOut');
+        sk('rotation', mid, baseRot + 5, 'sineInOut');
         sk('rotation', end, baseRot, 'linear');
-        sk('scaleX', start, baseScaleX * 0.74, 'easeOut');
-        sk('scaleY', start, baseScaleY * 0.74, 'easeOut');
+        sk('scaleX', start, baseScaleX * 0.74, 'expoOut');
+        sk('scaleY', start, baseScaleY * 0.74, 'expoOut');
         sk('scaleX', end, baseScaleX, 'linear');
         sk('scaleY', end, baseScaleY, 'linear');
         sk('opacity', start, 0, 'easeOut');
@@ -1519,9 +1536,9 @@ export const KeyframeEngine = {
         break;
       }
       case 'swingOut':
-        sk('rotation', outStart, baseRot, 'easeIn');
+        sk('rotation', outStart, baseRot, 'expoIn');
         sk('rotation', outEnd, baseRot + 18, 'linear');
-        sk('y', outStart, baseY, 'easeIn');
+        sk('y', outStart, baseY, 'expoIn');
         sk('y', outEnd, baseY + Math.round(projectHeight * 0.16), 'linear');
         sk('opacity', outStart, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
@@ -1529,12 +1546,12 @@ export const KeyframeEngine = {
       case 'rubberIn': {
         const m1 = start + Math.max(1, Math.round((end - start) * 0.45));
         const m2 = start + Math.max(2, Math.round((end - start) * 0.75));
-        sk('scaleX', start, baseScaleX * 0.45, 'easeOut');
-        sk('scaleY', start, baseScaleY * 1.42, 'easeOut');
-        sk('scaleX', m1, baseScaleX * 1.24, 'easeInOut');
-        sk('scaleY', m1, baseScaleY * 0.82, 'easeInOut');
-        sk('scaleX', m2, baseScaleX * 0.92, 'easeInOut');
-        sk('scaleY', m2, baseScaleY * 1.07, 'easeInOut');
+        sk('scaleX', start, baseScaleX * 0.45, 'expoOut');
+        sk('scaleY', start, baseScaleY * 1.42, 'expoOut');
+        sk('scaleX', m1, baseScaleX * 1.20, 'sineInOut');
+        sk('scaleY', m1, baseScaleY * 0.84, 'sineInOut');
+        sk('scaleX', m2, baseScaleX * 0.94, 'sineInOut');
+        sk('scaleY', m2, baseScaleY * 1.06, 'sineInOut');
         sk('scaleX', end, baseScaleX, 'linear');
         sk('scaleY', end, baseScaleY, 'linear');
         sk('opacity', start, 0, 'easeOut');
@@ -1543,125 +1560,177 @@ export const KeyframeEngine = {
       }
       case 'shrinkBounceOut': {
         const m1 = outStart + Math.max(1, Math.round((outEnd - outStart) * 0.32));
-        sk('scaleX', outStart, baseScaleX, 'easeOut');
-        sk('scaleY', outStart, baseScaleY, 'easeOut');
-        sk('scaleX', m1, baseScaleX * 1.12, 'easeIn');
-        sk('scaleY', m1, baseScaleY * 1.12, 'easeIn');
+        sk('scaleX', outStart, baseScaleX, 'sineInOut');
+        sk('scaleY', outStart, baseScaleY, 'sineInOut');
+        sk('scaleX', m1, baseScaleX * 1.12, 'expoIn');
+        sk('scaleY', m1, baseScaleY * 1.12, 'expoIn');
         sk('scaleX', outEnd, 0.08, 'linear');
         sk('scaleY', outEnd, 0.08, 'linear');
+        sk('opacity', outStart, baseOp, 'hold');
         sk('opacity', m1, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
         break;
       }
       case 'popUp':
       case 'bounceIn': {
-        const mid1 = start + Math.round((end - start) * 0.55);
-        const mid2 = start + Math.round((end - start) * 0.8);
-        sk('scaleX', start, 0.15, 'easeOut');
-        sk('scaleY', start, 0.15, 'easeOut');
-        sk('scaleX', mid1, baseScaleX * 1.18, 'easeInOut');
-        sk('scaleY', mid1, baseScaleY * 1.18, 'easeInOut');
-        sk('scaleX', mid2, baseScaleX * 0.94, 'easeInOut');
-        sk('scaleY', mid2, baseScaleY * 0.94, 'easeInOut');
+        const span = Math.max(4, end - start);
+        const mid1 = start + Math.max(1, Math.round(span * 0.52));
+        const mid2 = Math.min(end - 1, Math.max(mid1 + 1, start + Math.round(span * 0.78)));
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', Math.min(end, start + Math.max(3, Math.round(span * 0.36))), baseOp, 'linear');
+        sk('scaleX', start, Math.max(0.15, baseScaleX * 0.22), 'expoOut');
+        sk('scaleY', start, Math.max(0.15, baseScaleY * 0.22), 'expoOut');
+        sk('scaleX', mid1, baseScaleX * 1.15, 'sineInOut');
+        sk('scaleY', mid1, baseScaleY * 1.15, 'sineInOut');
+        sk('scaleX', mid2, baseScaleX * 0.96, 'sineInOut');
+        sk('scaleY', mid2, baseScaleY * 0.96, 'sineInOut');
         sk('scaleX', end, baseScaleX, 'linear');
         sk('scaleY', end, baseScaleY, 'linear');
         break;
       }
       case 'rotate360':
-        sk('rotation', start, baseRot, 'easeInOut');
+        sk('rotation', start, baseRot, 'sineInOut');
         sk('rotation', end, baseRot + 360, 'linear');
         break;
       case 'bounce': {
-        const mid1 = start + Math.round((end - start) * 0.45);
-        const mid2 = start + Math.round((end - start) * 0.72);
-        sk('scaleX', start, 0.2, 'easeOut');
-        sk('scaleY', start, 0.2, 'easeOut');
-        sk('scaleX', mid1, baseScaleX * 1.18, 'easeInOut');
-        sk('scaleY', mid1, baseScaleY * 1.18, 'easeInOut');
-        sk('scaleX', mid2, baseScaleX * 0.94, 'easeInOut');
-        sk('scaleY', mid2, baseScaleY * 0.94, 'easeInOut');
+        const span = Math.max(4, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.25));
+        const t2 = start + Math.max(2, Math.round(span * 0.52));
+        const t3 = Math.min(end - 1, Math.max(t2 + 1, start + Math.round(span * 0.78)));
+        sk('scaleX', start, baseScaleX, 'sineInOut');
+        sk('scaleY', start, baseScaleY, 'sineInOut');
+        sk('scaleX', t1, baseScaleX * 1.12, 'sineInOut');
+        sk('scaleY', t1, baseScaleY * 0.90, 'sineInOut');
+        sk('scaleX', t2, baseScaleX * 0.95, 'sineInOut');
+        sk('scaleY', t2, baseScaleY * 1.10, 'sineInOut');
+        sk('scaleX', t3, baseScaleX * 1.04, 'sineInOut');
+        sk('scaleY', t3, baseScaleY * 0.97, 'sineInOut');
         sk('scaleX', end, baseScaleX, 'linear');
         sk('scaleY', end, baseScaleY, 'linear');
+        sk('y', start, baseY, 'sineInOut');
+        sk('y', t1, baseY + 5, 'sineInOut');
+        sk('y', t2, baseY - 12, 'sineInOut');
+        sk('y', t3, baseY + 2, 'sineInOut');
+        sk('y', end, baseY, 'linear');
         break;
       }
       case 'shake': {
-        const offsets = [0, -18, 18, -12, 12, -5, 0];
+        const offsets = [0, -16, 16, -11, 11, -5, 0];
         const span = Math.max(6, end - start);
         let prevF = -1;
         offsets.forEach((dx, i) => {
-          let f = Math.min(layer.endFrame, start + Math.round((i / (offsets.length - 1)) * span));
-          if (f <= prevF) f = Math.min(layer.endFrame, prevF + 1);
+          let f = i === offsets.length - 1
+            ? end
+            : Math.min(end - 1, start + Math.round((i / (offsets.length - 1)) * span));
+          if (f <= prevF) f = Math.min(end, prevF + 1);
           if (f > prevF) {
-            sk('x', f, baseX + dx, 'linear');
+            sk('x', f, baseX + dx, i === offsets.length - 1 ? 'linear' : 'sineInOut');
             prevF = f;
           }
         });
         break;
       }
       case 'pulseLoop': {
-        const span = Math.max(3, end - start);
-        const half = Math.max(2, Math.round(span / 2));
-        const q1 = start + Math.max(1, Math.round(half / 2));
-        sk('scaleX', start, baseScaleX, 'easeInOut');
-        sk('scaleY', start, baseScaleY, 'easeInOut');
-        sk('scaleX', q1, baseScaleX * 1.12, 'easeInOut');
-        sk('scaleY', q1, baseScaleY * 1.12, 'easeInOut');
-        sk('scaleX', Math.min(end, start + half), baseScaleX, 'easeInOut');
-        sk('scaleY', Math.min(end, start + half), baseScaleY, 'easeInOut');
+        const span = Math.max(5, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.22));
+        const t2 = start + Math.max(2, Math.round(span * 0.44));
+        const t3 = start + Math.max(3, Math.round(span * 0.64));
+        const t4 = Math.min(end - 1, Math.max(t3 + 1, start + Math.round(span * 0.86)));
+        sk('scaleX', start, baseScaleX, 'sineInOut');
+        sk('scaleY', start, baseScaleY, 'sineInOut');
+        sk('scaleX', t1, baseScaleX * 1.12, 'sineInOut');
+        sk('scaleY', t1, baseScaleY * 1.12, 'sineInOut');
+        sk('scaleX', t2, baseScaleX * 1.01, 'sineInOut');
+        sk('scaleY', t2, baseScaleY * 1.01, 'sineInOut');
+        sk('scaleX', t3, baseScaleX * 1.07, 'sineInOut');
+        sk('scaleY', t3, baseScaleY * 1.07, 'sineInOut');
+        sk('scaleX', t4, baseScaleX, 'sineInOut');
+        sk('scaleY', t4, baseScaleY, 'sineInOut');
         sk('scaleX', end, baseScaleX, 'linear');
         sk('scaleY', end, baseScaleY, 'linear');
         break;
       }
       case 'swing': {
         const span = Math.max(4, end - start);
-        const t1 = start + Math.round(span * 0.25);
-        const t2 = start + Math.round(span * 0.5);
-        const t3 = start + Math.round(span * 0.75);
-        sk('rotation', start, baseRot - 10, 'easeInOut');
-        sk('rotation', t1, baseRot + 10, 'easeInOut');
-        sk('rotation', t2, baseRot - 8, 'easeInOut');
-        sk('rotation', t3, baseRot + 8, 'easeInOut');
+        const t1 = start + Math.max(1, Math.round(span * 0.25));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.75)));
+        sk('rotation', start, baseRot, 'sineInOut');
+        sk('rotation', t1, baseRot + 10, 'sineInOut');
+        sk('rotation', t2, baseRot - 10, 'sineInOut');
         sk('rotation', end, baseRot, 'linear');
         break;
       }
-      case 'kenBurnsZoom':
-        sk('scaleX', start, baseScaleX, 'easeInOut');
-        sk('scaleY', start, baseScaleY, 'easeInOut');
-        sk('scaleX', end, baseScaleX * 1.18, 'linear');
-        sk('scaleY', end, baseScaleY * 1.18, 'linear');
-        sk('x', start, baseX - 16, 'easeInOut');
-        sk('x', end, baseX + 16, 'linear');
+      case 'kenBurnsZoom': {
+        const span = Math.max(4, end - start);
+        const mid = start + Math.max(1, Math.round(span * 0.52));
+        sk('scaleX', start, baseScaleX, 'sineInOut');
+        sk('scaleY', start, baseScaleY, 'sineInOut');
+        sk('scaleX', mid, baseScaleX * 1.15, 'sineInOut');
+        sk('scaleY', mid, baseScaleY * 1.15, 'sineInOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('scaleY', end, baseScaleY, 'linear');
+        sk('x', start, baseX, 'sineInOut');
+        sk('x', mid, baseX + 18, 'sineInOut');
+        sk('x', end, baseX, 'linear');
+        sk('y', start, baseY, 'sineInOut');
+        sk('y', mid, baseY - 10, 'sineInOut');
+        sk('y', end, baseY, 'linear');
         break;
+      }
       case 'swayFloat': {
-        const mid = start + Math.max(1, Math.round((end - start) * 0.5));
-        sk('x', start, baseX - 16, 'easeInOut');
-        sk('x', mid, baseX + 16, 'easeInOut');
-        sk('x', end, baseX - 16, 'linear');
-        sk('rotation', start, baseRot - 2.5, 'easeInOut');
-        sk('rotation', mid, baseRot + 2.5, 'easeInOut');
-        sk('rotation', end, baseRot - 2.5, 'linear');
+        const span = Math.max(4, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.25));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.75)));
+        sk('x', start, baseX, 'sineInOut');
+        sk('x', t1, baseX - 15, 'sineInOut');
+        sk('x', t2, baseX + 15, 'sineInOut');
+        sk('x', end, baseX, 'linear');
+        sk('y', start, baseY, 'sineInOut');
+        sk('y', t1, baseY - 5, 'sineInOut');
+        sk('y', t2, baseY + 5, 'sineInOut');
+        sk('y', end, baseY, 'linear');
+        sk('rotation', start, baseRot, 'sineInOut');
+        sk('rotation', t1, baseRot - 2.6, 'sineInOut');
+        sk('rotation', t2, baseRot + 2.6, 'sineInOut');
+        sk('rotation', end, baseRot, 'linear');
         break;
       }
       case 'bounceFallLoop': {
         const span = Math.max(4, end - start);
         const t1 = start + Math.round(span * 0.25);
         const t2 = start + Math.round(span * 0.5);
-        const t3 = start + Math.round(span * 0.75);
+        const t3 = Math.min(end - 1, Math.max(t2 + 1, start + Math.round(span * 0.75)));
         sk('y', start, baseY, 'easeOut');
         sk('y', t1, baseY - 24, 'easeIn');
         sk('y', t2, baseY, 'easeOut');
-        sk('y', t3, baseY - 16, 'easeIn');
+        sk('y', t3, baseY - 14, 'easeIn');
         sk('y', end, baseY, 'linear');
+        sk('scaleX', start, baseScaleX, 'sineInOut');
+        sk('scaleY', start, baseScaleY, 'sineInOut');
+        sk('scaleX', t1, baseScaleX * 0.96, 'sineInOut');
+        sk('scaleY', t1, baseScaleY * 1.05, 'sineInOut');
+        sk('scaleX', t2, baseScaleX * 1.06, 'sineInOut');
+        sk('scaleY', t2, baseScaleY * 0.94, 'sineInOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('scaleY', end, baseScaleY, 'linear');
         break;
       }
       case 'float3D': {
-        const mid = start + Math.max(1, Math.round((end - start) * 0.5));
-        sk('rotY', start, -12, 'easeInOut');
-        sk('rotY', mid, 12, 'easeInOut');
-        sk('rotY', end, -12, 'linear');
-        sk('y', start, baseY - 12, 'easeInOut');
-        sk('y', mid, baseY + 12, 'easeInOut');
-        sk('y', end, baseY - 12, 'linear');
+        const span = Math.max(4, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.25));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.75)));
+        sk('rotY', start, baseRotY, 'sineInOut');
+        sk('rotY', t1, baseRotY - 12, 'sineInOut');
+        sk('rotY', t2, baseRotY + 12, 'sineInOut');
+        sk('rotY', end, baseRotY, 'linear');
+        sk('rotX', start, baseRotX, 'sineInOut');
+        sk('rotX', t1, baseRotX + 4, 'sineInOut');
+        sk('rotX', t2, baseRotX - 4, 'sineInOut');
+        sk('rotX', end, baseRotX, 'linear');
+        sk('y', start, baseY, 'sineInOut');
+        sk('y', t1, baseY - 11, 'sineInOut');
+        sk('y', t2, baseY + 11, 'sineInOut');
+        sk('y', end, baseY, 'linear');
         break;
       }
       case 'textPopBounce': {
@@ -1799,46 +1868,57 @@ export const KeyframeEngine = {
         sk('opacity', outEnd, 0, 'linear');
         break;
       case 'textPulseGlow': {
-        const span = Math.max(3, end - start);
-        const half = Math.max(2, Math.round(span / 2));
-        const q1 = start + Math.max(1, Math.round(half / 2));
-        sk('scaleX', start, baseScaleX, 'easeInOut');
-        sk('scaleY', start, baseScaleY, 'easeInOut');
-        sk('scaleX', q1, baseScaleX * 1.1, 'easeInOut');
-        sk('scaleY', q1, baseScaleY * 1.1, 'easeInOut');
-        sk('scaleX', Math.min(end, start + half), baseScaleX, 'easeInOut');
-        sk('scaleY', Math.min(end, start + half), baseScaleY, 'easeInOut');
+        const span = Math.max(5, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.22));
+        const t2 = start + Math.max(2, Math.round(span * 0.45));
+        const t3 = start + Math.max(3, Math.round(span * 0.65));
+        const t4 = Math.min(end - 1, Math.max(t3 + 1, start + Math.round(span * 0.86)));
+        sk('scaleX', start, baseScaleX, 'sineInOut');
+        sk('scaleY', start, baseScaleY, 'sineInOut');
+        sk('scaleX', t1, baseScaleX * 1.1, 'sineInOut');
+        sk('scaleY', t1, baseScaleY * 1.1, 'sineInOut');
+        sk('scaleX', t2, baseScaleX * 1.01, 'sineInOut');
+        sk('scaleY', t2, baseScaleY * 1.01, 'sineInOut');
+        sk('scaleX', t3, baseScaleX * 1.06, 'sineInOut');
+        sk('scaleY', t3, baseScaleY * 1.06, 'sineInOut');
+        sk('scaleX', t4, baseScaleX, 'sineInOut');
+        sk('scaleY', t4, baseScaleY, 'sineInOut');
         sk('scaleX', end, baseScaleX, 'linear');
         sk('scaleY', end, baseScaleY, 'linear');
         break;
       }
       case 'textWaveFloat': {
         const span = Math.max(4, end - start);
-        const t1 = start + Math.round(span * 0.25);
-        const t2 = start + Math.round(span * 0.5);
-        const t3 = start + Math.round(span * 0.75);
-        sk('rotation', start, baseRot - 6, 'easeInOut');
-        sk('rotation', t1, baseRot + 6, 'easeInOut');
-        sk('rotation', t2, baseRot - 5, 'easeInOut');
-        sk('rotation', t3, baseRot + 5, 'easeInOut');
+        const t1 = start + Math.max(1, Math.round(span * 0.25));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.75)));
+        sk('rotation', start, baseRot, 'sineInOut');
+        sk('rotation', t1, baseRot + 6, 'sineInOut');
+        sk('rotation', t2, baseRot - 6, 'sineInOut');
         sk('rotation', end, baseRot, 'linear');
         break;
       }
       case 'textFloatBob': {
-        const mid = start + Math.max(1, Math.round((end - start) * 0.5));
-        sk('y', start, baseY - 10, 'easeInOut');
-        sk('y', mid, baseY + 10, 'easeInOut');
-        sk('y', end, baseY - 10, 'linear');
+        const span = Math.max(4, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.25));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.75)));
+        sk('y', start, baseY, 'sineInOut');
+        sk('y', t1, baseY - 10, 'sineInOut');
+        sk('y', t2, baseY + 10, 'sineInOut');
+        sk('y', end, baseY, 'linear');
         break;
       }
       case 'textFlipCard3D': {
-        const mid = start + Math.max(1, Math.round((end - start) * 0.5));
-        sk('rotY', start, baseRotY - 16, 'easeInOut');
-        sk('rotY', mid, baseRotY + 16, 'easeInOut');
-        sk('rotY', end, baseRotY - 16, 'linear');
-        sk('y', start, baseY - 6, 'easeInOut');
-        sk('y', mid, baseY + 6, 'easeInOut');
-        sk('y', end, baseY - 6, 'linear');
+        const span = Math.max(4, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.25));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.75)));
+        sk('rotY', start, baseRotY, 'sineInOut');
+        sk('rotY', t1, baseRotY - 15, 'sineInOut');
+        sk('rotY', t2, baseRotY + 15, 'sineInOut');
+        sk('rotY', end, baseRotY, 'linear');
+        sk('y', start, baseY, 'sineInOut');
+        sk('y', t1, baseY - 6, 'sineInOut');
+        sk('y', t2, baseY + 6, 'sineInOut');
+        sk('y', end, baseY, 'linear');
         break;
       }
       case 'textWiggle': {
@@ -1846,10 +1926,12 @@ export const KeyframeEngine = {
         const span = Math.max(6, end - start);
         let prevF = -1;
         offsets.forEach((dx, i) => {
-          let f = Math.min(layer.endFrame, start + Math.round((i / (offsets.length - 1)) * span));
-          if (f <= prevF) f = Math.min(layer.endFrame, prevF + 1);
+          let f = i === offsets.length - 1
+            ? end
+            : Math.min(end - 1, start + Math.round((i / (offsets.length - 1)) * span));
+          if (f <= prevF) f = Math.min(end, prevF + 1);
           if (f > prevF) {
-            sk('x', f, baseX + dx, 'linear');
+            sk('x', f, baseX + dx, i === offsets.length - 1 ? 'linear' : 'sineInOut');
             prevF = f;
           }
         });
@@ -2042,31 +2124,64 @@ export const KeyframeEngine = {
         break;
       }
     }
-    // Repeat Loop ('combo') keyframes cleanly across the middle window [loopWin.start .. loopWin.end]
+    // Fit an integer number of Loop ('combo') cycles cleanly across [loopWin.start .. loopWin.end]
+    // so every loop ends cleanly at rest pose right before Out (zero cutoff or seam jump).
     if (cat === 'combo' && loopWin && layer.keyframes) {
       const cycleLen = Math.max(4, end - start);
       const totalSpan = loopWin.end - loopWin.start;
-      if (totalSpan > cycleLen) {
-        const maxCycles = Math.min(24, Math.ceil(totalSpan / cycleLen));
+      if (totalSpan > 0 && (totalSpan !== cycleLen || end !== loopWin.end)) {
+        const numCycles = totalSpan > cycleLen
+          ? Math.max(1, Math.min(24, Math.round(totalSpan / cycleLen)))
+          : 1;
+        const propSeeds = new Map();
         for (const prop of Object.keys(layer.keyframes)) {
           const arr = layer.keyframes[prop];
           if (!Array.isArray(arr)) continue;
           const seed = arr
             .filter((k) => k?.presetTag === 'combo' && k.frame >= start && k.frame <= end)
             .sort((a, b) => a.frame - b.frame)
-            .map((k) => ({ ...k, bezier: Array.isArray(k.bezier) ? [...k.bezier] : undefined }));
-          if (seed.length < 2) continue;
-          for (let c = 1; c < maxCycles; c++) {
-            const offset = c * cycleLen;
-            if (start + offset >= loopWin.end) break;
-            for (const s of seed) {
-              const rel = s.frame - start;
-              if (rel === 0 && c > 0) continue; // avoid duplicating boundary frame
-              const targetF = start + offset + rel;
-              if (targetF > loopWin.end) continue;
-              const isRotateCont = presetId === 'rotate360' && prop === 'rotation';
+            .map((k) => ({
+              relU: (k.frame - start) / Math.max(1, end - start),
+              value: k.value,
+              easing: k.easing || 'sineInOut',
+              bezier: Array.isArray(k.bezier) ? [...k.bezier] : [0.42, 0, 0.58, 1]
+            }));
+          if (seed.length >= 2) {
+            propSeeds.set(prop, seed);
+            layer.keyframes[prop] = arr.filter((k) => k?.presetTag !== 'combo');
+          }
+        }
+        for (const [prop, seed] of propSeeds.entries()) {
+          const isRotateCont = presetId === 'rotate360' && prop === 'rotation';
+          let lastWrittenF = loopWin.start - 1;
+          for (let c = 0; c < numCycles; c++) {
+            const cStart = c === 0
+              ? loopWin.start
+              : Math.round(loopWin.start + (c / numCycles) * totalSpan);
+            const cEnd = c === numCycles - 1
+              ? loopWin.end
+              : Math.max(cStart + 1, Math.round(loopWin.start + ((c + 1) / numCycles) * totalSpan));
+            const cSpan = Math.max(1, cEnd - cStart);
+            for (let si = 0; si < seed.length; si++) {
+              const s = seed[si];
+              if (c > 0 && si === 0) continue; // share previous cycle end boundary
+              const isCycleLast = si === seed.length - 1;
+              let targetF = isCycleLast ? cEnd : (si === 0 ? cStart : Math.round(cStart + s.relU * cSpan));
+              if (!isCycleLast) {
+                if (targetF <= lastWrittenF) targetF = lastWrittenF + 1;
+                if (targetF >= cEnd) continue;
+              } else {
+                targetF = Math.max(cEnd, lastWrittenF + 1);
+                if (targetF > loopWin.end) continue;
+              }
+              if (targetF < loopWin.start || targetF > loopWin.end) continue;
               const nextVal = isRotateCont ? (s.value + c * 360) : s.value;
-              this.setKeyframe(layer, prop, targetF, nextVal, s.easing || 'easeInOut', s.bezier || [0.42, 0, 0.58, 1], tagOpts);
+              const isOverallLast = c === numCycles - 1 && isCycleLast;
+              const segEase = (isCycleLast && !isOverallLast)
+                ? (seed[0]?.easing || 'sineInOut')
+                : s.easing;
+              this.setKeyframe(layer, prop, targetF, nextVal, segEase, s.bezier, tagOpts);
+              lastWrittenF = targetF;
             }
           }
         }

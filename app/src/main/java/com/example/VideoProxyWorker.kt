@@ -328,6 +328,18 @@ class VideoProxyWorker(
                     try { sourceHandle.close() } catch (_: Exception) {}
                 }
                 val result = outcome.result
+                if (outcome.requeuePaused && running.get()) {
+                    try { tmpFile.delete() } catch (_: Exception) {}
+                    activeMediaId = null
+                    states[job.mediaId] = "queued"
+                    emitStatus()
+                    if (!waitWhilePaused()) {
+                        queuedOrActiveIds.remove(job.mediaId)
+                        break
+                    }
+                    queue.offer(job)
+                    continue
+                }
                 if (result != null && running.get() && tmpFile.exists() && tmpFile.length() > 1024L) {
                     if (finalFile.exists()) finalFile.delete()
                     if (tmpFile.renameTo(finalFile)) {
@@ -427,7 +439,8 @@ class VideoProxyWorker(
 
     private data class TranscodeOutcome(
         val result: TranscodeResult? = null,
-        val errorReason: String? = null
+        val errorReason: String? = null,
+        val requeuePaused: Boolean = false
     )
 
     private fun transcodeSurfaceToSurface(
@@ -638,13 +651,11 @@ class VideoProxyWorker(
 
             while (running.get() && !encodeDone) {
                 if (isExporting) {
-                    return TranscodeOutcome(errorReason = "Pembuatan proxy dijeda karena ekspor video berjalan")
+                    return TranscodeOutcome(requeuePaused = true)
                 }
                 if (isPaused()) {
-                    if (!waitWhilePaused()) {
-                        return TranscodeOutcome(errorReason = "Pembuatan proxy dihentikan")
-                    }
-                    lastProgressMs = android.os.SystemClock.elapsedRealtime()
+                    // Release HW encoder/decoder immediately instead of holding codec slots while preview plays
+                    return TranscodeOutcome(requeuePaused = true)
                 }
                 if (android.os.SystemClock.elapsedRealtime() - lastProgressMs > 30_000L) {
                     return TranscodeOutcome(errorReason = "Timeout 30 detik menunggu frame decoder ($srcMime)")

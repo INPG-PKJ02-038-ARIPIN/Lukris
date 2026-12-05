@@ -235,6 +235,52 @@ object NativePlaybackHelpers {
         )
     }
 
+    /**
+     * Triggers fallback to software decoder whenever a hardware MediaCodec stalls without
+     * delivering its first frame past [stallTimeoutMs] — including input-buffer starvation
+     * (when dequeueInputBuffer keeps returning -1 under dual-HW contention).
+     */
+    fun shouldFallbackToSoftwareDecoder(
+        isHardwareCodec: Boolean,
+        alreadyFellBack: Boolean,
+        hasFrame: Boolean,
+        elapsedSinceStartMs: Long,
+        stallTimeoutMs: Long = 700L
+    ): Boolean {
+        if (!isHardwareCodec || alreadyFellBack || hasFrame) return false
+        return elapsedSinceStartMs > stallTimeoutMs
+    }
+
+    /**
+     * Enables real-time priority / operating-rate boost hints only for a single active foreground
+     * decoder; prewarm and multi-video decoders share HW pools safely without priority starvation.
+     */
+    fun shouldAllowDecoderBoostHints(
+        isPrewarm: Boolean,
+        projectedDecoderCount: Int
+    ): Boolean {
+        if (isPrewarm) return false
+        return projectedDecoderCount <= 1
+    }
+
+    /**
+     * Determines whether decoders not needed by the current/lookahead scene should be evicted
+     * synchronously. Prevents a prewarmed cut from keeping the outgoing video's HW decoder open
+     * and starving the new active video.
+     */
+    fun shouldEvictIdleDecoderOnSync(
+        activeSlotCount: Int,
+        neededSlotCount: Int,
+        maxActiveDecoders: Int,
+        needsNewActiveDecoder: Boolean,
+        anyActiveWaitingFirstFrame: Boolean
+    ): Boolean {
+        if (activeSlotCount <= 0) return false
+        if (activeSlotCount >= maxActiveDecoders) return true
+        if (needsNewActiveDecoder || anyActiveWaitingFirstFrame) return true
+        return neededSlotCount > 0 && activeSlotCount > neededSlotCount
+    }
+
     const val BAKED_STRIDE = 26
     const val PARTICLE_STRIDE = 26
 

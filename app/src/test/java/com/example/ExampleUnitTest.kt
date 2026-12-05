@@ -538,4 +538,89 @@ class ExampleUnitTest {
 
     assertNull(NativePlaybackHelpers.decodePackedParticlesFromFloats(floats, NativePlaybackHelpers.PARTICLE_STRIDE, 2))
   }
+
+  @Test
+  fun nativePlaybackHelpers_multiVideoDecoderFallbackBoostAndEviction() {
+    // 1. HW input-buffer starvation (>700ms elapsed with zero frames decoded) triggers SW fallback
+    assertTrue(
+      NativePlaybackHelpers.shouldFallbackToSoftwareDecoder(
+        isHardwareCodec = true,
+        alreadyFellBack = false,
+        hasFrame = false,
+        elapsedSinceStartMs = 750L
+      )
+    )
+    assertFalse(
+      NativePlaybackHelpers.shouldFallbackToSoftwareDecoder(
+        isHardwareCodec = true,
+        alreadyFellBack = false,
+        hasFrame = false,
+        elapsedSinceStartMs = 650L
+      )
+    )
+    assertFalse(
+      NativePlaybackHelpers.shouldFallbackToSoftwareDecoder(
+        isHardwareCodec = false,
+        alreadyFellBack = false,
+        hasFrame = false,
+        elapsedSinceStartMs = 2000L
+      )
+    )
+    assertFalse(
+      NativePlaybackHelpers.shouldFallbackToSoftwareDecoder(
+        isHardwareCodec = true,
+        alreadyFellBack = true,
+        hasFrame = false,
+        elapsedSinceStartMs = 2000L
+      )
+    )
+    assertFalse(
+      NativePlaybackHelpers.shouldFallbackToSoftwareDecoder(
+        isHardwareCodec = true,
+        alreadyFellBack = false,
+        hasFrame = true,
+        elapsedSinceStartMs = 2000L
+      )
+    )
+
+    // 2. Vendor boost hints enabled only for a single foreground decoder, never for prewarm or multi-video
+    assertTrue(NativePlaybackHelpers.shouldAllowDecoderBoostHints(isPrewarm = false, projectedDecoderCount = 1))
+    assertFalse(NativePlaybackHelpers.shouldAllowDecoderBoostHints(isPrewarm = true, projectedDecoderCount = 1))
+    assertFalse(NativePlaybackHelpers.shouldAllowDecoderBoostHints(isPrewarm = false, projectedDecoderCount = 2))
+
+    // 3. Stale idle decoder eviction on prewarmed cut (Video 1 + prewarmed Video 2 -> Video 2 only)
+    assertTrue(
+      NativePlaybackHelpers.shouldEvictIdleDecoderOnSync(
+        activeSlotCount = 2,
+        neededSlotCount = 1,
+        maxActiveDecoders = 4,
+        needsNewActiveDecoder = false,
+        anyActiveWaitingFirstFrame = false
+      )
+    )
+    assertFalse(
+      NativePlaybackHelpers.shouldEvictIdleDecoderOnSync(
+        activeSlotCount = 1,
+        neededSlotCount = 1,
+        maxActiveDecoders = 4,
+        needsNewActiveDecoder = false,
+        anyActiveWaitingFirstFrame = false
+      )
+    )
+
+    // 4. Paused seek pre-roll: keyframe arrives before target -> do NOT clear seekInFlight so target frame continues decoding
+    val pausedPreroll = NativePlaybackHelpers.evaluateVideoFrameAction(
+      ptsUs = 5_000_000L,
+      targetUs = 8_000_000L,
+      framePeriodUs = 33_333L,
+      seekInFlightTargetUs = 8_000_000L,
+      hasFrame = false,
+      isPlaying = false,
+      isEos = false,
+      payloadSize = 2048
+    )
+    assertTrue(pausedPreroll.shouldRender)
+    assertFalse("Paused seek must keep seekInFlight active until target PTS arrives", pausedPreroll.clearSeekInFlight)
+  }
 }
+

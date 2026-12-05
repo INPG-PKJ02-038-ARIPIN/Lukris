@@ -209,7 +209,8 @@ class NativeGpuPreviewView(
     private data class PrewarmSpec(
         val mediaId: String,
         val fileName: String,
-        val entryTimeMs: Long
+        val entryTimeMs: Long,
+        val isProxy: Boolean = false
     )
 
     private data class SceneSpec(
@@ -288,7 +289,10 @@ class NativeGpuPreviewView(
         val fileName: String,
         val sourceKey: String,
         val oesSlot: OesSlot,
-        private val useHardwareGpu: Boolean
+        private val useHardwareGpu: Boolean,
+        private val isPrewarm: Boolean = false,
+        private val allowBoostHints: Boolean = true,
+        private val preferProxy: Boolean = false
     ) {
         private val lock = Object()
         private val running = AtomicBoolean(true)
@@ -315,7 +319,7 @@ class NativeGpuPreviewView(
             private set
         @Volatile var droppedFrames = 0L
             private set
-        @Volatile var isProxyStream = fileName.startsWith("proxy_")
+        @Volatile var isProxyStream = fileName.startsWith("proxy_") || preferProxy
         private var worker: Thread? = null
 
         fun resetSessionMetrics() {
@@ -356,16 +360,25 @@ class NativeGpuPreviewView(
 
         fun release() {
             releaseAsync()
-            try {
-                worker?.join(350)
-            } catch (_: Exception) {}
+            val w = worker
             worker = null
-            if (oesSlot.ownerSlot === this || oesSlot.boundMediaId == mediaId) {
-                if (oesSlot.ownerSlot === this) {
-                    oesSlot.ownerSlot = null
-                    oesSlot.inUseByDecoder = false
+            try {
+                w?.join(750)
+            } catch (_: Exception) {}
+            // Only clear OES slot ownership if the worker thread has actually finished
+            // stopping/releasing its MediaCodec (disconnecting from oesSlot.surface).
+            // Otherwise decodeLoop's finally block releases ownership once MediaCodec detaches,
+            // preventing "Surface already connected" on the next video clip.
+            if (w == null || !w.isAlive) {
+                if (oesSlot.ownerSlot === this || oesSlot.boundMediaId == mediaId) {
+                    if (oesSlot.ownerSlot === this) {
+                        oesSlot.ownerSlot = null
+                        oesSlot.hasFrame = false
+                        oesSlot.framePendingUpdate.set(false)
+                        oesSlot.inUseByDecoder = false
+                    }
+                    oesSlot.boundMediaId = null
                 }
-                oesSlot.boundMediaId = null
             }
         }
 
@@ -442,13 +455,14 @@ class NativeGpuPreviewView(
             val attempts = mutableListOf<Triple<String?, Boolean, Boolean>>() // codecName, boostHints, useRawFormat
             val hwName = if (forceSoftware) null else findCodecName(mime, true)
             val swName = findCodecName(mime, false)
-            // Avoid realtime/high-operating-rate boost hints when multiple decoders run concurrently
-            // (MediaTek HW codecs can stall a 2nd concurrent instance when boost hints are set).
-            val allowBoostHints = videoSlots.size <= 1
+            // Avoid realtime/high-operating-rate boost hints when prewarming or when multiple decoders run
+            // (MediaTek/mobile HW codecs can stall a 2nd concurrent instance when boost hints are set).
+            val projectedCount = if (allowBoostHints && videoSlots.size <= 1) 1 else max(2, videoSlots.size)
+            val useBoostHints = NativePlaybackHelpers.shouldAllowDecoderBoostHints(isPrewarm, projectedCount)
             if (useHardwareGpu && !forceSoftware) {
                 if (hwName != null) {
-                    attempts += Triple(hwName, allowBoostHints, false)
-                    if (allowBoostHints) attempts += Triple(hwName, false, false)
+                    attempts += Triple(hwName, useBoostHints, false)
+                    if (useBoostHints) attempts += Triple(hwName, false, false)
                 }
                 attempts += Triple(null, false, false)
                 if (swName != null) attempts += Triple(swName, false, false)
@@ -461,6 +475,7 @@ class NativeGpuPreviewView(
                 attempts += Triple(null, false, true)
             }
 
+            var lastErr = ""
             for ((codecName, applyBoostHints, useRawFormat) in attempts) {
                 var candidate: MediaCodec? = null
                 try {
@@ -505,10 +520,17 @@ class NativeGpuPreviewView(
                             !activeCodecName.startsWith("c2.android.", ignoreCase = true)
                     }
                     return created
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    lastErr = "${codecName ?: "default"}(raw=$useRawFormat): ${e.message ?: e.javaClass.simpleName}"
                     try { candidate?.release() } catch (_: Exception) {}
                 }
             }
+            NativeRuntimeLogStore.log(
+                "gpu",
+                "error",
+                "startCodecWithFallback($mediaId, $mime) semua kandidat gagal: $lastErr",
+                "NativeGpuPreview"
+            )
             return null
         }
 
@@ -521,8 +543,17 @@ class NativeGpuPreviewView(
                     mediaDir,
                     fileName,
                     mediaId,
-                    allowProxyFallback = true
-                ) ?: return
+                    allowProxyFallback = true,
+                    preferProxy = preferProxy
+                ) ?: run {
+                    NativeRuntimeLogStore.log(
+                        "gpu",
+                        "error",
+                        "openResolvedMedia($mediaId, $fileName) null — file video tidak dapat dibuka",
+                        "NativeGpuPreview"
+                    )
+                    return
+                }
                 isProxyStream = mediaHandle.isProxy
                 extractor = MediaExtractor()
                 mediaHandle.setDataSource(extractor)
@@ -564,10 +595,10 @@ class NativeGpuPreviewView(
                     (1_000_000f / sourceFps).toLong().coerceIn(4_000L, 100_000L)
                 } else 33_333L
 
-                var c = startCodecWithFallback(mime, videoFormat, forceSoftware = false) ?: return
+                val forceSwStart = SystemClock.uptimeMillis() < (hwFallbackUntilMs[mediaId] ?: 0L)
+                var c = startCodecWithFallback(mime, videoFormat, forceSoftware = forceSwStart) ?: return
                 codec = c
                 var codecStartedUptimeMs = SystemClock.uptimeMillis()
-                var totalFedPacketsSinceStart = 0
                 var fellBackToSoftware = !isHardwareCodec
 
                 val info = MediaCodec.BufferInfo()
@@ -592,6 +623,36 @@ class NativeGpuPreviewView(
                             c.releaseOutputBuffer(idx, render)
                         } catch (_: Exception) {}
                     }
+                }
+
+                fun switchToSoftwareCodec(reason: String): Boolean {
+                    if (fellBackToSoftware || !running.get()) return false
+                    fellBackToSoftware = true
+                    hwFallbackUntilMs[mediaId] = SystemClock.uptimeMillis() + 20_000L
+                    NativeRuntimeLogStore.log(
+                        "gpu",
+                        "warn",
+                        "$reason untuk $mediaId ($activeCodecName), fallback ke SW decoder",
+                        "NativeGpuPreview"
+                    )
+                    releasePendingOutput(render = false)
+                    try { c.stop() } catch (_: Exception) {}
+                    try { c.release() } catch (_: Exception) {}
+                    codec = null
+                    val swCodec = startCodecWithFallback(mime, videoFormat, forceSoftware = true)
+                        ?: return false
+                    c = swCodec
+                    codec = swCodec
+                    codecStartedUptimeMs = SystemClock.uptimeMillis()
+                    try {
+                        extractor.seekTo(desiredTimeUs.get(), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    } catch (_: Exception) {}
+                    inputEos = false
+                    outputEos = false
+                    currentPtsUs = -1L
+                    seekInFlightTargetUs = desiredTimeUs.get()
+                    dirtyTarget = true
+                    return true
                 }
 
                 fun canCountDrop(): Boolean =
@@ -642,51 +703,50 @@ class NativeGpuPreviewView(
                             }
                         }
                         fed++
-                        totalFedPacketsSinceStart++
                     }
                 }
 
                 try {
                     while (running.get()) {
-                        val targetUs = desiredTimeUs.get()
-                        val playing = desiredPlaying
-                        val rev = desiredReversed
+                        try {
+                            val targetUs = desiredTimeUs.get()
+                            val playing = desiredPlaying
+                            val rev = desiredReversed
 
-                        if (!dirtyTarget && !playing && currentPtsUs >= 0L && pendingOutIdx < 0) {
-                            synchronized(lock) {
-                                if (running.get() && !dirtyTarget && !desiredPlaying) {
-                                    lock.wait(120)
+                            if (!dirtyTarget && !playing && currentPtsUs >= 0L && pendingOutIdx < 0 && seekInFlightTargetUs < 0L) {
+                                synchronized(lock) {
+                                    if (running.get() && !dirtyTarget && !desiredPlaying && seekInFlightTargetUs < 0L) {
+                                        lock.wait(120)
+                                    }
                                 }
+                                continue
                             }
-                            continue
-                        }
 
-                        val backTol = if (rev) 18_000L else if (playing) 220_000L else 90_000L
-                        val fwdSeekThresholdUs = if (playing && !rev) 3_000_000L else 450_000L
-                        val refPtsUs = if (pendingOutIdx >= 0) max(currentPtsUs, pendingOutPtsUs) else currentPtsUs
-                        val catchingUpSeek = seekInFlightTargetUs >= 0L &&
-                            (currentPtsUs < 0L || (currentPtsUs < seekInFlightTargetUs - 18_000L && currentPtsUs <= targetUs)) &&
-                            targetUs >= seekInFlightTargetUs - 90_000L &&
-                            targetUs <= seekInFlightTargetUs + 2_500_000L
-                        val clampedAtEnd = outputEos &&
-                            refPtsUs >= 0L &&
-                            !rev &&
-                            targetUs >= refPtsUs - 18_000L &&
-                            pendingOutIdx < 0
+                            val backTol = if (rev) 18_000L else if (playing) 220_000L else 90_000L
+                            val fwdSeekThresholdUs = if (playing && !rev) 3_000_000L else 450_000L
+                            val refPtsUs = if (pendingOutIdx >= 0) max(currentPtsUs, pendingOutPtsUs) else currentPtsUs
+                            val catchingUpSeek = seekInFlightTargetUs >= 0L &&
+                                (currentPtsUs < 0L || (currentPtsUs < seekInFlightTargetUs - 18_000L && currentPtsUs <= targetUs)) &&
+                                targetUs >= seekInFlightTargetUs - 90_000L &&
+                                targetUs <= seekInFlightTargetUs + 2_500_000L
+                            val clampedAtEnd = outputEos &&
+                                refPtsUs >= 0L &&
+                                !rev &&
+                                targetUs >= refPtsUs - 18_000L &&
+                                pendingOutIdx < 0
 
-                        val needSeek = !clampedAtEnd && !catchingUpSeek && (
-                            currentPtsUs < 0L && pendingOutIdx < 0 ||
-                                (refPtsUs >= 0L && (targetUs < refPtsUs - backTol || targetUs > refPtsUs + fwdSeekThresholdUs))
-                            )
+                            val needSeek = !clampedAtEnd && !catchingUpSeek && (
+                                currentPtsUs < 0L && pendingOutIdx < 0 ||
+                                    (refPtsUs >= 0L && (targetUs < refPtsUs - backTol || targetUs > refPtsUs + fwdSeekThresholdUs))
+                                )
 
-                        val shouldIssueSeek = needSeek && (
-                            seekInFlightTargetUs < 0L ||
-                                abs(targetUs - seekInFlightTargetUs) > 250_000L ||
-                                (rev && targetUs < seekInFlightTargetUs - 50_000L)
-                            )
+                            val shouldIssueSeek = needSeek && (
+                                seekInFlightTargetUs < 0L ||
+                                    abs(targetUs - seekInFlightTargetUs) > 250_000L ||
+                                    (rev && targetUs < seekInFlightTargetUs - 50_000L)
+                                )
 
-                        if (shouldIssueSeek) {
-                            try {
+                            if (shouldIssueSeek) {
                                 releasePendingOutput(render = false)
                                 c.flush()
                                 extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
@@ -694,186 +754,177 @@ class NativeGpuPreviewView(
                                 outputEos = false
                                 currentPtsUs = -1L
                                 seekInFlightTargetUs = targetUs
-                            } catch (_: Exception) {}
-                        }
-
-                        if (clampedAtEnd && playing) {
-                            dirtyTarget = false
-                            synchronized(lock) {
-                                if (running.get() && desiredPlaying && desiredTimeUs.get() >= currentPtsUs - 18_000L) {
-                                    lock.wait(16)
-                                }
                             }
-                            continue
-                        }
 
-                        // If a future decoded frame is already held pending its exact presentation timestamp,
-                        // evaluate against current playback clock before polling MediaCodec for more outputs.
-                        if (pendingOutIdx >= 0) {
-                            val curTarget = desiredTimeUs.get()
-                            val heldDecision = NativePlaybackHelpers.evaluateVideoFrameAction(
-                                ptsUs = pendingOutPtsUs,
-                                targetUs = curTarget,
-                                framePeriodUs = framePeriodUs,
-                                seekInFlightTargetUs = seekInFlightTargetUs,
-                                hasFrame = oesSlot.hasFrame,
-                                isPlaying = playing,
-                                isEos = pendingOutEos,
-                                payloadSize = pendingOutSize,
-                                isReversed = rev
-                            )
-                            if (heldDecision.shouldRender) {
-                                currentPtsUs = pendingOutPtsUs
-                                if (heldDecision.clearSeekInFlight) {
-                                    seekInFlightTargetUs = -1L
-                                }
+                            if (clampedAtEnd && playing) {
                                 dirtyTarget = false
-                                releasePendingOutput(render = true)
-                                if (pendingStepStartNs > 0L) {
-                                    val decodeMs = (System.nanoTime() - pendingStepStartNs) / 1_000_000f
-                                    avgDecodeMs = if (avgDecodeMs < 0f) decodeMs else (avgDecodeMs * 0.75f + decodeMs * 0.25f)
+                                synchronized(lock) {
+                                    if (running.get() && desiredPlaying && desiredTimeUs.get() >= currentPtsUs - 18_000L) {
+                                        lock.wait(16)
+                                    }
+                                }
+                                continue
+                            }
+
+                            // If a future decoded frame is already held pending its exact presentation timestamp,
+                            // evaluate against current playback clock before polling MediaCodec for more outputs.
+                            if (pendingOutIdx >= 0) {
+                                val curTarget = desiredTimeUs.get()
+                                val heldDecision = NativePlaybackHelpers.evaluateVideoFrameAction(
+                                    ptsUs = pendingOutPtsUs,
+                                    targetUs = curTarget,
+                                    framePeriodUs = framePeriodUs,
+                                    seekInFlightTargetUs = seekInFlightTargetUs,
+                                    hasFrame = oesSlot.hasFrame,
+                                    isPlaying = playing,
+                                    isEos = pendingOutEos,
+                                    payloadSize = pendingOutSize,
+                                    isReversed = rev
+                                )
+                                if (heldDecision.shouldRender) {
+                                    currentPtsUs = pendingOutPtsUs
+                                    if (heldDecision.clearSeekInFlight) {
+                                        seekInFlightTargetUs = -1L
+                                    }
+                                    if (seekInFlightTargetUs < 0L) {
+                                        dirtyTarget = false
+                                    }
+                                    releasePendingOutput(render = true)
+                                    if (pendingStepStartNs > 0L) {
+                                        val decodeMs = (System.nanoTime() - pendingStepStartNs) / 1_000_000f
+                                        avgDecodeMs = if (avgDecodeMs < 0f) decodeMs else (avgDecodeMs * 0.75f + decodeMs * 0.25f)
+                                        pendingStepStartNs = 0L
+                                    }
+                                    continue
+                                } else if (heldDecision.shouldHold) {
+                                    // Keep HEVC/H.264 input DPB fed while waiting cleanly for target timestamp.
+                                    feedInputPackets(maxPackets = 4, allowWaitFirst = false)
+                                    val deltaUs = pendingOutPtsUs - desiredTimeUs.get() - heldDecision.holdLeadUs
+                                    val waitMs = (deltaUs / 1000L).coerceIn(1L, 12L)
+                                    synchronized(lock) {
+                                        if (running.get() && desiredPlaying &&
+                                            pendingOutPtsUs > desiredTimeUs.get() + heldDecision.holdLeadUs
+                                        ) {
+                                            lock.wait(waitMs)
+                                        }
+                                    }
+                                    continue
+                                } else {
+                                    // Held frame is now stale (e.g. target jumped forward): discard without SurfaceTexture blitz.
+                                    if (pendingOutSize > 0) {
+                                        currentPtsUs = pendingOutPtsUs
+                                        if (heldDecision.countAsDropped && canCountDrop()) {
+                                            droppedFrames++
+                                            totalDroppedFrames.incrementAndGet()
+                                        }
+                                    }
+                                    if (heldDecision.clearSeekInFlight) {
+                                        seekInFlightTargetUs = -1L
+                                    }
+                                    releasePendingOutput(render = false)
                                     pendingStepStartNs = 0L
                                 }
-                                continue
-                            } else if (heldDecision.shouldHold) {
-                                // Keep HEVC/H.264 input DPB fed while waiting cleanly for target timestamp.
-                                feedInputPackets(maxPackets = 4, allowWaitFirst = false)
-                                val deltaUs = pendingOutPtsUs - desiredTimeUs.get() - heldDecision.holdLeadUs
-                                val waitMs = (deltaUs / 1000L).coerceIn(1L, 12L)
-                                synchronized(lock) {
-                                    if (running.get() && desiredPlaying &&
-                                        pendingOutPtsUs > desiredTimeUs.get() + heldDecision.holdLeadUs
-                                    ) {
-                                        lock.wait(waitMs)
-                                    }
-                                }
-                                continue
-                            } else {
-                                // Held frame is now stale (e.g. target jumped forward): discard without SurfaceTexture blitz.
-                                if (pendingOutSize > 0) {
-                                    currentPtsUs = pendingOutPtsUs
-                                    if (heldDecision.countAsDropped && canCountDrop()) {
-                                        droppedFrames++
-                                        totalDroppedFrames.incrementAndGet()
-                                    }
-                                }
-                                if (heldDecision.clearSeekInFlight) {
-                                    seekInFlightTargetUs = -1L
-                                }
-                                releasePendingOutput(render = false)
-                                pendingStepStartNs = 0L
-                            }
-                        }
-
-                        val decodeStepStartNs = System.nanoTime()
-                        val firstFramePending = !oesSlot.hasFrame
-                        feedInputPackets(maxPackets = 6, allowWaitFirst = firstFramePending)
-
-                        val outIdx = c.dequeueOutputBuffer(info, if (firstFramePending) 10_000 else 4_000)
-                        if (outIdx >= 0) {
-                            val pts = info.presentationTimeUs
-                            val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                            if (isEos) outputEos = true
-                            val curTarget = desiredTimeUs.get()
-                            recordDecodedPtsDelta(pts, seekInFlightTargetUs >= 0L)
-                            val decision = NativePlaybackHelpers.evaluateVideoFrameAction(
-                                ptsUs = pts,
-                                targetUs = curTarget,
-                                framePeriodUs = framePeriodUs,
-                                seekInFlightTargetUs = seekInFlightTargetUs,
-                                hasFrame = oesSlot.hasFrame,
-                                isPlaying = playing,
-                                isEos = outputEos,
-                                payloadSize = info.size,
-                                isReversed = rev
-                            )
-                            if (decision.shouldHold && !isEos && info.size > 0) {
-                                pendingOutIdx = outIdx
-                                pendingOutPtsUs = pts
-                                pendingOutSize = info.size
-                                pendingOutEos = outputEos
-                                pendingStepStartNs = decodeStepStartNs
-                            } else if (decision.shouldRender && info.size > 0) {
-                                currentPtsUs = pts
-                                if (decision.clearSeekInFlight) {
-                                    seekInFlightTargetUs = -1L
-                                }
-                                dirtyTarget = false
-                                c.releaseOutputBuffer(outIdx, true)
-                                val decodeMs = (System.nanoTime() - decodeStepStartNs) / 1_000_000f
-                                avgDecodeMs = if (avgDecodeMs < 0f) decodeMs else (avgDecodeMs * 0.75f + decodeMs * 0.25f)
-                            } else {
-                                c.releaseOutputBuffer(outIdx, false)
-                                if (info.size > 0) {
-                                    currentPtsUs = pts
-                                    if (decision.countAsDropped && canCountDrop()) {
-                                        droppedFrames++
-                                        totalDroppedFrames.incrementAndGet()
-                                    }
-                                }
-                                if (decision.clearSeekInFlight) {
-                                    seekInFlightTargetUs = -1L
-                                }
                             }
 
-                            if (outputEos && !playing) {
-                                dirtyTarget = false
-                            }
-                        } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                            try {
-                                val outFmt = c.outputFormat
-                                if (sourceWidth <= 0 && outFmt.containsKey(MediaFormat.KEY_WIDTH)) {
-                                    sourceWidth = outFmt.getInteger(MediaFormat.KEY_WIDTH)
-                                }
-                                if (sourceHeight <= 0 && outFmt.containsKey(MediaFormat.KEY_HEIGHT)) {
-                                    sourceHeight = outFmt.getInteger(MediaFormat.KEY_HEIGHT)
-                                }
-                                if (sourceFps <= 0f && outFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                                    sourceFps = try { outFmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() } catch (_: Exception) {
-                                        try { outFmt.getFloat(MediaFormat.KEY_FRAME_RATE) } catch (_: Exception) { 0f }
-                                    }
-                                    if (sourceFps > 1f) {
-                                        framePeriodUs = (1_000_000f / sourceFps).toLong().coerceIn(4_000L, 100_000L)
-                                    }
-                                }
-                            } catch (_: Exception) {}
-                        } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                            if (outputEos) {
-                                seekInFlightTargetUs = -1L
-                                dirtyTarget = false
-                                synchronized(lock) {
-                                    if (running.get() && !dirtyTarget) lock.wait(60)
-                                }
-                            } else if (!oesSlot.hasFrame && !fellBackToSoftware && isHardwareCodec &&
-                                totalFedPacketsSinceStart >= 6 &&
-                                (SystemClock.uptimeMillis() - codecStartedUptimeMs) > 850L
-                            ) {
-                                // Hardware decoder accepted config but stalled without outputting any frame
-                                // (common on limited dual-instance HW pools when 2 videos are active).
-                                fellBackToSoftware = true
-                                NativeRuntimeLogStore.log(
-                                    "gpu",
-                                    "warn",
-                                    "HW decoder stall untuk $mediaId ($activeCodecName), fallback ke SW decoder",
-                                    "NativeGpuPreview"
+                            val decodeStepStartNs = System.nanoTime()
+                            val firstFramePending = !oesSlot.hasFrame
+                            feedInputPackets(maxPackets = 6, allowWaitFirst = firstFramePending)
+
+                            val outIdx = c.dequeueOutputBuffer(info, if (firstFramePending) 10_000 else 4_000)
+                            if (outIdx >= 0) {
+                                val pts = info.presentationTimeUs
+                                val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                                if (isEos) outputEos = true
+                                val curTarget = desiredTimeUs.get()
+                                recordDecodedPtsDelta(pts, seekInFlightTargetUs >= 0L)
+                                val decision = NativePlaybackHelpers.evaluateVideoFrameAction(
+                                    ptsUs = pts,
+                                    targetUs = curTarget,
+                                    framePeriodUs = framePeriodUs,
+                                    seekInFlightTargetUs = seekInFlightTargetUs,
+                                    hasFrame = oesSlot.hasFrame,
+                                    isPlaying = playing,
+                                    isEos = outputEos,
+                                    payloadSize = info.size,
+                                    isReversed = rev
                                 )
-                                releasePendingOutput(render = false)
-                                try { c.stop() } catch (_: Exception) {}
-                                try { c.release() } catch (_: Exception) {}
-                                codec = null
-                                val swCodec = startCodecWithFallback(mime, videoFormat, forceSoftware = true)
-                                    ?: return
-                                c = swCodec
-                                codec = swCodec
-                                codecStartedUptimeMs = SystemClock.uptimeMillis()
-                                totalFedPacketsSinceStart = 0
+                                if (decision.shouldHold && !isEos && info.size > 0) {
+                                    pendingOutIdx = outIdx
+                                    pendingOutPtsUs = pts
+                                    pendingOutSize = info.size
+                                    pendingOutEos = outputEos
+                                    pendingStepStartNs = decodeStepStartNs
+                                } else if (decision.shouldRender && info.size > 0) {
+                                    currentPtsUs = pts
+                                    if (decision.clearSeekInFlight) {
+                                        seekInFlightTargetUs = -1L
+                                    }
+                                    if (seekInFlightTargetUs < 0L) {
+                                        dirtyTarget = false
+                                    }
+                                    c.releaseOutputBuffer(outIdx, true)
+                                    val decodeMs = (System.nanoTime() - decodeStepStartNs) / 1_000_000f
+                                    avgDecodeMs = if (avgDecodeMs < 0f) decodeMs else (avgDecodeMs * 0.75f + decodeMs * 0.25f)
+                                } else {
+                                    c.releaseOutputBuffer(outIdx, false)
+                                    if (info.size > 0) {
+                                        currentPtsUs = pts
+                                        if (decision.countAsDropped && canCountDrop()) {
+                                            droppedFrames++
+                                            totalDroppedFrames.incrementAndGet()
+                                        }
+                                    }
+                                    if (decision.clearSeekInFlight) {
+                                        seekInFlightTargetUs = -1L
+                                    }
+                                }
+
+                                if (outputEos && !playing) {
+                                    seekInFlightTargetUs = -1L
+                                    dirtyTarget = false
+                                }
+                            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                                 try {
-                                    extractor.seekTo(desiredTimeUs.get(), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                                    val outFmt = c.outputFormat
+                                    if (sourceWidth <= 0 && outFmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                                        sourceWidth = outFmt.getInteger(MediaFormat.KEY_WIDTH)
+                                    }
+                                    if (sourceHeight <= 0 && outFmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                                        sourceHeight = outFmt.getInteger(MediaFormat.KEY_HEIGHT)
+                                    }
+                                    if (sourceFps <= 0f && outFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                                        sourceFps = try { outFmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() } catch (_: Exception) {
+                                            try { outFmt.getFloat(MediaFormat.KEY_FRAME_RATE) } catch (_: Exception) { 0f }
+                                        }
+                                        if (sourceFps > 1f) {
+                                            framePeriodUs = (1_000_000f / sourceFps).toLong().coerceIn(4_000L, 100_000L)
+                                        }
+                                    }
                                 } catch (_: Exception) {}
-                                inputEos = false
-                                outputEos = false
-                                currentPtsUs = -1L
-                                seekInFlightTargetUs = desiredTimeUs.get()
+                            } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                                if (outputEos) {
+                                    seekInFlightTargetUs = -1L
+                                    dirtyTarget = false
+                                    synchronized(lock) {
+                                        if (running.get() && !dirtyTarget) lock.wait(60)
+                                    }
+                                } else if (NativePlaybackHelpers.shouldFallbackToSoftwareDecoder(
+                                        isHardwareCodec = isHardwareCodec,
+                                        alreadyFellBack = fellBackToSoftware,
+                                        hasFrame = oesSlot.hasFrame,
+                                        elapsedSinceStartMs = SystemClock.uptimeMillis() - codecStartedUptimeMs,
+                                        stallTimeoutMs = 700L
+                                    )
+                                ) {
+                                    if (!switchToSoftwareCodec("HW decoder stall")) return
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            if (running.get() && isHardwareCodec && !fellBackToSoftware) {
+                                val detail = t.message ?: t.javaClass.simpleName
+                                if (!switchToSoftwareCodec("HW decoder error ($detail)")) throw t
+                            } else {
+                                throw t
                             }
                         }
                     }
@@ -899,6 +950,7 @@ class NativeGpuPreviewView(
                     }
                     oesSlot.ownerSlot = null
                     oesSlot.hasFrame = false
+                    oesSlot.framePendingUpdate.set(false)
                     oesSlot.inUseByDecoder = false
                 }
                 videoSlots.remove(mediaId, this)
@@ -960,12 +1012,13 @@ class NativeGpuPreviewView(
     private var meshVertexBuf: FloatBuffer? = null
     private var meshVertexCount = 0
 
-    private val oesPoolSize = 8
+    private val oesPoolSize = 12
     @Volatile private var maxActiveVideoDecoders = 4
     @Volatile private var maxGpuFileTextures = 24
     private val oesPool = mutableListOf<OesSlot>()
     private val decoderPoolLock = Any()
     private val lastDecoderResyncMs = ConcurrentHashMap<String, Long>()
+    private val hwFallbackUntilMs = ConcurrentHashMap<String, Long>()
 
     private fun scheduleDecoderResyncIfNeeded(mediaId: String) {
         if (!engineEnabled || mediaId.isBlank()) return
@@ -982,6 +1035,7 @@ class NativeGpuPreviewView(
         if (!engineEnabled) return
         lastRenderedSceneJson = null
         lastDecoderResyncMs.clear()
+        hwFallbackUntilMs.clear()
         sceneContentDirty.set(true)
         val h = renderHandler ?: return
         h.removeCallbacks(sceneSyncRunnable)
@@ -2419,6 +2473,7 @@ class NativeGpuPreviewView(
             lastRenderedSceneJson = null
             bakedChunk = null
             lastDecoderResyncMs.clear()
+            hwFallbackUntilMs.clear()
         }
     }
 
@@ -2816,7 +2871,8 @@ class NativeGpuPreviewView(
                     PrewarmSpec(
                         mediaId = po.optString("mediaId"),
                         fileName = po.optString("fileName"),
-                        entryTimeMs = po.optLong("entryTimeMs", 0L)
+                        entryTimeMs = po.optLong("entryTimeMs", 0L),
+                        isProxy = po.optBoolean("isProxy", false)
                     )
                 )
             }
@@ -2863,36 +2919,53 @@ class NativeGpuPreviewView(
                 val sl = videoSlots[id]
                 sl == null || !sl.isAlive()
             }
+            val activeWaitingBeforeSync = activeIds.any { id ->
+                val sl = videoSlots[id]
+                sl != null && !sl.oesSlot.hasFrame
+            }
 
-            if (videoSlots.size >= maxActiveVideoDecoders || (needsNewActiveDecoder && videoSlots.size >= 1)) {
+            if (NativePlaybackHelpers.shouldEvictIdleDecoderOnSync(
+                    activeSlotCount = videoSlots.size,
+                    neededSlotCount = neededIds.size,
+                    maxActiveDecoders = maxActiveVideoDecoders,
+                    needsNewActiveDecoder = needsNewActiveDecoder,
+                    anyActiveWaitingFirstFrame = activeWaitingBeforeSync
+                )
+            ) {
                 for (key in videoSlots.keys.toList()) {
                     if (!neededIds.contains(key)) {
-                        // Release inactive decoders synchronously so limited HW pools free up before 2nd video configures
+                        // Release inactive decoders synchronously so limited HW pools free up before next video configures
                         videoSlots.remove(key)?.release()
                     }
                 }
             }
 
             val seq = ++slotSeqCounter
+            val singleForegroundBoost = activeIds.size <= 1 && scene.prewarm.isEmpty() && videoSlots.size <= 1
             val bgVideo = scene.bgBlurLayer?.takeIf { it.type == "video" && it.mediaId.isNotBlank() }
             if (bgVideo != null) {
-                ensureVideoSlot(bgVideo, seq)
+                ensureVideoSlot(bgVideo, seq, allowBoostHints = singleForegroundBoost)
             }
             for (l in scene.layers) {
                 if (l.type != "video" || l.mediaId.isBlank()) continue
-                ensureVideoSlot(l, seq)
+                ensureVideoSlot(l, seq, allowBoostHints = singleForegroundBoost)
             }
 
-            // Skip prewarm while an active visible video is still decoding its very first frame
+            // Skip prewarm while an active visible video is still decoding its first frame
+            // or already fell back to SW decoding (preserve CPU/HW headroom for active playback).
             val activeWaitingFirstFrame = activeIds.any { id ->
                 val sl = videoSlots[id]
-                sl != null && !sl.oesSlot.hasFrame
+                sl == null || !sl.oesSlot.hasFrame
             }
-            if (!activeWaitingFirstFrame) {
+            val activeUsingSoftware = activeIds.any { id ->
+                val sl = videoSlots[id]
+                sl != null && !sl.isHardwareCodec
+            }
+            if (!activeWaitingFirstFrame && !activeUsingSoftware) {
                 for (p in scene.prewarm) {
                     if (p.mediaId.isBlank()) continue
                     val resolvedKey = MediaStorageHelper.peekResolvedMediaKey(
-                        mediaDir, p.fileName, p.mediaId, allowProxyFallback = true
+                        mediaDir, p.fileName, p.mediaId, allowProxyFallback = true, preferProxy = p.isProxy
                     ) ?: continue
                     val existing = videoSlots[p.mediaId]
                     if (existing != null && existing.isAlive() && existing.sourceKey == resolvedKey) {
@@ -2903,7 +2976,16 @@ class NativeGpuPreviewView(
                         }
                         if (videoSlots.size < maxActiveVideoDecoders) {
                             val freeOes = acquireOesSlot(p.mediaId, seq) ?: continue
-                            val slot = VideoDecoderSlot(p.mediaId, p.fileName, resolvedKey, freeOes, preferGpu)
+                            val slot = VideoDecoderSlot(
+                                mediaId = p.mediaId,
+                                fileName = p.fileName,
+                                sourceKey = resolvedKey,
+                                oesSlot = freeOes,
+                                useHardwareGpu = preferGpu,
+                                isPrewarm = true,
+                                allowBoostHints = false,
+                                preferProxy = p.isProxy
+                            )
                             freeOes.ownerSlot = slot
                             videoSlots[p.mediaId] = slot
                             slot.start(p.entryTimeMs, false, false)
@@ -2914,9 +2996,9 @@ class NativeGpuPreviewView(
         }
     }
 
-    private fun ensureVideoSlot(l: LayerRenderSpec, seq: Long) {
+    private fun ensureVideoSlot(l: LayerRenderSpec, seq: Long, allowBoostHints: Boolean = true) {
         val resolvedKey = MediaStorageHelper.peekResolvedMediaKey(
-            mediaDir, l.fileName, l.mediaId, allowProxyFallback = true
+            mediaDir, l.fileName, l.mediaId, allowProxyFallback = true, preferProxy = l.isProxy
         )
         val existing = videoSlots[l.mediaId]
         if (resolvedKey == null) {
@@ -2928,12 +3010,24 @@ class NativeGpuPreviewView(
         if (existing != null && existing.isAlive() && existing.sourceKey == resolvedKey) {
             existing.oesSlot.lastUsedSeq = seq
             existing.requestTarget(l.timeMs, l.isPlaying, l.reversed)
+            if (existing.oesSlot.hasFrame) {
+                sceneContentDirty.set(true)
+            }
         } else {
             if (existing != null) {
                 videoSlots.remove(l.mediaId)?.release()
             }
             val freeOes = acquireOesSlot(l.mediaId, seq) ?: return
-            val slot = VideoDecoderSlot(l.mediaId, l.fileName, resolvedKey, freeOes, preferGpu)
+            val slot = VideoDecoderSlot(
+                mediaId = l.mediaId,
+                fileName = l.fileName,
+                sourceKey = resolvedKey,
+                oesSlot = freeOes,
+                useHardwareGpu = preferGpu,
+                isPrewarm = false,
+                allowBoostHints = allowBoostHints,
+                preferProxy = l.isProxy
+            )
             freeOes.ownerSlot = slot
             videoSlots[l.mediaId] = slot
             slot.start(l.timeMs, l.isPlaying, l.reversed)
@@ -2968,7 +3062,7 @@ class NativeGpuPreviewView(
     }
 
     private fun acquireOesSlot(mediaId: String, seq: Long): OesSlot? {
-        val unused = oesPool.firstOrNull { it.boundMediaId == null && !it.inUseByDecoder }
+        val unused = oesPool.firstOrNull { it.boundMediaId == null && !it.inUseByDecoder && it.ownerSlot == null }
         if (unused != null) {
             unused.boundMediaId = mediaId
             unused.inUseByDecoder = true
@@ -2995,10 +3089,8 @@ class NativeGpuPreviewView(
             val oldId = oldestActive.boundMediaId
             if (oldId != null) {
                 videoSlots.remove(oldId)?.release()
-            } else {
-                oldestActive.inUseByDecoder = false
             }
-            val cleanFree = oesPool.firstOrNull { it.boundMediaId == null && !it.inUseByDecoder }
+            val cleanFree = oesPool.firstOrNull { it.boundMediaId == null && !it.inUseByDecoder && it.ownerSlot == null }
             if (cleanFree != null) {
                 cleanFree.boundMediaId = mediaId
                 cleanFree.inUseByDecoder = true
@@ -3006,6 +3098,19 @@ class NativeGpuPreviewView(
                 cleanFree.framePendingUpdate.set(false)
                 cleanFree.lastUsedSeq = seq
                 return cleanFree
+            }
+        }
+        // If an evicted slot's dying MediaCodec is still detaching, allocate an emergency clean SurfaceTexture
+        // so the new video decoder never configures onto a still-connected Surface.
+        if (oesPool.size < oesPoolSize + 4) {
+            val emergency = createOesSlotOnGlThread()
+            if (emergency != null) {
+                emergency.boundMediaId = mediaId
+                emergency.inUseByDecoder = true
+                emergency.hasFrame = false
+                emergency.framePendingUpdate.set(false)
+                emergency.lastUsedSeq = seq
+                return emergency
             }
         }
         return null
@@ -3272,6 +3377,7 @@ class NativeGpuPreviewView(
     private val sceneSyncRunnable = Runnable {
         if (!engineEnabled) return@Runnable
         currentScene?.let { syncDecoderPool(it) }
+        sceneContentDirty.set(true)
         if (surfaceReady) {
             if (currentScene?.isPlaying == true && (glChoreographer != null || mainChoreographer != null) && lastFrameEndNs > 0L) {
                 requestRenderOnGlThread()

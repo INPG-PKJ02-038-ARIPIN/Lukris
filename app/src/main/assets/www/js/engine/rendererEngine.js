@@ -469,7 +469,8 @@ export class RendererEngine {
     };
     this.previewQuality = 'good';
     this.isPlaybackActive = false;
-    this.vectorRasterScale = 1;
+    this.vectorRasterScale = 0.72;
+    this._charMeasureCache = new Map();
     this.skipHeavyCpuEffectsOnPreview = false;
     this.offloadBackground = false;
     this.fullNativeOffload = false;
@@ -589,6 +590,7 @@ export class RendererEngine {
       }
       this.previewImageCache.clear();
       this.rasterCache.clear();
+      this._charMeasureCache?.clear();
       return;
     }
 
@@ -5422,18 +5424,8 @@ export class RendererEngine {
     );
     if (needsSplitPasses) return null;
 
-    const lines = this._formatRichTextLines(baseTp);
-    const unitLayout = this._extractTextUnitLayout(lines);
-    if (unitLayout.charCount === 0) return null;
-    const charAnim = KeyframeEngine.getTextCharAnimationState(layer, frame, unitLayout, project?.fps || 30);
-    if (!charAnim?.active || !charAnim?.isAnimating) return null;
-
     const fontSize = resolvedTp.fontSize || 64;
     const fontSpec = this._buildCanvasFontString(resolvedTp);
-    const mCtx = this._getGlyphMeasureCtx();
-    mCtx.save();
-    mCtx.font = fontSpec;
-    mCtx.textBaseline = 'middle';
     const lineHeight = fontSize * (Number(resolvedTp.lineHeight) || 1.18);
     const letterSpacing = Number(resolvedTp.letterSpacing) || 0;
     const wordSpacing = Number(resolvedTp.wordSpacing) || 0;
@@ -5449,15 +5441,43 @@ export class RendererEngine {
     const padRight = mRight;
     const padTop = mTop;
     const padBottom = mBottom;
-    const maxLineW = lines.reduce((acc, ln) => Math.max(acc, this._measureLineWithSpacing(mCtx, ln, letterSpacing, wordSpacing)), 20);
-    const curvePadH = Math.abs(curveDeg) > 1 ? Math.round(maxLineW * Math.min(0.45, Math.abs(curveDeg) / 220)) : 0;
-    let w = Math.max(2, Math.ceil(layer.width || 300), Math.ceil(maxLineW + strokeExtra + padLeft + padRight + 12));
-    let h = Math.max(2, Math.ceil(layer.height || 200), Math.ceil(lines.length * lineHeight + strokeExtra + padTop + padBottom + curvePadH + Math.abs(baselineShift) * 2));
-    const glyphMetrics = mCtx.measureText(lines[0] || 'Ag');
-    const mAsc = Number.isFinite(glyphMetrics.actualBoundingBoxAscent) ? glyphMetrics.actualBoundingBoxAscent : fontSize * 0.36;
-    const mDesc = Number.isFinite(glyphMetrics.actualBoundingBoxDescent) ? glyphMetrics.actualBoundingBoxDescent : fontSize * 0.36;
-    const visualMidOffset = (mAsc - mDesc) * 0.5;
-    mCtx.restore();
+
+    const measureSig = `${baseTp.text || ''}|${baseTp.textCase || ''}|${baseTp._rev || 0}|${fontSpec}|${lineHeight}|${letterSpacing}|${wordSpacing}|${baselineShift}|${curveDeg}|${mTop},${mRight},${mBottom},${mLeft}|${strokeExtra}|${layer.width || 0}|${layer.height || 0}`;
+    if (!this._charMeasureCache) this._charMeasureCache = new Map();
+    let mCached = this._charMeasureCache.get(layer.id);
+    if (!mCached || mCached.sig !== measureSig) {
+      const lines = this._formatRichTextLines(baseTp);
+      const unitLayout = this._extractTextUnitLayout(lines);
+      let w = 2;
+      let h = 2;
+      let visualMidOffset = 0;
+      if (unitLayout.charCount > 0) {
+        const mCtx = this._getGlyphMeasureCtx();
+        mCtx.save();
+        mCtx.font = fontSpec;
+        mCtx.textBaseline = 'middle';
+        const maxLineW = lines.reduce((acc, ln) => Math.max(acc, this._measureLineWithSpacing(mCtx, ln, letterSpacing, wordSpacing)), 20);
+        const curvePadH = Math.abs(curveDeg) > 1 ? Math.round(maxLineW * Math.min(0.45, Math.abs(curveDeg) / 220)) : 0;
+        w = Math.max(2, Math.ceil(layer.width || 300), Math.ceil(maxLineW + strokeExtra + padLeft + padRight + 12));
+        h = Math.max(2, Math.ceil(layer.height || 200), Math.ceil(lines.length * lineHeight + strokeExtra + padTop + padBottom + curvePadH + Math.abs(baselineShift) * 2));
+        const glyphMetrics = mCtx.measureText(lines[0] || 'Ag');
+        const mAsc = Number.isFinite(glyphMetrics.actualBoundingBoxAscent) ? glyphMetrics.actualBoundingBoxAscent : fontSize * 0.36;
+        const mDesc = Number.isFinite(glyphMetrics.actualBoundingBoxDescent) ? glyphMetrics.actualBoundingBoxDescent : fontSize * 0.36;
+        visualMidOffset = (mAsc - mDesc) * 0.5;
+        mCtx.restore();
+      }
+      if (this._charMeasureCache.size >= 48) {
+        const oldest = this._charMeasureCache.keys().next().value;
+        if (oldest !== undefined) this._charMeasureCache.delete(oldest);
+      }
+      mCached = { sig: measureSig, lines, unitLayout, w, h, visualMidOffset };
+      this._charMeasureCache.set(layer.id, mCached);
+    }
+
+    const { lines, unitLayout, w, h, visualMidOffset } = mCached;
+    if (unitLayout.charCount === 0) return null;
+    const charAnim = KeyframeEngine.getTextCharAnimationState(layer, frame, unitLayout, project?.fps || 30);
+    if (!charAnim?.active || !charAnim?.isAnimating) return null;
 
     const startY = -((lines.length - 1) * lineHeight) / 2 + visualMidOffset - baselineShift;
     const xOffset = (resolvedTp.align === 'left' || resolvedTp.align === 'justify')

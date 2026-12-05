@@ -3044,7 +3044,10 @@ class MotionFlowApp {
         return;
       }
       const nativeFull = Boolean(this.isNativeGpuPreviewActive && this._nativeFullOffload);
-      const maxRenderFps = (this.isNativeGpuPreviewActive || playQuality !== 'low') ? projectFps : 24;
+      const curQuality = this.renderer?.previewQuality || playQuality || 'good';
+      const maxRenderFps = curQuality === 'low'
+        ? (this.isNativeGpuPreviewActive ? 30 : 24)
+        : projectFps;
       const renderIntervalMs = 1000 / Math.min(projectFps, maxRenderFps);
       const elapsed = now - this.lastTickMs;
       // 2.5ms VSync phase tolerance eliminates 60Hz RAF jitter (32.9ms -> 50ms skip)
@@ -3120,7 +3123,8 @@ class MotionFlowApp {
             ticking = false;
             return;
           }
-          if (!nativeFull || (now - lastHudUpdateMs) >= 28) {
+          const hudIntervalMs = curQuality === 'low' ? 80 : 50;
+          if ((now - lastHudUpdateMs) >= hudIntervalMs) {
             lastHudUpdateMs = now;
             this.timelineView.updatePlayhead(this.currentFrame, { autoScroll: true });
             this.updateTransportLabels(loopMaxF);

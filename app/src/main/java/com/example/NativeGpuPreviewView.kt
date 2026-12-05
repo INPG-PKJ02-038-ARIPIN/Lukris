@@ -1183,8 +1183,8 @@ class NativeGpuPreviewView(
         }
     }
 
-    private fun deviceRamMbAndLowMem(): Pair<Long, Boolean> {
-        return try {
+    private val cachedDeviceRamInfo: Pair<Long, Boolean> by lazy {
+        try {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             if (am != null) {
                 val mi = ActivityManager.MemoryInfo()
@@ -1195,6 +1195,8 @@ class NativeGpuPreviewView(
             4096L to false
         }
     }
+
+    private fun deviceRamMbAndLowMem(): Pair<Long, Boolean> = cachedDeviceRamInfo
 
     private fun imageMaxSideForQuality(): Int {
         val (ramMb, lowRam) = deviceRamMbAndLowMem()
@@ -1436,9 +1438,14 @@ class NativeGpuPreviewView(
         }
         entry.latestRequestedToken = token
         val decodeAndStage = {
-            try {
+            if (entry.latestRequestedToken != token) {
+                // Newer frame already queued; skip Base64 & Bitmap decode completely
+            } else try {
                 val b64 = dataUrlOrBase64.substringAfter("base64,", dataUrlOrBase64)
                 val bytes = Base64.decode(b64, Base64.DEFAULT)
+                if (entry.latestRequestedToken != token) {
+                    // Superseded while decoding Base64
+                } else {
                 val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                 if (decoded != null) {
                     val maxSide = maxUploadBitmapSideForQuality()
@@ -1479,6 +1486,7 @@ class NativeGpuPreviewView(
                         }
                     }
                 }
+                }
             } catch (_: Exception) {
                 synchronized(entry) {
                     if (entry.latestRequestedToken == token && entry.texId == 0 && entry.pendingBmp == null) {
@@ -1487,10 +1495,11 @@ class NativeGpuPreviewView(
                 }
             }
         }
-        if (dataUrlOrBase64.length <= 65536) {
-            decodeAndStage()
-        } else {
+        val shouldDecodeAsync = (currentScene?.isPlaying == true) || entry.texId != 0 || dataUrlOrBase64.length > 65536
+        if (shouldDecodeAsync) {
             imageLoaderExecutor.execute { decodeAndStage() }
+        } else {
+            decodeAndStage()
         }
     }
 

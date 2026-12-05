@@ -88,6 +88,36 @@ const LAYER_TRANSFORM_PROPS = [
 
 const TEXT_CHAR_PROPS = ['x', 'y', 'scaleX', 'scaleY', 'rotation', 'rotX', 'rotY', 'opacity'];
 
+const CUSTOM_EASE_PREFIX = 'lukrisBez_';
+
+function getGsapEaseRegistry() {
+  try {
+    const reg = gsap.parseEase();
+    return (reg && typeof reg === 'object') ? reg : null;
+  } catch {
+    return null;
+  }
+}
+
+function unregisterGsapCustomEase(easeName) {
+  if (!easeName || typeof easeName !== 'string' || !easeName.startsWith(CUSTOM_EASE_PREFIX)) return;
+  _easeFnCache.delete(easeName);
+  const reg = getGsapEaseRegistry();
+  if (reg && Object.prototype.hasOwnProperty.call(reg, easeName)) {
+    try { delete reg[easeName]; } catch {}
+  }
+}
+
+function countGsapRegistryCustomEases() {
+  const reg = getGsapEaseRegistry();
+  if (!reg) return 0;
+  let count = 0;
+  for (const k of Object.keys(reg)) {
+    if (k.startsWith(CUSTOM_EASE_PREFIX)) count++;
+  }
+  return count;
+}
+
 function getOrCreateBezierEase(bezier) {
   const safe = Array.isArray(bezier) && bezier.length >= 4 ? bezier : [0.42, 0, 0.58, 1];
   const x1 = clamp(Number.isFinite(Number(safe[0])) ? Number(safe[0]) : 0.42, 0, 1);
@@ -98,16 +128,20 @@ function getOrCreateBezierEase(bezier) {
   const cachedName = getLruCache(_customEaseCache, key);
   if (cachedName) return cachedName;
 
-  const easeName = `lukrisBez_${++_bezierEaseSeq}`;
+  const easeName = `${CUSTOM_EASE_PREFIX}${++_bezierEaseSeq}`;
   try {
     const path = `M0,0 C${x1.toFixed(4)},${y1.toFixed(4)} ${x2.toFixed(4)},${y2.toFixed(4)} 1,1`;
     const created = CustomEase.create(easeName, path);
-    if (!created) return 'power2.inOut';
+    if (typeof created !== 'function') {
+      unregisterGsapCustomEase(easeName);
+      return 'power2.inOut';
+    }
     setLruCache(_customEaseCache, key, easeName, MAX_CUSTOM_EASE_CACHE, (_oldKey, oldEaseName) => {
-      if (oldEaseName) _easeFnCache.delete(oldEaseName);
+      unregisterGsapCustomEase(oldEaseName);
     });
     return easeName;
   } catch {
+    unregisterGsapCustomEase(easeName);
     return 'power2.inOut';
   }
 }
@@ -954,6 +988,7 @@ export const GsapMotionEngine = {
       charTl: _charTlCache.size,
       customEase: _customEaseCache.size,
       easeFn: _easeFnCache.size,
+      gsapRegistryCustomEase: countGsapRegistryCustomEases(),
       limits: {
         layerTl: MAX_TIMELINE_CACHE,
         charTl: MAX_CHAR_TIMELINE_CACHE,
@@ -966,5 +1001,10 @@ export const GsapMotionEngine = {
   clearCaches() {
     _layerTlCache.clear();
     _charTlCache.clear();
+    for (const easeName of _customEaseCache.values()) {
+      unregisterGsapCustomEase(easeName);
+    }
+    _customEaseCache.clear();
+    _easeFnCache.clear();
   }
 };

@@ -1009,8 +1009,25 @@ class NativeGpuPreviewView(
         }
     }
     private val loadingImages = ConcurrentHashMap.newKeySet<String>()
-    private val imageLoaderExecutor: ExecutorService = Executors.newFixedThreadPool(max(2, min(4, Runtime.getRuntime().availableProcessors() / 2)))
+    private val isReleased = AtomicBoolean(false)
+    private val imageDecodeQueue = TextureDecodeQueue(
+        workerCount = max(2, min(4, Runtime.getRuntime().availableProcessors() / 2)),
+        maxPendingKeys = TextureDecodeQueue.DEFAULT_MAX_PENDING_KEYS
+    )
     private var slotSeqCounter = 0L
+
+    private fun safeRecycleBitmap(bmp: Bitmap?) {
+        if (bmp != null && !bmp.isRecycled) {
+            try {
+                bmp.recycle()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    internal fun getDecodeQueueStats(): TextureDecodeQueue.Stats = imageDecodeQueue.getStats()
+
+    internal fun awaitDecodeQueueIdle(timeoutMs: Long = 5000L): Boolean = imageDecodeQueue.awaitIdle(timeoutMs)
 
     // Offscreen FBO targets for stacked VFX & adjustment layers
     private var fxFboA = 0
@@ -1434,88 +1451,131 @@ class NativeGpuPreviewView(
     fun getTextureEpoch(): Int = textureEpoch
 
     fun uploadTexture(texKey: String, token: String, dataUrlOrBase64: String) {
-        if (texKey.isBlank() || dataUrlOrBase64.isBlank()) return
+        if (isReleased.get() || texKey.isBlank() || dataUrlOrBase64.isBlank()) return
         val entry = uploadedTextures.computeIfAbsent(texKey) { UploadedTexEntry(token) }
-        if (entry.token == token && entry.latestRequestedToken == token && (entry.texId != 0 || entry.pendingBmp != null)) {
-            return
+        val shouldSkip: Boolean
+        val hasExistingTex: Boolean
+        synchronized(entry) {
+            if (isReleased.get()) return
+            shouldSkip = entry.token == token &&
+                entry.latestRequestedToken == token &&
+                (entry.texId != 0 || entry.pendingBmp != null)
+            if (!shouldSkip) {
+                entry.latestRequestedToken = token
+            }
+            hasExistingTex = entry.texId != 0
         }
-        entry.latestRequestedToken = token
-        val decodeAndStage = {
-            if (entry.latestRequestedToken != token) {
-                // Newer frame already queued; skip Base64 & Bitmap decode completely
-            } else try {
-                val b64 = dataUrlOrBase64.substringAfter("base64,", dataUrlOrBase64)
-                val bytes = Base64.decode(b64, Base64.DEFAULT)
-                if (entry.latestRequestedToken != token) {
-                    // Superseded while decoding Base64
-                } else {
-                val maxSide = maxUploadBitmapSideForQuality()
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                var sample = 1
-                while (bounds.outWidth / sample > maxSide * 2 || bounds.outHeight / sample > maxSide * 2) {
-                    sample *= 2
-                }
-                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-                val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-                if (decoded != null) {
-                    val bmp = if (decoded.width > maxSide || decoded.height > maxSide) {
-                        val s = min(maxSide.toFloat() / decoded.width, maxSide.toFloat() / decoded.height)
-                        val nw = max(2, (decoded.width * s).roundToInt())
-                        val nh = max(2, (decoded.height * s).roundToInt())
-                        Bitmap.createScaledBitmap(decoded, nw, nh, true).also {
-                            if (it !== decoded) decoded.recycle()
-                        }
-                    } else decoded
-                    var staged = false
-                    synchronized(entry) {
-                        if (entry.latestRequestedToken != token) {
-                            if (!bmp.isRecycled) {
-                                try { bmp.recycle() } catch (_: Exception) {}
-                            }
-                        } else {
-                            val prevPending = entry.pendingBmp
-                            entry.token = token
-                            entry.pendingBmp = bmp
-                            entry.dirty = true
-                            staged = true
-                            if (prevPending != null && prevPending !== bmp && !prevPending.isRecycled) {
-                                try { prevPending.recycle() } catch (_: Exception) {}
-                            }
-                        }
-                    }
-                    if (staged) {
-                        lastRenderedSceneJson = null
-                        sceneContentDirty.set(true)
-                        requestRenderOnGlThread()
-                    }
-                } else {
-                    synchronized(entry) {
-                        if (entry.latestRequestedToken == token && entry.texId == 0 && entry.pendingBmp == null) {
-                            entry.token = ""
-                        }
-                    }
-                }
-                }
-            } catch (_: Exception) {
-                synchronized(entry) {
-                    if (entry.latestRequestedToken == token && entry.texId == 0 && entry.pendingBmp == null) {
-                        entry.token = ""
-                    }
+        if (shouldSkip) return
+
+        val resetTokenIfUnchanged = {
+            synchronized(entry) {
+                if (entry.latestRequestedToken == token && entry.texId == 0 && entry.pendingBmp == null) {
+                    entry.token = ""
+                    entry.latestRequestedToken = ""
                 }
             }
         }
-        val shouldDecodeAsync = (currentScene?.isPlaying == true) || entry.texId != 0 || dataUrlOrBase64.length > 65536
+
+        val decodeAndStage = {
+            if (isReleased.get() || entry.latestRequestedToken != token) {
+                // Newer frame already queued or view released; skip Base64 & Bitmap decode completely
+            } else {
+                var decoded: Bitmap? = null
+                var scaled: Bitmap? = null
+                var staged = false
+                try {
+                    val b64 = dataUrlOrBase64.substringAfter("base64,", dataUrlOrBase64)
+                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                    if (!isReleased.get() && entry.latestRequestedToken == token) {
+                        val maxSide = maxUploadBitmapSideForQuality()
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                        var sample = 1
+                        while (bounds.outWidth / sample > maxSide * 2 || bounds.outHeight / sample > maxSide * 2) {
+                            sample *= 2
+                        }
+                        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                        decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+                        val rawBmp = decoded
+                        if (rawBmp != null) {
+                            if (isReleased.get() || entry.latestRequestedToken != token) {
+                                safeRecycleBitmap(rawBmp)
+                                decoded = null
+                            } else {
+                                scaled = if (rawBmp.width > maxSide || rawBmp.height > maxSide) {
+                                    val s = min(maxSide.toFloat() / rawBmp.width, maxSide.toFloat() / rawBmp.height)
+                                    val nw = max(2, (rawBmp.width * s).roundToInt())
+                                    val nh = max(2, (rawBmp.height * s).roundToInt())
+                                    Bitmap.createScaledBitmap(rawBmp, nw, nh, true).also { outBmp ->
+                                        if (outBmp !== rawBmp) {
+                                            safeRecycleBitmap(rawBmp)
+                                        }
+                                        decoded = null
+                                    }
+                                } else {
+                                    decoded = null
+                                    rawBmp
+                                }
+                                val finalBmp = scaled!!
+                                var prevToRecycle: Bitmap? = null
+                                synchronized(entry) {
+                                    if (isReleased.get() || entry.latestRequestedToken != token) {
+                                        safeRecycleBitmap(finalBmp)
+                                    } else {
+                                        val prevPending = entry.pendingBmp
+                                        entry.token = token
+                                        entry.pendingBmp = finalBmp
+                                        entry.dirty = true
+                                        staged = true
+                                        if (prevPending != null && prevPending !== finalBmp) {
+                                            prevToRecycle = prevPending
+                                        }
+                                    }
+                                }
+                                // Ownership transferred to entry (or already recycled above)
+                                scaled = null
+                                safeRecycleBitmap(prevToRecycle)
+                                if (staged) {
+                                    lastRenderedSceneJson = null
+                                    sceneContentDirty.set(true)
+                                    requestRenderOnGlThread()
+                                }
+                            }
+                        } else {
+                            resetTokenIfUnchanged()
+                        }
+                    }
+                } catch (_: Exception) {
+                    resetTokenIfUnchanged()
+                } catch (_: OutOfMemoryError) {
+                    resetTokenIfUnchanged()
+                } finally {
+                    if (scaled != null && scaled !== decoded) {
+                        safeRecycleBitmap(scaled)
+                    }
+                    safeRecycleBitmap(decoded)
+                }
+            }
+        }
+        val shouldDecodeAsync = (currentScene?.isPlaying == true) || hasExistingTex || dataUrlOrBase64.length > 65536
         if (shouldDecodeAsync) {
-            imageLoaderExecutor.execute { decodeAndStage() }
+            imageDecodeQueue.submit(
+                key = "tex:$texKey",
+                work = decodeAndStage,
+                onCancel = resetTokenIfUnchanged
+            )
         } else {
+            // Cancel any older pending async job for this same key so it cannot lag behind sync decode.
+            imageDecodeQueue.cancel("tex:$texKey")
             decodeAndStage()
         }
     }
 
     fun hasTexture(texKey: String, token: String): Boolean {
         val entry = uploadedTextures[texKey] ?: return false
-        return entry.token == token && entry.latestRequestedToken == token && (entry.texId != 0 || entry.pendingBmp != null)
+        return synchronized(entry) {
+            entry.token == token && entry.latestRequestedToken == token && (entry.texId != 0 || entry.pendingBmp != null)
+        }
     }
 
     fun setAiProcessor(processor: NativeAiProcessor?) {
@@ -1523,42 +1583,68 @@ class NativeGpuPreviewView(
     }
 
     fun uploadLutAtlas(lutKey: String, size: Int, dataUrlOrBase64: String) {
-        if (lutKey.isBlank() || dataUrlOrBase64.isBlank()) return
+        if (isReleased.get() || lutKey.isBlank() || dataUrlOrBase64.isBlank()) return
         val lutSize = size.coerceIn(4, 64)
-        imageLoaderExecutor.execute {
-            try {
-                val b64 = dataUrlOrBase64.substringAfter("base64,", dataUrlOrBase64)
-                val bytes = Base64.decode(b64, Base64.DEFAULT)
-                val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@execute
-                val entry = lutTextures.computeIfAbsent(lutKey) { LutTexEntry(lutSize) }
-                synchronized(entry) {
-                    val prev = entry.pendingBmp
-                    entry.size = lutSize
-                    entry.pendingBmp = decoded
-                    entry.dirty = true
-                    if (prev != null && prev !== decoded && !prev.isRecycled) {
-                        try { prev.recycle() } catch (_: Exception) {}
+        imageDecodeQueue.submit(
+            key = "lut:$lutKey",
+            work = {
+                if (isReleased.get()) return@submit
+                var decoded: Bitmap? = null
+                try {
+                    val b64 = dataUrlOrBase64.substringAfter("base64,", dataUrlOrBase64)
+                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                    if (isReleased.get()) return@submit
+                    decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@submit
+                    val bmp = decoded
+                    val entry = lutTextures.computeIfAbsent(lutKey) { LutTexEntry(lutSize) }
+                    var prevToRecycle: Bitmap? = null
+                    var staged = false
+                    synchronized(entry) {
+                        if (isReleased.get()) {
+                            safeRecycleBitmap(bmp)
+                        } else {
+                            val prev = entry.pendingBmp
+                            entry.size = lutSize
+                            entry.pendingBmp = bmp
+                            entry.dirty = true
+                            staged = true
+                            if (prev != null && prev !== bmp) {
+                                prevToRecycle = prev
+                            }
+                        }
                     }
+                    decoded = null
+                    safeRecycleBitmap(prevToRecycle)
+                    if (staged) {
+                        lastRenderedSceneJson = null
+                        sceneContentDirty.set(true)
+                        requestRenderOnGlThread()
+                    }
+                } catch (_: Exception) {
+                } catch (_: OutOfMemoryError) {
+                } finally {
+                    safeRecycleBitmap(decoded)
                 }
-                lastRenderedSceneJson = null
-                sceneContentDirty.set(true)
-                requestRenderOnGlThread()
-            } catch (_: Exception) {}
-        }
+            }
+        )
     }
 
     fun hasLutAtlas(lutKey: String): Boolean {
         val entry = lutTextures[lutKey] ?: return false
-        return entry.texId != 0 || entry.pendingBmp != null
+        return synchronized(entry) {
+            entry.texId != 0 || entry.pendingBmp != null
+        }
     }
 
     fun pruneTextures(activeKeys: Set<String>) {
         for (key in uploadedTextures.keys.toList()) {
             if (!activeKeys.contains(key)) {
+                imageDecodeQueue.cancel("tex:$key")
                 val removed = uploadedTextures.remove(key) ?: continue
                 var pb: Bitmap? = null
                 synchronized(removed) {
                     removed.latestRequestedToken = ""
+                    removed.token = ""
                     if (removed.texId != 0) {
                         pendingDeleteTexIds.offer(removed.texId)
                         removed.texId = 0
@@ -1567,9 +1653,7 @@ class NativeGpuPreviewView(
                     removed.pendingBmp = null
                     removed.dirty = false
                 }
-                if (pb != null && !pb!!.isRecycled) {
-                    try { pb!!.recycle() } catch (_: Exception) {}
-                }
+                safeRecycleBitmap(pb)
             }
         }
     }
@@ -1587,6 +1671,7 @@ class NativeGpuPreviewView(
     fun captureSnapshotBase64(maxW: Int, maxH: Int): String {
         if (!engineEnabled || !surfaceReady || width <= 0 || height <= 0) return ""
         val bmp = captureBitmapSync() ?: return ""
+        var scaled: Bitmap? = null
         return try {
             val scale = min(
                 max(24, maxW).toFloat() / max(1, bmp.width),
@@ -1594,19 +1679,23 @@ class NativeGpuPreviewView(
             )
             val tw = max(24, (bmp.width * scale).roundToInt())
             val th = max(24, (bmp.height * scale).roundToInt())
-            val scaled = if (tw < bmp.width || th < bmp.height) {
+            scaled = if (tw < bmp.width || th < bmp.height) {
                 Bitmap.createScaledBitmap(bmp, tw, th, true)
             } else {
                 bmp
             }
             val out = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, 76, out)
-            if (scaled !== bmp) scaled.recycle()
-            bmp.recycle()
             "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
         } catch (_: Exception) {
-            try { if (!bmp.isRecycled) bmp.recycle() } catch (_: Exception) {}
             ""
+        } catch (_: OutOfMemoryError) {
+            ""
+        } finally {
+            if (scaled != null && scaled !== bmp) {
+                safeRecycleBitmap(scaled)
+            }
+            safeRecycleBitmap(bmp)
         }
     }
 
@@ -2334,19 +2423,33 @@ class NativeGpuPreviewView(
     }
 
     fun release() {
+        isReleased.set(true)
         engineEnabled = false
+        try { imageDecodeQueue.shutdownNow() } catch (_: Exception) {}
         pauseAndReleaseDecoders()
         stopGlThread()
-        try { imageLoaderExecutor.shutdownNow() } catch (_: Exception) {}
         try { imageCache.evictAll() } catch (_: Exception) {}
+        loadingImages.clear()
         for (entry in uploadedTextures.values) {
-            entry.pendingBmp?.let { if (!it.isRecycled) try { it.recycle() } catch (_: Exception) {} }
-            entry.pendingBmp = null
+            var pb: Bitmap? = null
+            synchronized(entry) {
+                entry.latestRequestedToken = ""
+                entry.token = ""
+                entry.dirty = false
+                pb = entry.pendingBmp
+                entry.pendingBmp = null
+            }
+            safeRecycleBitmap(pb)
         }
         uploadedTextures.clear()
         for (entry in lutTextures.values) {
-            entry.pendingBmp?.let { if (!it.isRecycled) try { it.recycle() } catch (_: Exception) {} }
-            entry.pendingBmp = null
+            var pb: Bitmap? = null
+            synchronized(entry) {
+                entry.dirty = false
+                pb = entry.pendingBmp
+                entry.pendingBmp = null
+            }
+            safeRecycleBitmap(pb)
         }
         lutTextures.clear()
         aiMaskTextures.clear()
@@ -2921,48 +3024,84 @@ class NativeGpuPreviewView(
             return
         }
         if (hasCached && entry == null) return
+        if (isReleased.get()) return
         if (!loadingImages.add(mediaId)) return
-        imageLoaderExecutor.execute {
-            try {
-                MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId)?.use { handle ->
-                    imageSourceKeys[mediaId] = handle.key
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    handle.decodeBitmap(bounds)
-                    val maxSide = imageMaxSideForQuality()
-                    var sample = 1
-                    while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
-                        sample *= 2
-                    }
-                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                    val raw = handle.decodeBitmap(opts)
-                    if (raw != null) {
-                        val rot = handle.readExifRotation()
-                        val finalBmp = if (rot != 0f) {
-                            val m = Matrix().apply { postRotate(rot) }
-                            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also {
-                                if (it !== raw) raw.recycle()
+        imageDecodeQueue.submit(
+            key = "img:$mediaId",
+            work = {
+                var raw: Bitmap? = null
+                var finalBmp: Bitmap? = null
+                try {
+                    if (isReleased.get()) return@submit
+                    MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId)?.use { handle ->
+                        if (isReleased.get()) return@use
+                        imageSourceKeys[mediaId] = handle.key
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        handle.decodeBitmap(bounds)
+                        val maxSide = imageMaxSideForQuality()
+                        var sample = 1
+                        while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
+                            sample *= 2
+                        }
+                        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                        raw = handle.decodeBitmap(opts)
+                        val decodedRaw = raw
+                        if (decodedRaw != null) {
+                            if (isReleased.get()) {
+                                safeRecycleBitmap(decodedRaw)
+                                raw = null
+                                return@use
                             }
-                        } else raw
+                            val rot = handle.readExifRotation()
+                            finalBmp = if (rot != 0f) {
+                                val m = Matrix().apply { postRotate(rot) }
+                                Bitmap.createBitmap(decodedRaw, 0, 0, decodedRaw.width, decodedRaw.height, m, true).also { rotated ->
+                                    if (rotated !== decodedRaw) {
+                                        safeRecycleBitmap(decodedRaw)
+                                    }
+                                    raw = null
+                                }
+                            } else {
+                                raw = null
+                                decodedRaw
+                            }
+                            val readyBmp = finalBmp!!
+                            if (isReleased.get()) {
+                                safeRecycleBitmap(readyBmp)
+                                finalBmp = null
+                                return@use
+                            }
+                            imageTextures.remove(mediaId)?.let { entryTex ->
+                                if (entryTex.texId != 0) pendingDeleteTexIds.offer(entryTex.texId)
+                            }
+                            imageCache.put(mediaId, readyBmp)
+                            // Ownership transferred to imageCache
+                            finalBmp = null
+                            lastRenderedSceneJson = null
+                            sceneContentDirty.set(true)
+                            requestRenderOnGlThread()
+                        }
+                    } ?: run {
+                        imageSourceKeys.remove(mediaId)
+                        imageCache.remove(mediaId)
                         imageTextures.remove(mediaId)?.let { entryTex ->
                             if (entryTex.texId != 0) pendingDeleteTexIds.offer(entryTex.texId)
                         }
-                        imageCache.put(mediaId, finalBmp)
-                        lastRenderedSceneJson = null
-                        sceneContentDirty.set(true)
-                        requestRenderOnGlThread()
                     }
-                } ?: run {
-                    imageSourceKeys.remove(mediaId)
-                    imageCache.remove(mediaId)
-                    imageTextures.remove(mediaId)?.let { entryTex ->
-                        if (entryTex.texId != 0) pendingDeleteTexIds.offer(entryTex.texId)
+                } catch (_: Exception) {
+                } catch (_: OutOfMemoryError) {
+                } finally {
+                    if (finalBmp != null && finalBmp !== raw) {
+                        safeRecycleBitmap(finalBmp)
                     }
+                    safeRecycleBitmap(raw)
+                    loadingImages.remove(mediaId)
                 }
-            } catch (_: Exception) {
-            } finally {
+            },
+            onCancel = {
                 loadingImages.remove(mediaId)
             }
-        }
+        )
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
@@ -4741,20 +4880,23 @@ class NativeGpuPreviewView(
                 entry.dirty = false
             }
             if (bmpToUpload != null && !bmpToUpload.isRecycled) {
-                if (entry.texId == 0) {
-                    GLES20.glGenTextures(1, tempIntArr, 0)
-                    entry.texId = tempIntArr[0]
+                try {
+                    if (entry.texId == 0) {
+                        GLES20.glGenTextures(1, tempIntArr, 0)
+                        entry.texId = tempIntArr[0]
+                    }
+                    if (entry.texId != 0) {
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, entry.texId)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmpToUpload, 0)
+                        entry.byteCount = bmpToUpload.byteCount
+                    }
+                } finally {
+                    safeRecycleBitmap(bmpToUpload)
                 }
-                if (entry.texId != 0) {
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, entry.texId)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmpToUpload, 0)
-                    entry.byteCount = bmpToUpload.byteCount
-                }
-                try { bmpToUpload.recycle() } catch (_: Exception) {}
             }
         }
         return if (entry.texId != 0) entry.texId else null
@@ -4771,20 +4913,23 @@ class NativeGpuPreviewView(
                 entry.dirty = false
             }
             if (bmpToUpload != null && !bmpToUpload.isRecycled) {
-                if (entry.texId == 0) {
-                    GLES20.glGenTextures(1, tempIntArr, 0)
-                    entry.texId = tempIntArr[0]
+                try {
+                    if (entry.texId == 0) {
+                        GLES20.glGenTextures(1, tempIntArr, 0)
+                        entry.texId = tempIntArr[0]
+                    }
+                    if (entry.texId != 0) {
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, entry.texId)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmpToUpload, 0)
+                        entry.byteCount = bmpToUpload.byteCount
+                    }
+                } finally {
+                    safeRecycleBitmap(bmpToUpload)
                 }
-                if (entry.texId != 0) {
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, entry.texId)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmpToUpload, 0)
-                    entry.byteCount = bmpToUpload.byteCount
-                }
-                try { bmpToUpload.recycle() } catch (_: Exception) {}
             }
         }
         return if (entry.texId != 0) (entry.texId to entry.size) else null

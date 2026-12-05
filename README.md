@@ -12,12 +12,12 @@ Arsitektur hibrida berbasis OpenGL ES, MediaCodec, OpenCV, Three.js, dan GSAP.
 
 <br/>
 
-![Android](https://img.shields.io/badge/Android-7.0%2B%20(API%2024--36)-161c28?style=flat-square&labelColor=0d111a)
-![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-161c28?style=flat-square&labelColor=0d111a)
-![OpenGL ES](https://img.shields.io/badge/GPU-OpenGL%20ES%20%2B%20MediaCodec-161c28?style=flat-square&labelColor=0d111a)
-![OpenCV](https://img.shields.io/badge/Vision-OpenCV%20Android-161c28?style=flat-square&labelColor=0d111a)
-![Three.js](https://img.shields.io/badge/3D-Three.js-161c28?style=flat-square&labelColor=0d111a)
-![Rust WASM](https://img.shields.io/badge/Core-Rust%20%2F%20WASM-161c28?style=flat-square&labelColor=0d111a)
+[![Platform](https://img.shields.io/badge/Platform-Android%207.0%2B%20%28API%2024--36%29-10b981?style=for-the-badge&labelColor=161c28)](#instalasi-dan-build)
+[![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=for-the-badge&labelColor=161c28)](#tech-stack)
+[![OpenGL ES](https://img.shields.io/badge/GPU-OpenGL%20ES%20%2B%20MediaCodec-e5c17d?style=for-the-badge&labelColor=161c28)](#arsitektur)
+[![OpenCV](https://img.shields.io/badge/Vision-OpenCV%20Android-5C3EE8?style=for-the-badge&labelColor=161c28)](#fitur)
+[![Three.js](https://img.shields.io/badge/3D%20World-Three.js-334155?style=for-the-badge&labelColor=161c28)](#fitur)
+[![Rust WASM](https://img.shields.io/badge/Core-Rust%20%2F%20WASM-DEA584?style=for-the-badge&labelColor=161c28)](#struktur-proyek)
 
 <br/>
 

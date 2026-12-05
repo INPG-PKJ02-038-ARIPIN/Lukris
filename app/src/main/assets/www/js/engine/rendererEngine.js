@@ -570,18 +570,21 @@ export class RendererEngine {
         this.maxPreviewImageSide = 1920;
         this.maxVideoDecoders = this.preferGpu ? 4 : 2;
         this.vectorRasterScale = 1;
+        this.proxyConcurrentThreshold = DEFAULT_PROXY_CONCURRENT_THRESHOLD;
         this.skipHeavyCpuEffectsOnPreview = false;
       } else if (previewQuality === 'low') {
         this.maxPreviewSide = 480;
         this.maxPreviewImageSide = 512;
         this.maxVideoDecoders = 2;
-        this.vectorRasterScale = 0.6;
+        this.vectorRasterScale = 0.48;
+        this.proxyConcurrentThreshold = 1;
         this.skipHeavyCpuEffectsOnPreview = true;
       } else {
         this.maxPreviewSide = this.preferGpu ? 854 : 720;
         this.maxPreviewImageSide = this.preferGpu ? 1024 : 960;
         this.maxVideoDecoders = this.preferGpu ? 3 : 2;
-        this.vectorRasterScale = 0.85;
+        this.vectorRasterScale = 0.72;
+        this.proxyConcurrentThreshold = 2;
         this.skipHeavyCpuEffectsOnPreview = false;
       }
       this.previewImageCache.clear();
@@ -638,7 +641,10 @@ export class RendererEngine {
     if (!canvas || typeof canvas.toDataURL !== 'function') return '';
     if (this._webpEncodeSupported !== false) {
       try {
-        const webp = canvas.toDataURL('image/webp', 0.9);
+        const webpQ = this._isDirectExportRender
+          ? 0.92
+          : (this.previewQuality === 'low' ? 0.62 : (this.previewQuality === 'good' ? 0.78 : 0.9));
+        const webp = canvas.toDataURL('image/webp', webpQ);
         if (typeof webp === 'string' && webp.startsWith('data:image/webp')) {
           this._webpEncodeSupported = true;
           return webp;
@@ -1154,6 +1160,7 @@ export class RendererEngine {
   buildNativeGpuScene(project, frame, mediaMap, isPlaying = false, isFlat2DPreview = false, allowPending = true, opts = {}) {
     const fullNative = Boolean(opts?.fullNative);
     const isDirectExport = Boolean(opts?.isDirectExport);
+    this._isDirectExportRender = isDirectExport;
     const uploadedTokens = opts?.uploadedTokens instanceof Map ? opts.uploadedTokens : null;
     const empty = { offloadBackground: false, fullNative: false, offloadedIds: new Set(), scenePayload: null, textureUploads: [], lutUploads: [] };
     if (!project || !Array.isArray(project.layers)) return empty;
@@ -1411,13 +1418,16 @@ export class RendererEngine {
           texW = Math.max(16, drawable.w || layer.width || 256);
           texH = Math.max(16, drawable.h || layer.height || 128);
           const isCharTextFallback = GsapMotionEngine.isUnitTextAnimation(layer);
+          const charFallbackMs = this.previewQuality === 'low'
+            ? 85
+            : (this.previewQuality === 'good' ? 48 : 24);
           this._encodeDrawableForNative(
             texKey,
             drawable.el,
             drawable.token ?? 1,
             uploadedTokens,
             textureUploads,
-            isCharTextFallback ? (isPlaying && !isDirectExport ? 28 : 0) : (isPlaying && !isDirectExport)
+            isCharTextFallback ? (isPlaying && !isDirectExport ? charFallbackMs : 0) : (isPlaying && !isDirectExport)
           );
         }
       } else if (layer.type === 'image') {
@@ -5591,7 +5601,7 @@ export class RendererEngine {
   getOrRasterizeVectorLayer(layer, frame = 0, isExport = false) {
     let w = Math.max(2, Math.ceil(layer.width || 300));
     let h = Math.max(2, Math.ceil(layer.height || 200));
-    const rasterScale = isExport ? 1 : Math.max(0.5, Math.min(1, Number(this.vectorRasterScale) || 1));
+    const rasterScale = isExport ? 1 : Math.max(0.4, Math.min(1, Number(this.vectorRasterScale) || 1));
     const ts = (layer.type === 'text' && layer.textProps)
       ? KeyframeEngine.resolveTextStyleAtFrame(layer, frame)
       : null;
@@ -5614,7 +5624,11 @@ export class RendererEngine {
     }
     const charAnimActive = Boolean(charAnim?.active && charAnim?.isAnimating);
     const charSubFrame = charAnimActive
-      ? (!isExport ? Math.round(frame) : (Math.round(frame * 2) / 2))
+      ? (isExport
+          ? (Math.round(frame * 2) / 2)
+          : (this.isPlaybackActive && this.previewQuality === 'low'
+              ? Math.round(frame / 2) * 2
+              : Math.round(frame)))
       : null;
     let charEaseSig = '';
     if (charAnimActive && layer.keyframes) {

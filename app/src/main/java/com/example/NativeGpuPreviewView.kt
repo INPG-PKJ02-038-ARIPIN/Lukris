@@ -1169,25 +1169,11 @@ class NativeGpuPreviewView(
 
     private fun renderScaleForQuality(): Float {
         val thermal = currentThermalStatusSafe()
-        if (preferGpu) {
-            if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) {
-                return when (previewQuality) {
-                    "original" -> 0.85f
-                    "low" -> 0.52f
-                    else -> 0.72f
-                }
-            }
-            if (thermal == PowerManager.THERMAL_STATUS_MODERATE) {
-                return when (previewQuality) {
-                    "original" -> 1.0f
-                    "low" -> 0.65f
-                    else -> 1.0f
-                }
-            }
+        if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) {
             return when (previewQuality) {
-                "original" -> 1.0f
-                "low" -> 0.68f
-                else -> 1.0f
+                "original" -> 0.85f
+                "low" -> 0.42f
+                else -> 0.64f
             }
         }
         return when (previewQuality) {
@@ -1214,8 +1200,8 @@ class NativeGpuPreviewView(
         val (ramMb, lowRam) = deviceRamMbAndLowMem()
         return when (previewQuality) {
             "original" -> if (!lowRam && ramMb >= 5500L) 2048 else 1600
-            "low" -> if (preferGpu) 720 else 512
-            else -> if (preferGpu) (if (!lowRam && ramMb >= 5500L) 1440 else 1280) else 960
+            "low" -> 512
+            else -> if (preferGpu) 1024 else 960
         }
     }
 
@@ -1223,8 +1209,8 @@ class NativeGpuPreviewView(
         val (ramMb, lowRam) = deviceRamMbAndLowMem()
         return when (previewQuality) {
             "original" -> if (!lowRam && ramMb >= 5500L) 2048 else 1600
-            "low" -> if (preferGpu) 840 else 640
-            else -> if (preferGpu) 1280 else 1024
+            "low" -> 560
+            else -> 1024
         }
     }
 
@@ -3021,7 +3007,7 @@ class NativeGpuPreviewView(
                 return
             }
             val activeCh = glChoreographer ?: mainChoreographer
-            if (currentScene?.isPlaying == true && previewQuality == "low" && !(preferGpu && isThermalSafeForGpuBoost())) {
+            if (currentScene?.isPlaying == true && previewQuality == "low") {
                 val nowUptime = SystemClock.uptimeMillis()
                 if (nowUptime - lastGlDrawUptimeMs < 32L) {
                     if (pendingGlDraw.get() && activeCh != null && vsyncScheduled.compareAndSet(false, true)) {

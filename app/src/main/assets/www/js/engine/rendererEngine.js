@@ -5614,15 +5614,16 @@ export class RendererEngine {
     }
     const charAnimActive = Boolean(charAnim?.active && charAnim?.isAnimating);
     const charSubFrame = charAnimActive
-      ? ((!isExport && this.isPlaybackActive) ? Math.round(frame) : (Math.round(frame * 2) / 2))
+      ? (!isExport ? Math.round(frame) : (Math.round(frame * 2) / 2))
       : null;
     let charEaseSig = '';
     if (charAnimActive && layer.keyframes) {
       for (const prop of ['x', 'y', 'scaleX', 'scaleY', 'rotation', 'rotX', 'rotY', 'opacity']) {
         const arr = layer.keyframes[prop];
-        if (!Array.isArray(arr)) continue;
-        for (const k of arr) {
-          if (k.presetTag) charEaseSig += `${prop}:${k.frame}:${k.easing || ''}:${(k.bezier || []).join(',')};`;
+        if (!Array.isArray(arr) || arr.length === 0) continue;
+        for (let ki = 0; ki < arr.length; ki++) {
+          const k = arr[ki];
+          if (k.presetTag) charEaseSig += `${prop}:${k.frame}:${k.easing || ''}:${k.bezier ? k.bezier.join(',') : ''};`;
         }
       }
     }
@@ -5631,7 +5632,7 @@ export class RendererEngine {
       ts && (ts.fxTextDisplacement > 0.2 || ts.fxStrokeDisplacement > 0.2 || ts.fxTextWave > 0.2 || ts.fxStrokeWave > 0.2)
     );
     const fxSubFrame = hasTimeVaryingFx
-      ? ((!isExport && this.isPlaybackActive) ? Math.round(frame) : (Math.round(frame * 2) / 2))
+      ? (!isExport ? Math.round(frame) : (Math.round(frame * 2) / 2))
       : 0;
 
     let key = `${layer.type}|${w}|${h}|${rasterScale}|${animColor || ''}|${fxSubFrame}`;
@@ -7462,6 +7463,7 @@ export class RendererEngine {
     const fps = Math.max(1, project.fps || 30);
     const use3DDepth = !isFlat2DPreview && (camEnabled || this.hasAny3DContentAtFrame(project, frame, allowPending));
 
+    const baseWorldMats = SharedThreeWorld.computeCameraMatrices(project, baseCam || { enabled: false }, isFlat2DPreview, isSceneView);
     const worldMats = {
       fovRad,
       camDist,
@@ -7469,8 +7471,8 @@ export class RendererEngine {
       nearPlane,
       farPlane,
       isSceneView,
-      projMat: SharedThreeWorld.computeCameraMatrices(project, baseCam || { enabled: false }, isFlat2DPreview, isSceneView).projMat,
-      viewMat: SharedThreeWorld.computeCameraMatrices(project, baseCam || { enabled: false }, isFlat2DPreview, isSceneView).viewMat,
+      projMat: baseWorldMats.projMat,
+      viewMat: baseWorldMats.viewMat,
       cam: baseCam
     };
     const threeData = this._collectThreeWorldFrameData(project, frame, mediaMap, isFlat2DPreview, allowPending, baseCam);
@@ -8813,6 +8815,31 @@ export class RendererEngine {
             return { ...lp, x: tf.x || 0, y: tf.y || 0, z: tf.z || 0 };
           })
       : null;
+    const overlayOccluders = [];
+    const projLayers = project?.layers || [];
+    for (let li = 0; li < projLayers.length; li++) {
+      const l = projLayers[li];
+      if (!l || !l.visible || frame < l.startFrame || frame > l.endFrame) continue;
+      if (l.type !== 'video' && l.type !== 'image' && l.type !== 'shape') continue;
+      if (l.type === 'shape' && l.shapeProps?.shapeType && l.shapeProps.shapeType !== 'rectangle') continue;
+      const tf = this.resolveEffectiveTransform(l, frame, true);
+      if (!tf || (tf.opacity ?? 1) < 0.85) continue;
+      if (l.fx?.chromaKey || (l.mask?.type && l.mask.type !== 'none') || (l.blendMode && l.blendMode !== 'normal')) continue;
+      const lw = Math.max(1, Number(l.width) || Number(project?.width) || 0);
+      const lh = Math.max(1, Number(l.height) || Number(project?.height) || 0);
+      if (lw <= 1 || lh <= 1) continue;
+      const parentLayer = l.parentId ? projLayers.find((p) => p && p.id === l.parentId) : null;
+      const parentTf = parentLayer ? this.resolveEffectiveTransform(parentLayer, frame, true) : null;
+      overlayOccluders.push({
+        tf,
+        parentTf,
+        w: lw,
+        h: lh,
+        flipX: Boolean(l.flipX),
+        flipY: Boolean(l.flipY),
+        trState: null
+      });
+    }
     const threeRendered = SharedThreeWorld.renderSceneWorldToOverlay(
       octx,
       project,
@@ -8821,7 +8848,8 @@ export class RendererEngine {
       ow,
       oh,
       isSceneView,
-      activeLightsOverlay
+      activeLightsOverlay,
+      overlayOccluders
     );
 
     octx.save();

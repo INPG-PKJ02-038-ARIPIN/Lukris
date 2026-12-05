@@ -773,7 +773,11 @@ export class HistoryManager {
   }
 
   pushSnapshot(project) {
-    this.undoStack.push(this._serializeLightweight(project));
+    const serialized = this._serializeLightweight(project);
+    if (this.undoStack.length > 0 && this.undoStack[this.undoStack.length - 1] === serialized) {
+      return;
+    }
+    this.undoStack.push(serialized);
     if (this.undoStack.length > this.limit) {
       this.undoStack.shift();
     }

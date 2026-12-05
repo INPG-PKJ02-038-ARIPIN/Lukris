@@ -1,6 +1,6 @@
 import { renderHeroSection } from '../components/dashboard/HeroSection.js';
 import { renderQuickCreate } from '../components/dashboard/QuickCreate.js';
-import { renderProjectSearchBar, renderProjectControls } from '../components/projects/ProjectControls.js';
+import { renderProjectSearchOverlay, renderProjectControls } from '../components/projects/ProjectControls.js';
 import { mountProjectsList } from '../components/projects/ProjectList.js';
 import { renderLibraryGrid } from '../components/library/LibraryGrid.js';
 import { renderTemplatesSection } from '../components/templates/TemplatesGrid.js';
@@ -30,7 +30,6 @@ export function renderHomePage(container, state) {
       ${renderHeroSection()}
 
       <section class="lk-section" aria-label="Pilih Project">
-        ${renderProjectSearchBar(searchQuery)}
         ${renderProjectControls({
           title: 'Pilih Project',
           totalCount: totalRecentCount,
@@ -38,8 +37,10 @@ export function renderHomePage(container, state) {
           sortBy,
           filterType,
           favoritesOnly,
+          searchQuery,
           showViewAll: true
         })}
+        ${renderProjectSearchOverlay(searchQuery)}
         <div id="lkRecentProjectsContainer"></div>
       </section>
 

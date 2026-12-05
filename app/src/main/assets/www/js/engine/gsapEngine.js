@@ -9,9 +9,33 @@ function ensureGsapReady() {
     gsap.registerPlugin(CustomEase);
   } catch {}
   try {
+    gsap.config({ nullTargetWarn: false });
     gsap.ticker.lagSmoothing(0);
+    // Sleep ticker immediately when no live tweenProps are active to avoid idle CPU drain
+    if (typeof gsap.ticker.sleep === 'function') gsap.ticker.sleep();
   } catch {}
   _registered = true;
+}
+
+function runUiWaapi(el, keyframes, { duration = 220, delay = 0, easing = 'cubic-bezier(0.22, 1, 0.36, 1)' } = {}) {
+  if (!el || typeof el.animate !== 'function') return null;
+  try {
+    if (el._lkUiAnim) {
+      try { el._lkUiAnim.cancel(); } catch {}
+    }
+    const anim = el.animate(keyframes, {
+      duration: Math.max(16, Math.round(duration)),
+      delay: Math.max(0, Math.round(delay)),
+      easing,
+      fill: 'none'
+    });
+    el._lkUiAnim = anim;
+    anim.onfinish = () => { if (el._lkUiAnim === anim) el._lkUiAnim = null; };
+    anim.oncancel = () => { if (el._lkUiAnim === anim) el._lkUiAnim = null; };
+    return anim;
+  } catch {
+    return null;
+  }
 }
 
 ensureGsapReady();
@@ -139,68 +163,96 @@ function setLruCache(map, key, val, limit = MAX_TIMELINE_CACHE) {
 }
 
 /**
- * Evaluates a single keyframe track deterministically via a cached paused GSAP timeline
- * (plus Catmull-Rom 'smooth' spline interpolation where configured).
+ * Compiles a sorted keyframe track into lightweight numeric segments paired with
+ * cached GSAP ease functions (including CustomEase bezier curves & Catmull-Rom splines).
+ * Produces identical output to paused GSAP timelines at O(log K) cost with zero tween churn.
  */
 function compilePropTimeline(list) {
   const sorted = [...list].sort((a, b) => a.frame - b.frame);
-  const state = { v: Number(sorted[0].value) || 0 };
-  const tl = gsap.timeline({ paused: true });
-  const f0 = sorted[0].frame;
-
+  const segs = [];
   for (let i = 0; i < sorted.length - 1; i++) {
     const a = sorted[i];
     const b = sorted[i + 1];
-    const span = Math.max(0, b.frame - a.frame);
+    const span = b.frame - a.frame;
     if (span <= 0) continue;
     const mode = a.easing || 'linear';
     const startVal = Number(a.value) || 0;
     const endVal = Number(b.value) || 0;
-
-    if (mode === 'hold') {
-      tl.set(state, { v: startVal }, a.frame - f0);
-      tl.set(state, { v: endVal }, b.frame - f0);
-      continue;
-    }
-
-    if (mode === 'smooth' && sorted.length > 2) {
-      // Sample Catmull-Rom spline with GSAP linear micro-steps cleanly into the timeline
+    let m0 = 0;
+    let m1 = 0;
+    const isSmooth = mode === 'smooth' && sorted.length > 2;
+    if (isSmooth) {
       const km1 = i > 0 ? sorted[i - 1] : a;
       const kp1 = i + 2 < sorted.length ? sorted[i + 2] : b;
-      const v0 = startVal;
-      const v1 = endVal;
-      const m0 = ((v1 - (Number(km1.value) || 0)) / Math.max(1e-4, b.frame - km1.frame)) * span;
-      const m1 = (((Number(kp1.value) || 0) - v0) / Math.max(1e-4, kp1.frame - a.frame)) * span;
-      const segs = Math.min(12, Math.max(4, Math.ceil(span / 4)));
-      let prevV = v0;
-      for (let s = 1; s <= segs; s++) {
-        const u = s / segs;
-        const u2 = u * u;
-        const u3 = u2 * u;
-        const nextV = (2 * u3 - 3 * u2 + 1) * v0 + (u3 - 2 * u2 + u) * m0 + (-2 * u3 + 3 * u2) * v1 + (u3 - u2) * m1;
-        const segDur = span / segs;
-        const segStart = (a.frame - f0) + ((s - 1) / segs) * span;
-        tl.fromTo(
-          state,
-          { v: prevV },
-          { v: Number.isFinite(nextV) ? nextV : endVal, duration: segDur, ease: 'none', immediateRender: false },
-          segStart
-        );
-        prevV = nextV;
-      }
-      continue;
+      m0 = ((endVal - (Number(km1.value) || 0)) / Math.max(1e-4, b.frame - km1.frame)) * span;
+      m1 = (((Number(kp1.value) || 0) - startVal) / Math.max(1e-4, kp1.frame - a.frame)) * span;
     }
-
-    const easeSpec = resolveGsapEaseString(mode, a.bezier);
-    tl.fromTo(
-      state,
-      { v: startVal },
-      { v: endVal, duration: span, ease: easeSpec, immediateRender: false },
-      a.frame - f0
-    );
+    const isHold = mode === 'hold';
+    const isLinear = !isHold && !isSmooth && (mode === 'linear' || mode === 'none');
+    const easeFn = (!isHold && !isSmooth && !isLinear) ? getGsapEaseFunction(mode, a.bezier) : null;
+    segs.push({
+      fA: a.frame,
+      fB: b.frame,
+      invSpan: 1 / span,
+      v0: startVal,
+      v1: endVal,
+      delta: endVal - startVal,
+      isHold,
+      isSmooth,
+      isLinear,
+      m0,
+      m1,
+      easeFn
+    });
   }
+  const firstVal = Number(sorted[0].value);
+  const lastVal = Number(sorted[sorted.length - 1].value);
+  return {
+    sorted,
+    segs,
+    f0: sorted[0].frame,
+    fLast: sorted[sorted.length - 1].frame,
+    firstVal: Number.isFinite(firstVal) ? firstVal : 0,
+    lastVal: Number.isFinite(lastVal) ? lastVal : 0
+  };
+}
 
-  return { tl, state, sorted, f0, fLast: sorted[sorted.length - 1].frame };
+function sampleCompiledTrack(entry, f, fallbackValue = 0) {
+  if (!entry) return fallbackValue;
+  if (f <= entry.f0) return entry.firstVal;
+  if (f >= entry.fLast) return entry.lastVal;
+  const segs = entry.segs;
+  const len = segs.length;
+  if (len === 0) return entry.firstVal;
+
+  // Binary search segment containing f
+  let lo = 0;
+  let hi = len - 1;
+  let seg = segs[0];
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const s = segs[mid];
+    if (f < s.fA) {
+      hi = mid - 1;
+    } else if (f > s.fB) {
+      lo = mid + 1;
+    } else {
+      seg = s;
+      break;
+    }
+  }
+  if (seg.isHold) return f >= seg.fB ? seg.v1 : seg.v0;
+  const u = clamp((f - seg.fA) * seg.invSpan, 0, 1);
+  if (seg.isLinear) return seg.v0 + seg.delta * u;
+  if (seg.isSmooth) {
+    const u2 = u * u;
+    const u3 = u2 * u;
+    const val = (2 * u3 - 3 * u2 + 1) * seg.v0 + (u3 - 2 * u2 + u) * seg.m0 + (-2 * u3 + 3 * u2) * seg.v1 + (u3 - u2) * seg.m1;
+    return Number.isFinite(val) ? val : seg.v1;
+  }
+  const e = seg.easeFn ? seg.easeFn(u) : u;
+  const out = seg.v0 + seg.delta * (Number.isFinite(e) ? e : u);
+  return Number.isFinite(out) ? out : fallbackValue;
 }
 
 export const GsapMotionEngine = {
@@ -212,7 +264,8 @@ export const GsapMotionEngine = {
   evalEase: evalGsapEase,
 
   /**
-   * Evaluates a numeric property track at any frame using a cached paused GSAP timeline.
+   * Evaluates a numeric property track at any frame using O(log K) compiled segments
+   * paired with cached GSAP ease functions.
    */
   evaluateTrackAtFrame(target, prop, frame, fallbackValue = 0, opts = null) {
     const rawList = target?.keyframes?.[prop];
@@ -241,13 +294,7 @@ export const GsapMotionEngine = {
       setLruCache(_layerTlCache, cacheKey, entry);
     }
 
-    const { sorted, f0, fLast, tl, state } = entry;
-    if (f <= f0) return Number(sorted[0].value) ?? fallbackValue;
-    if (f >= fLast) return Number(sorted[sorted.length - 1].value) ?? fallbackValue;
-
-    const localTime = clamp(f - f0, 0, Math.max(0, fLast - f0));
-    tl.time(localTime, true);
-    return Number.isFinite(state.v) ? state.v : fallbackValue;
+    return sampleCompiledTrack(entry, f, fallbackValue);
   },
 
   /**
@@ -491,7 +538,7 @@ export const GsapMotionEngine = {
           if (k.presetTag === cat) maxAbsDy = Math.max(maxAbsDy, Math.abs(Number(k.value) - (restVals.y ?? (base.y ?? 0))));
         }
 
-        // Build per-unit delta timeline driven by native GSAP stagger
+        // Build lightweight per-property compiled tracks instead of N*K GSAP tween objects
         const unitPortion = unitCount <= 1
           ? 1
           : (cat === 'combo'
@@ -501,54 +548,13 @@ export const GsapMotionEngine = {
         const staggerSpan = Math.max(0, span - unitDur);
         const staggerEach = unitCount > 1 ? staggerSpan / (unitCount - 1) : 0;
 
-        const proxies = new Array(unitCount);
-        for (let ci = 0; ci < unitCount; ci++) {
-          proxies[ci] = {
-            x: restVals.x ?? (base.x ?? 0),
-            y: restVals.y ?? (base.y ?? 0),
-            scaleX: restVals.scaleX ?? (base.scaleX ?? 1),
-            scaleY: restVals.scaleY ?? (base.scaleY ?? 1),
-            rotation: restVals.rotation ?? (base.rotation ?? 0),
-            rotX: restVals.rotX ?? (base.rotX ?? 0),
-            rotY: restVals.rotY ?? (base.rotY ?? 0),
-            opacity: restVals.opacity ?? (base.opacity ?? 1)
-          };
-        }
-
-        const tl = gsap.timeline({ paused: true });
+        const propTracks = {};
         for (const prop of propsUsed) {
           const tagged = (layer.keyframes[prop] || [])
             .filter((k) => k.presetTag === cat)
             .sort((a, b) => a.frame - b.frame);
           if (tagged.length === 0) continue;
-
-          for (let ci = 0; ci < unitCount; ci++) {
-            const proxy = proxies[ci];
-            const unitStart = ci * staggerEach;
-            const firstVal = Number(tagged[0].value);
-            proxy[prop] = Number.isFinite(firstVal) ? firstVal : (restVals[prop] ?? 0);
-            if (tagged.length === 1) {
-              tl.set(proxy, { [prop]: proxy[prop] }, unitStart);
-              continue;
-            }
-            for (let ki = 0; ki < tagged.length - 1; ki++) {
-              const ka = tagged[ki];
-              const kb = tagged[ki + 1];
-              const segStartFrac = (ka.frame - minF) / span;
-              const segEndFrac = (kb.frame - minF) / span;
-              const segDur = Math.max(1e-4, (segEndFrac - segStartFrac) * unitDur);
-              const segAt = unitStart + segStartFrac * unitDur;
-              const aVal = Number(ka.value);
-              const bVal = Number(kb.value);
-              const easeStr = resolveGsapEaseString(ka.easing || 'easeOut', ka.bezier);
-              tl.fromTo(
-                proxy,
-                { [prop]: Number.isFinite(aVal) ? aVal : 0 },
-                { [prop]: Number.isFinite(bVal) ? bVal : 0, duration: segDur, ease: easeStr, immediateRender: false },
-                segAt
-              );
-            }
-          }
+          propTracks[prop] = compilePropTimeline(tagged);
         }
 
         categories.push({
@@ -556,10 +562,14 @@ export const GsapMotionEngine = {
           minF,
           maxF,
           span,
+          unitDur,
+          invUnitDur: 1 / unitDur,
+          staggerEach,
           propsUsed,
           restVals,
-          proxies,
-          tl
+          propTracks,
+          _localT: 0,
+          _active: false
         });
       }
 
@@ -585,8 +595,7 @@ export const GsapMotionEngine = {
       c._active = active;
       if (active) {
         isAnimating = true;
-        const localT = clamp(frame - c.minF, 0, c.span);
-        c.tl.time(localT, true);
+        c._localT = clamp(frame - c.minF, 0, c.span);
       }
     }
 
@@ -641,12 +650,15 @@ export const GsapMotionEngine = {
         for (let ci = 0; ci < categories.length; ci++) {
           const c = categories[ci];
           if (!c._active) continue;
-          const proxy = c.proxies[unitIdx];
-          if (!proxy) continue;
+          const unitStart = unitIdx * c.staggerEach;
+          const unitFrac = clamp((c._localT - unitStart) * c.invUnitDur, 0, 1);
+          const sampleFrame = c.minF + unitFrac * c.span;
           for (let pi = 0; pi < c.propsUsed.length; pi++) {
             const prop = c.propsUsed[pi];
-            const val = proxy[prop];
+            const track = c.propTracks[prop];
+            if (!track) continue;
             const rest = c.restVals[prop] ?? (base[prop] ?? (prop === 'scaleX' || prop === 'scaleY' || prop === 'opacity' ? 1 : 0));
+            const val = sampleCompiledTrack(track, sampleFrame, rest);
             if (prop === 'x') dx += (val - rest);
             else if (prop === 'y') dy += (val - rest);
             else if (prop === 'scaleX') sxMul *= Math.abs(rest) > 1e-4 ? (val / rest) : val;
@@ -754,108 +766,83 @@ export const GsapMotionEngine = {
   },
 
   /**
-   * Subtle GSAP entrance stagger for bottom sheet contents (clears inline transform/opacity cleanly on completion).
+   * Subtle compositor-thread entrance stagger for bottom sheet contents (zero GSAP CSSPlugin warning overhead).
    */
   animateUiSheetOpen(sheetEl) {
     if (typeof document === 'undefined' || !sheetEl) return;
-    ensureGsapReady();
     try {
       const bodyEl = sheetEl.querySelector('.offcanvas-body');
       if (!bodyEl || !bodyEl.children || bodyEl.children.length === 0) return;
-      const targets = [];
-      for (let i = 0; i < bodyEl.children.length && targets.length < 6; i++) {
+      let count = 0;
+      for (let i = 0; i < bodyEl.children.length && count < 6; i++) {
         const child = bodyEl.children[i];
-        if (child && !child.classList?.contains('d-none')) targets.push(child);
+        if (!child || child.classList?.contains('d-none')) continue;
+        runUiWaapi(
+          child,
+          [
+            { transform: 'translate3d(0, 10px, 0)', opacity: 0 },
+            { transform: 'translate3d(0, 0, 0)', opacity: 1 }
+          ],
+          { duration: 190, delay: count * 20 }
+        );
+        count++;
       }
-      if (targets.length === 0) return;
-      gsap.killTweensOf(targets);
-      gsap.fromTo(
-        targets,
-        { y: 12, opacity: 0 },
-        {
-          y: 0,
-          opacity: 1,
-          duration: 0.22,
-          stagger: 0.025,
-          ease: 'power2.out',
-          overwrite: 'auto',
-          clearProps: 'transform,opacity'
-        }
-      );
     } catch {}
   },
 
   /**
-   * Smooth GSAP stagger transition when switching bottom toolbar between Root and Clip tools.
+   * Smooth stagger transition when switching bottom toolbar between Root and Clip tools.
    */
   animateUiToolbarSwap(containerEl) {
     if (typeof document === 'undefined' || !containerEl) return;
-    ensureGsapReady();
     try {
       const btns = containerEl.querySelectorAll('.mf-nav-back-btn, .mf-nav-btn');
       if (!btns || btns.length === 0) return;
-      const targets = Array.prototype.slice.call(btns, 0, 9);
-      gsap.killTweensOf(targets);
-      gsap.fromTo(
-        targets,
-        { y: 9, opacity: 0.15 },
-        {
-          y: 0,
-          opacity: 1,
-          duration: 0.2,
-          stagger: 0.016,
-          ease: 'power2.out',
-          overwrite: 'auto',
-          clearProps: 'transform,opacity'
-        }
-      );
+      const limit = Math.min(btns.length, 9);
+      for (let i = 0; i < limit; i++) {
+        runUiWaapi(
+          btns[i],
+          [
+            { transform: 'translate3d(0, 8px, 0)', opacity: 0.2 },
+            { transform: 'translate3d(0, 0, 0)', opacity: 1 }
+          ],
+          { duration: 170, delay: i * 14 }
+        );
+      }
     } catch {}
   },
 
   /**
-   * Smooth GSAP pop entrance for Bootstrap modal dialogs.
+   * Smooth pop entrance for Bootstrap modal dialogs.
    */
   animateUiModalShow(modalEl) {
     if (typeof document === 'undefined' || !modalEl) return;
-    ensureGsapReady();
     try {
       const content = modalEl.querySelector('.modal-content') || modalEl;
-      gsap.killTweensOf(content);
-      gsap.fromTo(
+      runUiWaapi(
         content,
-        { y: 14, scale: 0.96, opacity: 0.65 },
-        {
-          y: 0,
-          scale: 1,
-          opacity: 1,
-          duration: 0.22,
-          ease: 'power3.out',
-          overwrite: 'auto',
-          clearProps: 'transform,opacity'
-        }
+        [
+          { transform: 'translate3d(0, 12px, 0) scale(0.97)', opacity: 0.7 },
+          { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 }
+        ],
+        { duration: 190 }
       );
     } catch {}
   },
 
   /**
-   * Subtle elastic pop entrance for editor toast notifications.
+   * Subtle pop entrance for editor toast notifications.
    */
   animateUiToast(toastEl) {
     if (typeof document === 'undefined' || !toastEl) return;
-    ensureGsapReady();
     try {
-      gsap.killTweensOf(toastEl);
-      gsap.fromTo(
+      runUiWaapi(
         toastEl,
-        { y: 14, scale: 0.94 },
-        {
-          y: 0,
-          scale: 1,
-          duration: 0.24,
-          ease: 'back.out(1.5)',
-          overwrite: 'auto',
-          clearProps: 'transform'
-        }
+        [
+          { transform: 'translate3d(0, 12px, 0) scale(0.95)' },
+          { transform: 'translate3d(0, 0, 0) scale(1)' }
+        ],
+        { duration: 200, easing: 'cubic-bezier(0.34, 1.4, 0.64, 1)' }
       );
     } catch {}
   },
@@ -865,26 +852,26 @@ export const GsapMotionEngine = {
    */
   pulseUiControl(el) {
     if (typeof document === 'undefined' || !el) return;
-    ensureGsapReady();
     try {
-      gsap.killTweensOf(el);
-      gsap.fromTo(
+      runUiWaapi(
         el,
-        { scale: 0.94 },
-        {
-          scale: 1,
-          duration: 0.2,
-          ease: 'back.out(2)',
-          overwrite: 'auto',
-          clearProps: 'transform'
-        }
+        [
+          { transform: 'scale(0.94)' },
+          { transform: 'scale(1)' }
+        ],
+        { duration: 160, easing: 'cubic-bezier(0.34, 1.56, 0.64, 1)' }
       );
     } catch {}
   },
 
   killTweensOf(target) {
     try {
-      if (target) gsap.killTweensOf(target);
+      if (!target) return;
+      if (target._lkUiAnim) {
+        try { target._lkUiAnim.cancel(); } catch {}
+        target._lkUiAnim = null;
+      }
+      gsap.killTweensOf(target);
     } catch {}
   },
 

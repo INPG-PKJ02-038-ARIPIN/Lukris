@@ -133,6 +133,10 @@ export class AudioEngine {
   }
 
   ensureContext() {
+    if (this._idleSuspendTimer) {
+      clearTimeout(this._idleSuspendTimer);
+      this._idleSuspendTimer = null;
+    }
     if (!this.ctx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       this.ctx = new Ctx();
@@ -625,6 +629,22 @@ export class AudioEngine {
       } catch {}
     }
     this.activeStreams = [];
+    if (this.ctx && this.ctx.state === 'running') {
+      if (this._idleSuspendTimer) clearTimeout(this._idleSuspendTimer);
+      const tokenAtStop = this._playToken;
+      this._idleSuspendTimer = setTimeout(() => {
+        this._idleSuspendTimer = null;
+        if (
+          this._playToken === tokenAtStop &&
+          this.activeSources.length === 0 &&
+          this.activeStreams.length === 0 &&
+          this.ctx &&
+          this.ctx.state === 'running'
+        ) {
+          this.ctx.suspend().catch(() => {});
+        }
+      }, 1800);
+    }
   }
 
   connectEffectsChain(ctx, src, layer, endGain, startTime = 0) {

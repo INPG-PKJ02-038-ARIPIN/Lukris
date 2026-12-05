@@ -139,10 +139,38 @@ export class LukrisHomeApp {
     });
   }
 
+  openSearchOverlay() {
+    const overlay = document.getElementById('lkSearchOverlay');
+    const trigger = document.getElementById('btnToggleSearchOverlay');
+    const inp = document.getElementById('inpHeaderSearch');
+    if (!overlay) return;
+    overlay.hidden = false;
+    overlay.classList.remove('d-none');
+    trigger?.setAttribute('aria-expanded', 'true');
+    trigger?.classList.add('active');
+    if (inp) {
+      requestAnimationFrame(() => {
+        inp.focus();
+        const len = inp.value.length;
+        try { inp.setSelectionRange(len, len); } catch (_) {}
+      });
+    }
+  }
+
+  closeSearchOverlay() {
+    const overlay = document.getElementById('lkSearchOverlay');
+    const trigger = document.getElementById('btnToggleSearchOverlay');
+    if (!overlay || overlay.hidden || overlay.classList.contains('d-none')) return;
+    overlay.hidden = true;
+    overlay.classList.add('d-none');
+    trigger?.setAttribute('aria-expanded', 'false');
+    trigger?.classList.toggle('active', Boolean(this.state.searchQuery));
+  }
+
   _wireHeaderSearch() {
     const inp = document.getElementById('inpHeaderSearch');
     const clearBtn = document.getElementById('btnClearHeaderSearch');
-    const kbdEl = document.getElementById('kbdHeaderSearch');
+    const trigger = document.getElementById('btnToggleSearchOverlay');
     if (inp && !inp.dataset.lkSearchBound) {
       inp.dataset.lkSearchBound = '1';
       const onDebouncedSearch = debounce((val) => {
@@ -151,8 +179,9 @@ export class LukrisHomeApp {
       }, 150);
       inp.addEventListener('input', (e) => {
         const val = e.target.value;
-        clearBtn?.classList.toggle('d-none', !val);
-        kbdEl?.classList.toggle('d-lg-inline-flex', !val);
+        clearBtn?.classList.toggle('is-empty', !val);
+        const overlayOpen = !document.getElementById('lkSearchOverlay')?.classList.contains('d-none');
+        trigger?.classList.toggle('active', Boolean(val) || overlayOpen);
         onDebouncedSearch(val);
       });
     }
@@ -321,25 +350,46 @@ export class LukrisHomeApp {
 
   _bindDelegatedEvents() {
     document.addEventListener('click', async (e) => {
-      const navBtn = e.target.closest('[data-nav]');
-      if (navBtn) {
+      const openSearchBtn = e.target.closest('[data-action="open-search-overlay"]');
+      if (openSearchBtn) {
         e.preventDefault();
-        await this.navigateTo(navBtn.dataset.nav);
+        const overlay = document.getElementById('lkSearchOverlay');
+        if (overlay && !overlay.classList.contains('d-none')) {
+          this.closeSearchOverlay();
+        } else {
+          this.openSearchOverlay();
+        }
         return;
       }
 
       if (e.target.closest('#btnClearHeaderSearch')) {
+        e.stopPropagation();
         this.state.searchQuery = '';
         const inp = document.getElementById('inpHeaderSearch');
         const clearBtn = document.getElementById('btnClearHeaderSearch');
-        const kbdEl = document.getElementById('kbdHeaderSearch');
         if (inp) {
           inp.value = '';
           inp.focus();
         }
-        clearBtn?.classList.add('d-none');
-        kbdEl?.classList.add('d-lg-inline-flex');
+        clearBtn?.classList.add('is-empty');
         await this._updateProjectListInPlace();
+        return;
+      }
+
+      const activeSearchOverlay = document.getElementById('lkSearchOverlay');
+      if (activeSearchOverlay && !activeSearchOverlay.classList.contains('d-none')) {
+        if (!e.target.closest('.lk-search-overlay-box')) {
+          this.closeSearchOverlay();
+          if (e.target === activeSearchOverlay) {
+            return;
+          }
+        }
+      }
+
+      const navBtn = e.target.closest('[data-nav]');
+      if (navBtn) {
+        e.preventDefault();
+        await this.navigateTo(navBtn.dataset.nav);
         return;
       }
 
@@ -1004,10 +1054,18 @@ export class LukrisHomeApp {
 
   _bindKeyboardShortcuts() {
     document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        const overlay = document.getElementById('lkSearchOverlay');
+        if (overlay && !overlay.classList.contains('d-none')) {
+          e.preventDefault();
+          this.closeSearchOverlay();
+          return;
+        }
+      }
       if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
       if (e.key === '/' || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k')) {
         e.preventDefault();
-        document.getElementById('inpHeaderSearch')?.focus();
+        this.openSearchOverlay();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         this.createAndOpenProjectDirect('video');

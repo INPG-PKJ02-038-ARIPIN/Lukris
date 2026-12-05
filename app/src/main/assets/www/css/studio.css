@@ -306,21 +306,7 @@ html, body {
 
 .mf-save-dot.is-saved {
   background-color: #22c55e;
-  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.25), 0 0 8px rgba(34, 197, 94, 0.85);
-  animation: mfSavedGreenBlink 1.15s ease-in-out infinite;
-}
-
-@keyframes mfSavedGreenBlink {
-  0%, 100% {
-    opacity: 1;
-    transform: scale(1);
-    box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.28), 0 0 9px rgba(34, 197, 94, 0.9);
-  }
-  50% {
-    opacity: 0.28;
-    transform: scale(0.84);
-    box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.12), 0 0 3px rgba(34, 197, 94, 0.35);
-  }
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.25), 0 0 6px rgba(34, 197, 94, 0.72);
 }
 
 .mf-save-dot.is-unsaved {
@@ -3085,6 +3071,15 @@ html.mf-theme-light .mf-audio-action-tile {
 .mf-tr-zoom-out .mf-tr-clip-a { animation: mfTrZoomOutA 1.7s infinite ease-in; }
 .mf-tr-zoom-out .mf-tr-clip-b { animation: mfTrZoomOutB 1.7s infinite ease-out; }
 .mf-tr-spin .mf-tr-clip-b { animation: mfTrSpinB 1.7s infinite ease-out; }
+
+/* Pause idle animation/transition card loops so only active, previewed, hovered, or focused tiles animate */
+.mf-preview-tile:not(.active):not(.is-previewing):not(:hover):not(:focus-visible) .mf-anim-clip-chip,
+.mf-preview-tile:not(.active):not(.is-previewing):not(:hover):not(:focus-visible) .mf-anim-text-stage [class*="mf-anim-"],
+.mf-preview-tile:not(.active):not(.is-previewing):not(:hover):not(:focus-visible) .mf-tr-clip-a,
+.mf-preview-tile:not(.active):not(.is-previewing):not(:hover):not(:focus-visible) .mf-tr-clip-b,
+.mf-preview-tile:not(.active):not(.is-previewing):not(:hover):not(:focus-visible) .mf-tr-flash-ov {
+  animation-play-state: paused !important;
+}
 
 /* CAPCUT-STYLE EXPORT FORM */
 .mf-export-dialog {

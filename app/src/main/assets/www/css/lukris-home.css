@@ -286,8 +286,45 @@ body.lk-sidebar-collapsed .lk-nav-item {
   align-items: stretch;
 }
 
-.lk-project-search-row {
+.lk-search-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  padding-left: 9px;
+  padding-right: 9px;
+}
+
+.lk-search-overlay.d-none,
+.lk-search-overlay[hidden] {
+  display: none !important;
+}
+
+.lk-search-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1080;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: calc(var(--lk-safe-top, 0px) + 64px) 16px 16px;
+  background: rgba(6, 9, 16, 0.36);
+  animation: lkSearchFadeIn 0.14s ease-out;
+}
+
+.lk-search-overlay-box {
   width: 100%;
+  max-width: 540px;
+  padding: 8px;
+  border-radius: 14px;
+  border: 1px solid var(--lk-border);
+  background: var(--lk-surface-1, #151923);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+}
+
+@keyframes lkSearchFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .lk-search-wrap {
@@ -302,14 +339,14 @@ body.lk-sidebar-collapsed .lk-nav-item {
   position: absolute;
   left: 12px;
   color: var(--lk-muted);
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   pointer-events: none;
 }
 
 .lk-search-input {
   width: 100%;
-  height: var(--lk-ctrl-h);
-  padding: 0 34px 0 34px;
+  height: 40px;
+  padding: 0 40px 0 36px;
   border-radius: var(--lk-radius-sm);
   border: 1px solid var(--lk-border);
   background: var(--lk-surface-2);
@@ -319,22 +356,51 @@ body.lk-sidebar-collapsed .lk-nav-item {
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
+.lk-search-input::-webkit-search-cancel-button,
+.lk-search-input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
 .lk-search-input:focus {
   border-color: var(--lk-accent);
   box-shadow: 0 0 0 3px var(--lk-accent-soft);
 }
 
-.lk-search-clear,
-.lk-search-kbd {
+.lk-search-clear {
   position: absolute;
-  right: 8px;
+  right: 6px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   border: none;
   background: transparent;
+  color: var(--lk-text);
+  font-size: 0.8rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, opacity 0.14s ease, color 0.14s ease;
+}
+
+.lk-search-clear:hover,
+.lk-search-clear:active {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.lk-search-clear.is-empty {
+  opacity: 0.35;
   color: var(--lk-muted);
-  font-size: 0.72rem;
 }
 
 .lk-search-kbd {
+  position: absolute;
+  right: 8px;
+  background: transparent;
+  color: var(--lk-muted);
+  font-size: 0.72rem;
   padding: 1px 6px;
   border-radius: 5px;
   border: 1px solid var(--lk-border);

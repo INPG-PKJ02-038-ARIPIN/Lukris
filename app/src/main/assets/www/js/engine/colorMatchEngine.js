@@ -1,8 +1,4 @@
-import { deepClone } from '../utils/math.js';
-
-function clamp(v, lo, hi) {
-  return Math.max(lo, Math.min(hi, v));
-}
+import { clamp, deepClone } from '../utils/math.js';
 
 function rgbToHex(r, g, b) {
   const toHex = (x) => clamp(Math.round(x * 255), 0, 255).toString(16).padStart(2, '0');

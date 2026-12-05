@@ -434,20 +434,30 @@ class NativeGpuPreviewView(
             return fmt
         }
 
-        private fun startCodecWithFallback(mime: String, baseFormat: MediaFormat): MediaCodec? {
+        private fun startCodecWithFallback(
+            mime: String,
+            baseFormat: MediaFormat,
+            forceSoftware: Boolean = false
+        ): MediaCodec? {
             val attempts = mutableListOf<Triple<String?, Boolean, Boolean>>() // codecName, boostHints, useRawFormat
-            val hwName = findCodecName(mime, true)
+            val hwName = if (forceSoftware) null else findCodecName(mime, true)
             val swName = findCodecName(mime, false)
-            if (useHardwareGpu) {
-                if (hwName != null) attempts += Triple(hwName, true, false)
+            // Avoid realtime/high-operating-rate boost hints when multiple decoders run concurrently
+            // (MediaTek HW codecs can stall a 2nd concurrent instance when boost hints are set).
+            val allowBoostHints = videoSlots.size <= 1
+            if (useHardwareGpu && !forceSoftware) {
+                if (hwName != null) {
+                    attempts += Triple(hwName, allowBoostHints, false)
+                    if (allowBoostHints) attempts += Triple(hwName, false, false)
+                }
                 attempts += Triple(null, false, false)
                 if (swName != null) attempts += Triple(swName, false, false)
                 if (swName != null) attempts += Triple(swName, false, true)
                 attempts += Triple(null, false, true)
             } else {
                 if (swName != null) attempts += Triple(swName, false, false)
-                attempts += Triple(null, false, false)
                 if (swName != null) attempts += Triple(swName, false, true)
+                attempts += Triple(null, false, false)
                 attempts += Triple(null, false, true)
             }
 
@@ -507,7 +517,12 @@ class NativeGpuPreviewView(
             var extractor: MediaExtractor? = null
             var codec: MediaCodec? = null
             try {
-                mediaHandle = MediaStorageHelper.openResolvedMedia(mediaDir, fileName, mediaId) ?: return
+                mediaHandle = MediaStorageHelper.openResolvedMedia(
+                    mediaDir,
+                    fileName,
+                    mediaId,
+                    allowProxyFallback = true
+                ) ?: return
                 isProxyStream = mediaHandle.isProxy
                 extractor = MediaExtractor()
                 mediaHandle.setDataSource(extractor)
@@ -549,8 +564,11 @@ class NativeGpuPreviewView(
                     (1_000_000f / sourceFps).toLong().coerceIn(4_000L, 100_000L)
                 } else 33_333L
 
-                val c = startCodecWithFallback(mime, videoFormat) ?: return
+                var c = startCodecWithFallback(mime, videoFormat, forceSoftware = false) ?: return
                 codec = c
+                var codecStartedUptimeMs = SystemClock.uptimeMillis()
+                var totalFedPacketsSinceStart = 0
+                var fellBackToSoftware = !isHardwareCodec
 
                 val info = MediaCodec.BufferInfo()
                 var inputEos = false
@@ -624,6 +642,7 @@ class NativeGpuPreviewView(
                             }
                         }
                         fed++
+                        totalFedPacketsSinceStart++
                     }
                 }
 
@@ -818,11 +837,43 @@ class NativeGpuPreviewView(
                                     }
                                 }
                             } catch (_: Exception) {}
-                        } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && outputEos) {
-                            seekInFlightTargetUs = -1L
-                            dirtyTarget = false
-                            synchronized(lock) {
-                                if (running.get() && !dirtyTarget) lock.wait(60)
+                        } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                            if (outputEos) {
+                                seekInFlightTargetUs = -1L
+                                dirtyTarget = false
+                                synchronized(lock) {
+                                    if (running.get() && !dirtyTarget) lock.wait(60)
+                                }
+                            } else if (!oesSlot.hasFrame && !fellBackToSoftware && isHardwareCodec &&
+                                totalFedPacketsSinceStart >= 6 &&
+                                (SystemClock.uptimeMillis() - codecStartedUptimeMs) > 850L
+                            ) {
+                                // Hardware decoder accepted config but stalled without outputting any frame
+                                // (common on limited dual-instance HW pools when 2 videos are active).
+                                fellBackToSoftware = true
+                                NativeRuntimeLogStore.log(
+                                    "gpu",
+                                    "warn",
+                                    "HW decoder stall untuk $mediaId ($activeCodecName), fallback ke SW decoder",
+                                    "NativeGpuPreview"
+                                )
+                                releasePendingOutput(render = false)
+                                try { c.stop() } catch (_: Exception) {}
+                                try { c.release() } catch (_: Exception) {}
+                                codec = null
+                                val swCodec = startCodecWithFallback(mime, videoFormat, forceSoftware = true)
+                                    ?: return
+                                c = swCodec
+                                codec = swCodec
+                                codecStartedUptimeMs = SystemClock.uptimeMillis()
+                                totalFedPacketsSinceStart = 0
+                                try {
+                                    extractor.seekTo(desiredTimeUs.get(), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                                } catch (_: Exception) {}
+                                inputEos = false
+                                outputEos = false
+                                currentPtsUs = -1L
+                                seekInFlightTargetUs = desiredTimeUs.get()
                             }
                         }
                     }
@@ -2678,10 +2729,22 @@ class NativeGpuPreviewView(
                 neededIds.add(p.mediaId)
             }
 
-            if (videoSlots.size >= maxActiveVideoDecoders) {
+            val activeIds = LinkedHashSet<String>()
+            scene.bgBlurLayer?.let { bl ->
+                if (bl.type == "video" && bl.mediaId.isNotBlank()) activeIds.add(bl.mediaId)
+            }
+            for (l in scene.layers) {
+                if (l.type == "video" && l.mediaId.isNotBlank()) activeIds.add(l.mediaId)
+            }
+            val needsNewActiveDecoder = activeIds.any { id ->
+                val sl = videoSlots[id]
+                sl == null || !sl.isAlive()
+            }
+
+            if (videoSlots.size >= maxActiveVideoDecoders || (needsNewActiveDecoder && videoSlots.size >= 1)) {
                 for (key in videoSlots.keys.toList()) {
                     if (!neededIds.contains(key)) {
-                        // Release synchronously so limited HW decoder pools free up before 2nd video configures
+                        // Release inactive decoders synchronously so limited HW pools free up before 2nd video configures
                         videoSlots.remove(key)?.release()
                     }
                 }
@@ -2697,25 +2760,31 @@ class NativeGpuPreviewView(
                 ensureVideoSlot(l, seq)
             }
 
-            for (p in scene.prewarm) {
-                if (p.mediaId.isBlank()) continue
-                val probe = MediaStorageHelper.openResolvedMedia(mediaDir, p.fileName, p.mediaId)
-                val resolvedKey = probe?.key
-                probe?.close()
-                if (resolvedKey == null) continue
-                val existing = videoSlots[p.mediaId]
-                if (existing != null && existing.isAlive() && existing.sourceKey == resolvedKey) {
-                    existing.oesSlot.lastUsedSeq = seq
-                } else {
-                    if (existing != null) {
-                        videoSlots.remove(p.mediaId)?.release()
-                    }
-                    if (videoSlots.size < maxActiveVideoDecoders) {
-                        val freeOes = acquireOesSlot(p.mediaId, seq) ?: continue
-                        val slot = VideoDecoderSlot(p.mediaId, p.fileName, resolvedKey, freeOes, preferGpu)
-                        freeOes.ownerSlot = slot
-                        videoSlots[p.mediaId] = slot
-                        slot.start(p.entryTimeMs, false, false)
+            // Skip prewarm while an active visible video is still decoding its very first frame
+            val activeWaitingFirstFrame = activeIds.any { id ->
+                val sl = videoSlots[id]
+                sl != null && !sl.oesSlot.hasFrame
+            }
+            if (!activeWaitingFirstFrame) {
+                for (p in scene.prewarm) {
+                    if (p.mediaId.isBlank()) continue
+                    val resolvedKey = MediaStorageHelper.peekResolvedMediaKey(
+                        mediaDir, p.fileName, p.mediaId, allowProxyFallback = true
+                    ) ?: continue
+                    val existing = videoSlots[p.mediaId]
+                    if (existing != null && existing.isAlive() && existing.sourceKey == resolvedKey) {
+                        existing.oesSlot.lastUsedSeq = seq
+                    } else {
+                        if (existing != null) {
+                            videoSlots.remove(p.mediaId)?.release()
+                        }
+                        if (videoSlots.size < maxActiveVideoDecoders) {
+                            val freeOes = acquireOesSlot(p.mediaId, seq) ?: continue
+                            val slot = VideoDecoderSlot(p.mediaId, p.fileName, resolvedKey, freeOes, preferGpu)
+                            freeOes.ownerSlot = slot
+                            videoSlots[p.mediaId] = slot
+                            slot.start(p.entryTimeMs, false, false)
+                        }
                     }
                 }
             }
@@ -2723,9 +2792,9 @@ class NativeGpuPreviewView(
     }
 
     private fun ensureVideoSlot(l: LayerRenderSpec, seq: Long) {
-        val probe = MediaStorageHelper.openResolvedMedia(mediaDir, l.fileName, l.mediaId)
-        val resolvedKey = probe?.key
-        probe?.close()
+        val resolvedKey = MediaStorageHelper.peekResolvedMediaKey(
+            mediaDir, l.fileName, l.mediaId, allowProxyFallback = true
+        )
         val existing = videoSlots[l.mediaId]
         if (resolvedKey == null) {
             if (existing != null) {

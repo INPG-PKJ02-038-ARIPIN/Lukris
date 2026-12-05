@@ -568,9 +568,23 @@ export class ThreeWorldEngine {
       });
       const gridLine = new THREE.LineSegments(gridGeom, gridMat);
       gridLine.frustumCulled = false;
+      gridLine.renderOrder = 2;
       scene.add(gridLine);
       this._gridGeom = gridGeom;
       this._gridLine = gridLine;
+
+      const occluderGroup = new THREE.Group();
+      occluderGroup.renderOrder = -10;
+      scene.add(occluderGroup);
+      this._occluderGroup = occluderGroup;
+      this._occluderGeo = new THREE.PlaneGeometry(1, 1);
+      this._occluderMat = new THREE.MeshBasicMaterial({
+        colorWrite: false,
+        depthWrite: true,
+        depthTest: true,
+        side: THREE.DoubleSide
+      });
+      this._occluderPool = [];
 
       const axesGeom = new THREE.BufferGeometry();
       const axesPosAttr = new THREE.BufferAttribute(this._axesPosArr, 3);
@@ -589,6 +603,7 @@ export class ThreeWorldEngine {
       });
       const axesLine = new THREE.LineSegments(axesGeom, axesMat);
       axesLine.frustumCulled = false;
+      axesLine.renderOrder = 3;
       scene.add(axesLine);
       this._axesGeom = axesGeom;
       this._axesLine = axesLine;
@@ -936,7 +951,36 @@ export class ThreeWorldEngine {
    * Renders world-anchored grid, Red X / Blue Z floor axes, light gizmos, and hardware depth-buffered 3D Render Camera rig
    * directly into the Three.js WebGL context and composites onto the overlay 2D canvas.
    */
-  renderSceneWorldToOverlay(octx, project, mats, renderCamPose, ow, oh, isSceneView, activeLights = null) {
+  _syncOverlayOccluders(occluders) {
+    const grp = this._occluderGroup;
+    if (!grp || !this._occluderGeo || !this._occluderMat) return;
+    const list = Array.isArray(occluders) ? occluders : [];
+    const pool = this._occluderPool || (this._occluderPool = []);
+    let used = 0;
+    for (let i = 0; i < list.length; i++) {
+      const oc = list[i];
+      if (!oc || !(oc.w > 0) || !(oc.h > 0)) continue;
+      let mesh = pool[used];
+      if (!mesh) {
+        mesh = new THREE.Mesh(this._occluderGeo, this._occluderMat);
+        mesh.matrixAutoUpdate = false;
+        mesh.frustumCulled = false;
+        mesh.renderOrder = -10;
+        pool.push(mesh);
+        grp.add(mesh);
+      }
+      this.buildObject3DMatrixInto(mesh.matrix, oc.tf, oc.parentTf, true, oc.trState, oc.flipX, oc.flipY, 1);
+      mesh.matrix.scale(_tmpVec3.set(oc.w, oc.h, 1));
+      mesh.matrixWorldNeedsUpdate = true;
+      mesh.visible = true;
+      used++;
+    }
+    for (let i = used; i < pool.length; i++) {
+      pool[i].visible = false;
+    }
+  }
+
+  renderSceneWorldToOverlay(octx, project, mats, renderCamPose, ow, oh, isSceneView, activeLights = null, occluders = null) {
     if (!this.hasWebGL() || !this.renderer || !this.scene || !octx || ow <= 0 || oh <= 0) {
       return false;
     }
@@ -1062,6 +1106,7 @@ export class ThreeWorldEngine {
       this._renderCamGroup.visible = false;
     }
 
+    this._syncOverlayOccluders(occluders);
     this.renderer.render(this.scene, this.camera);
     octx.drawImage(this.canvas, 0, 0, ow, oh);
     return true;
@@ -1416,7 +1461,8 @@ export class ThreeWorldEngine {
     const emissiveInt = m3.emissiveIntensity ?? preset.emissiveIntensity ?? 0;
     const effColorHex = m3.tintColor || (presetKey === 'gold' && !m3.tintColor ? preset.tintColor : null) || baseColorHex || '#e2e8f0';
     const effOpacity = Math.max(0.05, Math.min(1, opacity * (preset.opacity ?? 1)));
-    const transparent = effOpacity < 0.99 || Boolean(mapTex);
+    const isOpaque = effOpacity >= 0.99;
+    const transparent = !isOpaque;
 
     if (presetKey === 'glass') {
       const mat = new THREE.MeshPhysicalMaterial({
@@ -1446,8 +1492,9 @@ export class ThreeWorldEngine {
       emissiveMap: emissiveInt > 0.01 ? (mapTex || null) : null,
       emissiveIntensity: emissiveInt,
       transparent,
+      depthWrite: true,
       opacity: effOpacity,
-      alphaTest: mapTex ? 0.04 : 0
+      alphaTest: mapTex ? (isOpaque ? 0.5 : 0.04) : 0
     });
   }
 
@@ -1962,8 +2009,14 @@ export class ThreeWorldEngine {
         mat.roughness = roughness;
         mat.envMapIntensity = wantGlass ? 1.55 : envInt;
         mat.opacity = effOpacity;
-        mat.transparent = wantGlass || effOpacity < 0.99 || Boolean(tex);
-        mat.alphaTest = tex ? 0.04 : 0;
+        const isOpaqueMat = !wantGlass && effOpacity >= 0.99;
+        const nextTransparent = !isOpaqueMat;
+        if (mat.transparent !== nextTransparent) {
+          mat.transparent = nextTransparent;
+          mat.needsUpdate = true;
+        }
+        mat.depthWrite = !wantGlass;
+        mat.alphaTest = tex ? (isOpaqueMat ? 0.5 : 0.04) : 0;
         if (!wantGlass && mat.emissive) {
           mat.emissive.set(emissiveInt > 0.01 ? tintHex : '#000000');
           if (mat.emissiveMap !== (emissiveInt > 0.01 ? (tex || null) : null)) {

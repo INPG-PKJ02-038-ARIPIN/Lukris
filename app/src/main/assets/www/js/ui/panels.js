@@ -2708,6 +2708,10 @@ export class PanelsUI {
     render();
 
     const ball = rootEl?.querySelector('#easePreviewBall');
+    if (this._bezierAnimRafId) {
+      cancelAnimationFrame(this._bezierAnimRafId);
+      this._bezierAnimRafId = null;
+    }
     if (ball && typeof requestAnimationFrame === 'function') {
       const sheetEl = svg.closest('.offcanvas');
       if (sheetEl && !sheetEl.dataset.bezierHideBound) {
@@ -2720,16 +2724,20 @@ export class PanelsUI {
         });
       }
       const startMs = performance.now();
+      let lastBallMs = 0;
       const tick = (now) => {
-        if (!document.body.contains(svg)) {
+        if (!document.body.contains(svg) || (sheetEl && !sheetEl.classList.contains('show') && !sheetEl.classList.contains('showing'))) {
           this._bezierAnimRafId = null;
           return;
         }
-        const cycle = ((now - startMs) % 1400) / 1400;
-        const t = cycle < 0.8 ? cycle / 0.8 : 1;
-        const eased = applyEasing(t, curMode, bez);
-        const pct = Math.max(2, Math.min(92, eased * 86 + 3));
-        ball.style.left = `${pct.toFixed(1)}%`;
+        if (now - lastBallMs >= 40) {
+          lastBallMs = now;
+          const cycle = ((now - startMs) % 1400) / 1400;
+          const t = cycle < 0.8 ? cycle / 0.8 : 1;
+          const eased = applyEasing(t, curMode, bez);
+          const pct = Math.max(2, Math.min(92, eased * 86 + 3));
+          ball.style.left = `${pct.toFixed(1)}%`;
+        }
         this._bezierAnimRafId = requestAnimationFrame(tick);
       };
       this._bezierAnimRafId = requestAnimationFrame(tick);

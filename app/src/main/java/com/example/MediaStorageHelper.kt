@@ -362,6 +362,64 @@ class MediaStorageHelper(private val context: Context) {
             return false to "missing"
         }
 
+        /**
+         * Fast, zero-IPC lookup returning the same stable source key as [openResolvedMedia]
+         * without querying ContentResolver or opening a ParcelFileDescriptor on the GL thread.
+         */
+        fun peekResolvedMediaKey(
+            mediaDir: File,
+            fileName: String,
+            mediaId: String = "",
+            allowProxyFallback: Boolean = true,
+            preferProxy: Boolean = false
+        ): String? {
+            if (preferProxy && mediaId.isNotBlank()) {
+                val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(mediaId))
+                if (proxy.exists() && proxy.isFile && proxy.length() > 1024L) {
+                    return proxy.name
+                }
+            }
+            val entry = findSourceEntry(mediaId, fileName)
+            if (entry != null) {
+                if (entry.sourceUri.isNotBlank()) {
+                    return "${entry.mediaId}_${entry.sourceUri.hashCode()}"
+                }
+                if (entry.sourcePath.isNotBlank()) {
+                    val f = File(entry.sourcePath)
+                    if (f.exists() && f.isFile && f.length() > 0L) {
+                        return "${entry.mediaId}_${f.absolutePath.hashCode()}"
+                    }
+                }
+                val candidateName = entry.fileName.ifBlank { fileName }
+                if (candidateName.isNotBlank()) {
+                    val localCopy = File(mediaDir, File(candidateName).name)
+                    if (localCopy.exists() && localCopy.isFile && localCopy.length() > 0L) {
+                        return "${entry.mediaId}_local_${localCopy.name}"
+                    }
+                }
+                if (allowProxyFallback && (entry.mediaId.isNotBlank() || mediaId.isNotBlank())) {
+                    val pid = entry.mediaId.ifBlank { mediaId }
+                    val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(pid))
+                    if (proxy.exists() && proxy.isFile && proxy.length() > 0L) {
+                        return proxy.name
+                    }
+                }
+            }
+            if (fileName.isNotBlank()) {
+                val direct = File(mediaDir, File(fileName).name)
+                if (direct.exists() && direct.isFile && direct.length() > 0L) {
+                    return direct.name
+                }
+            }
+            if (allowProxyFallback && mediaId.isNotBlank()) {
+                val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(mediaId))
+                if (proxy.exists() && proxy.isFile && proxy.length() > 0L) {
+                    return proxy.name
+                }
+            }
+            return null
+        }
+
         fun openResolvedMedia(
             mediaDir: File,
             fileName: String,

@@ -2432,46 +2432,6 @@ class MotionFlowApp {
         this.isNativeGpuPreviewActive &&
         this._nativeSceneOffloadActive &&
         this._nativeFullOffload &&
-        this.renderer._nativeStaticScene?.hasEnv &&
-        window.AndroidBridge?.updateNativeParticleFrame
-      ) {
-        const pDelta = this.renderer.buildNativeParticleTimeDelta?.(
-          activeProject,
-          activeFrame,
-          this.mediaMap,
-          true,
-          isFlat2DPreview
-        );
-        if (pDelta) {
-          let applied = false;
-          try {
-            applied = Boolean(
-              window.AndroidBridge.updateNativeParticleFrame(
-                true,
-                pDelta.packedTimes,
-                pDelta.batchHeaderJson,
-                pDelta.packedFloatsBase64
-              )
-            );
-          } catch {
-            applied = false;
-          }
-          if (applied) {
-            if (this.renderer._overlayWasDirty) {
-              this.renderer.drawOverlay(activeProject, activeFrame, this.selectedLayerId);
-            }
-            this._lastPlaybackRenderPerfMs = performance.now();
-            return;
-          }
-          this.renderer.invalidateNativeStaticScene?.();
-        }
-      }
-
-      if (
-        isNativePlaying &&
-        this.isNativeGpuPreviewActive &&
-        this._nativeSceneOffloadActive &&
-        this._nativeFullOffload &&
         window.AndroidBridge?.updateNativePreviewTimes
       ) {
         const delta = this.renderer.buildNativeTimeDelta?.(
@@ -2855,20 +2815,31 @@ class MotionFlowApp {
     const cycleMs = span * frameMs + holdMs;
     const startMs = performance.now();
     let lastSeekFrame = -9999;
+    let lastRenderedFrame = -9999;
+    let lastRenderNow = 0;
+    const minRenderIntervalMs = fps > 35 ? 28 : 0;
 
     const step = (now) => {
       if (!this._templatePreview || this._templatePreview.token !== token) return;
       try {
+        if (minRenderIntervalMs > 0 && (now - lastRenderNow) < minRenderIntervalMs) {
+          state.rafId = requestAnimationFrame(step);
+          return;
+        }
         const elapsedInCycle = (now - startMs) % Math.max(200, cycleMs);
         const rawStep = elapsedInCycle / frameMs;
         state.isHolding = rawStep > span;
-        const curF = Math.min(winEnd, Number((winStart + Math.min(span, rawStep)).toFixed(2)));
-        state.previewFrame = curF;
-        if (!this._nativeFullOffload && Math.abs(curF - lastSeekFrame) >= 2) {
-          lastSeekFrame = curF;
-          this.renderer.seekVideosForFrame(previewProject, curF, this.mediaMap, false).catch(() => {});
+        const curF = Math.min(winEnd, Math.round(winStart + Math.min(span, rawStep)));
+        if (curF !== lastRenderedFrame) {
+          lastRenderedFrame = curF;
+          lastRenderNow = now;
+          state.previewFrame = curF;
+          if (!this._nativeFullOffload && Math.abs(curF - lastSeekFrame) >= 2) {
+            lastSeekFrame = curF;
+            this.renderer.seekVideosForFrame(previewProject, curF, this.mediaMap, false).catch(() => {});
+          }
+          this.renderPreview();
         }
-        this.renderPreview();
       } catch (err) {
         console.warn('Template preview step recovery:', err);
       }
@@ -4261,6 +4232,90 @@ class MotionFlowApp {
     if (el && text) el.textContent = text;
   }
 
+  _schedule3DSceneCamSmooth(patch) {
+    const sc = this.viewport3D?.sceneCam;
+    if (!sc || !patch) return;
+    if (!this._sceneCamGestureTarget) {
+      this._sceneCamGestureTarget = {
+        x: Number(sc.x) || 0,
+        y: Number(sc.y) || 0,
+        z: Number(sc.z) || 0,
+        rotX: Number(sc.rotX) || 0,
+        rotY: Number(sc.rotY) || 0,
+        rotZ: Number(sc.rotZ) || 0,
+        zoom: this._safePositiveZoom(sc.zoom || 1)
+      };
+    }
+    const tgt = this._sceneCamGestureTarget;
+    if (Number.isFinite(patch.x)) tgt.x = patch.x;
+    if (Number.isFinite(patch.y)) tgt.y = patch.y;
+    if (Number.isFinite(patch.z)) tgt.z = patch.z;
+    if (Number.isFinite(patch.rotX)) tgt.rotX = patch.rotX;
+    if (Number.isFinite(patch.rotY)) tgt.rotY = patch.rotY;
+    if (Number.isFinite(patch.rotZ)) tgt.rotZ = patch.rotZ;
+    if (Number.isFinite(patch.zoom)) tgt.zoom = this._safePositiveZoom(patch.zoom);
+
+    if (this._sceneCamGestureRaf) return;
+    this._sceneCamGestureLastTs = performance.now();
+    const step = (now) => {
+      this._sceneCamGestureRaf = 0;
+      const goal = this._sceneCamGestureTarget;
+      const cur = this.viewport3D?.sceneCam;
+      if (!goal || !cur || !this.viewport3D?.enabled || this.viewport3D?.viewMode !== 'scene') {
+        this._sceneCamGestureTarget = null;
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0.001, (now - (this._sceneCamGestureLastTs || now)) / 1000));
+      this._sceneCamGestureLastTs = now;
+      // Exponential smoothing: responsive under finger, zero micro-jitter, gentle glide-out
+      const k = 1 - Math.exp(-dt * 28);
+
+      const curLogZ = Math.log(this._safePositiveZoom(cur.zoom || 1));
+      const goalLogZ = Math.log(this._safePositiveZoom(goal.zoom || 1));
+      const nextLogZ = curLogZ + (goalLogZ - curLogZ) * k;
+
+      cur.x = (Number(cur.x) || 0) + (goal.x - (Number(cur.x) || 0)) * k;
+      cur.y = (Number(cur.y) || 0) + (goal.y - (Number(cur.y) || 0)) * k;
+      cur.z = (Number(cur.z) || 0) + (goal.z - (Number(cur.z) || 0)) * k;
+      cur.rotX = (Number(cur.rotX) || 0) + (goal.rotX - (Number(cur.rotX) || 0)) * k;
+      cur.rotY = (Number(cur.rotY) || 0) + (goal.rotY - (Number(cur.rotY) || 0)) * k;
+      cur.rotZ = (Number(cur.rotZ) || 0) + (goal.rotZ - (Number(cur.rotZ) || 0)) * k;
+      cur.zoom = Math.exp(nextLogZ);
+
+      const settled =
+        Math.abs(goal.x - cur.x) < 0.15 &&
+        Math.abs(goal.y - cur.y) < 0.15 &&
+        Math.abs(goal.z - cur.z) < 0.15 &&
+        Math.abs(goal.rotX - cur.rotX) < 0.04 &&
+        Math.abs(goal.rotY - cur.rotY) < 0.04 &&
+        Math.abs(goal.rotZ - cur.rotZ) < 0.04 &&
+        Math.abs(goalLogZ - nextLogZ) < 0.0015;
+
+      if (settled) {
+        cur.x = goal.x;
+        cur.y = goal.y;
+        cur.z = goal.z;
+        cur.rotX = goal.rotX;
+        cur.rotY = goal.rotY;
+        cur.rotZ = goal.rotZ;
+        cur.zoom = goal.zoom;
+        this._sceneCamGestureTarget = null;
+      }
+
+      const axisLock = this.viewport3D?.axisLock || 'free';
+      const axisTag = axisLock === 'free' ? '' : `${axisLock.toUpperCase()} · `;
+      this.set3DHudReadout(
+        `SCENE · ${axisTag}Pos (${Math.round(cur.x || 0)}, ${Math.round(cur.y || 0)}, ${Math.round(cur.z || 0)}) · Y:${Math.round(cur.rotY)}° X:${Math.round(cur.rotX)}°`
+      );
+      this.renderPreview();
+
+      if (!settled) {
+        this._sceneCamGestureRaf = requestAnimationFrame(step);
+      }
+    };
+    this._sceneCamGestureRaf = requestAnimationFrame(step);
+  }
+
   keyframeCameraAtPlayhead() {
     if (this._pending3DCamPose) {
       this.commitPending3DCameraKeyframe();
@@ -4299,6 +4354,11 @@ class MotionFlowApp {
       cancelAnimationFrame(this._camSmoothRaf);
       this._camSmoothRaf = 0;
       this._camSmoothGoal = null;
+    }
+    if (this._sceneCamGestureRaf) {
+      cancelAnimationFrame(this._sceneCamGestureRaf);
+      this._sceneCamGestureRaf = 0;
+      this._sceneCamGestureTarget = null;
     }
     this.renderer?.hide3DOriginAndCamBadges?.();
     if (this.viewport3D?.viewMode === 'scene') {
@@ -9389,12 +9449,7 @@ class MotionFlowApp {
         const nextY = gesture.curY;
         const nextZ = gesture.curZ;
         if (isSceneView) {
-          this.viewport3D.sceneCam.zoom = nextZoom;
-          this.viewport3D.sceneCam.x = nextX;
-          this.viewport3D.sceneCam.y = nextY;
-          this.viewport3D.sceneCam.z = nextZ;
-          this.syncViewport3DUI();
-          this.renderPreview();
+          this._schedule3DSceneCamSmooth({ zoom: nextZoom, x: nextX, y: nextY, z: nextZ });
           return;
         }
         const canKeyNow = !staged3DOnly && (!this.isPlaying || Math.abs(this.currentFrame - (gesture.lastRecFrame ?? -999)) >= 2);
@@ -9434,10 +9489,7 @@ class MotionFlowApp {
         const nextRY = axisLock === 'x' ? (gesture.origCam.rotY || 0) : Number(((gesture.origCam.rotY || 0) + dx * degPerPx).toFixed(1));
         const nextRX = axisLock === 'y' ? (gesture.origCam.rotX || 0) : Number(((gesture.origCam.rotX || 0) + dy * degPerPx).toFixed(1));
         if (gesture.isSceneView) {
-          this.viewport3D.sceneCam.rotY = nextRY;
-          this.viewport3D.sceneCam.rotX = nextRX;
-          this.syncViewport3DUI();
-          this.renderPreview();
+          this._schedule3DSceneCamSmooth({ rotY: nextRY, rotX: nextRX });
           return;
         }
         const canKeyNow = !gesture.staged3DOnly && (!this.isPlaying || Math.abs(this.currentFrame - (gesture.lastRecFrame ?? -999)) >= 2);
@@ -9542,9 +9594,7 @@ class MotionFlowApp {
             rotZ: Number(nextRot.rotZ.toFixed(1))
           };
           if (gesture.isSceneView) {
-            Object.assign(this.viewport3D.sceneCam, rotPayload);
-            this.syncViewport3DUI();
-            this.renderPreview();
+            this._schedule3DSceneCamSmooth(rotPayload);
           } else {
             const canKeyNow = !gesture.staged3DOnly && (!this.isPlaying || Math.abs(this.currentFrame - (gesture.lastRecFrame ?? -999)) >= 2);
             this.setCameraProps(rotPayload, false, gesture.staged3DOnly ? false : (canKeyNow ? null : false));
@@ -9564,10 +9614,7 @@ class MotionFlowApp {
         const nextRY = axisLock === 'x' ? (gesture.origCam.rotY || 0) : Number(((gesture.origCam.rotY || 0) + dx * 0.65).toFixed(1));
         const nextRX = axisLock === 'y' ? (gesture.origCam.rotX || 0) : Number(((gesture.origCam.rotX || 0) + dy * 0.65).toFixed(1));
         if (gesture.isSceneView) {
-          this.viewport3D.sceneCam.rotY = nextRY;
-          this.viewport3D.sceneCam.rotX = nextRX;
-          this.syncViewport3DUI();
-          this.renderPreview();
+          this._schedule3DSceneCamSmooth({ rotY: nextRY, rotX: nextRX });
         } else {
           const canKeyNow = !gesture.staged3DOnly && (!this.isPlaying || Math.abs(this.currentFrame - (gesture.lastRecFrame ?? -999)) >= 2);
           const rotUpdates = {};
@@ -10760,8 +10807,9 @@ class MotionFlowApp {
     this.stopSettingsTelemetryMonitor();
     this.sampleAndRenderTelemetry();
     this._settingsMonitorTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       this.sampleAndRenderTelemetry();
-    }, 1000);
+    }, 1500);
   }
 
   stopSettingsTelemetryMonitor() {

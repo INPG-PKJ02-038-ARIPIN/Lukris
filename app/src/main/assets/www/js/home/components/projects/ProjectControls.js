@@ -1,20 +1,29 @@
 import { escapeHtml } from '../../coreEngine.js';
 
-export function renderProjectSearchBar(searchQuery = '') {
+export function renderProjectSearchOverlay(searchQuery = '') {
+  const hasQuery = Boolean(searchQuery);
   return `
-    <div class="lk-project-search-row mb-2">
-      <div class="lk-search-wrap">
-        <i class="bi bi-search lk-search-icon" aria-hidden="true"></i>
-        <input
-          id="inpHeaderSearch"
-          type="search"
-          class="lk-search-input"
-          placeholder="Search projects..."
-          value="${escapeHtml(searchQuery || '')}"
-          aria-label="Search projects"
-          autocomplete="off" />
-        <button type="button" id="btnClearHeaderSearch" class="lk-search-clear ${searchQuery ? '' : 'd-none'}" aria-label="Clear search"><i class="bi bi-x"></i></button>
-        <kbd id="kbdHeaderSearch" class="lk-search-kbd d-none ${searchQuery ? '' : 'd-lg-inline-flex'}">/</kbd>
+    <div id="lkSearchOverlay" class="lk-search-overlay d-none" hidden role="dialog" aria-modal="false" aria-label="Cari project">
+      <div class="lk-search-overlay-box">
+        <div class="lk-search-wrap">
+          <i class="bi bi-search lk-search-icon" aria-hidden="true"></i>
+          <input
+            id="inpHeaderSearch"
+            type="search"
+            class="lk-search-input"
+            placeholder="Cari project..."
+            value="${escapeHtml(searchQuery || '')}"
+            aria-label="Cari project"
+            autocomplete="off" />
+          <button
+            type="button"
+            id="btnClearHeaderSearch"
+            class="lk-search-clear ${hasQuery ? '' : 'is-empty'}"
+            title="Hapus teks pencarian"
+            aria-label="Hapus teks pencarian">
+            <i class="bi bi-x-lg"></i>
+          </button>
+        </div>
       </div>
     </div>
   `;
@@ -27,9 +36,11 @@ export function renderProjectControls({
   sortBy = 'updatedAt',
   filterType = 'all',
   favoritesOnly = false,
+  searchQuery = '',
   showViewAll = true,
   isTrash = false
 }) {
+  const hasQuery = Boolean(searchQuery);
   return `
     <div class="lk-section-head d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
       <div class="d-flex align-items-center gap-2">
@@ -59,12 +70,33 @@ export function renderProjectControls({
             aria-pressed="${favoritesOnly ? 'true' : 'false'}">
             <i class="bi ${favoritesOnly ? 'bi-star-fill' : 'bi-star'} me-1"></i>Favorites
           </button>
+
+          <button type="button"
+            id="btnToggleSearchOverlay"
+            class="lk-chip-btn lk-search-trigger-btn ${hasQuery ? 'active' : ''}"
+            data-action="open-search-overlay"
+            title="Cari project"
+            aria-label="Cari project"
+            aria-expanded="false"
+            aria-controls="lkSearchOverlay">
+            <i class="bi bi-search"></i>
+          </button>
         ` : `
           ${totalCount > 0 ? `
             <button type="button" class="btn btn-sm btn-outline-danger lk-btn-xs" data-action="empty-trash">
               <i class="bi bi-trash3 me-1"></i>Empty Trash
             </button>
           ` : ''}
+          <button type="button"
+            id="btnToggleSearchOverlay"
+            class="lk-chip-btn lk-search-trigger-btn ${hasQuery ? 'active' : ''}"
+            data-action="open-search-overlay"
+            title="Cari project"
+            aria-label="Cari project"
+            aria-expanded="false"
+            aria-controls="lkSearchOverlay">
+            <i class="bi bi-search"></i>
+          </button>
         `}
 
         <select id="selProjectSort" class="lk-select-sm" aria-label="Sort projects">

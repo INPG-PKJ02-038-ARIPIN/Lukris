@@ -581,7 +581,18 @@ class MainActivity : ComponentActivity() {
                             }
 
                             webView = this
-                            loadUrl(MediaStorageHelper.BASE_URL)
+                            val launchStamp = runCatching {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    ctx.packageManager.getPackageInfo(
+                                        ctx.packageName,
+                                        PackageManager.PackageInfoFlags.of(0)
+                                    ).lastUpdateTime
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    ctx.packageManager.getPackageInfo(ctx.packageName, 0).lastUpdateTime
+                                }
+                            }.getOrDefault(0L)
+                            loadUrl("${MediaStorageHelper.BASE_URL}?v=$launchStamp")
                         }
                         container.addView(wv)
                         container

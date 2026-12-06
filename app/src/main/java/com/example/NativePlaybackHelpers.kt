@@ -281,6 +281,235 @@ object NativePlaybackHelpers {
         return neededSlotCount > 0 && activeSlotCount > neededSlotCount
     }
 
+    data class SamplerUnitBindings(
+        val mainTexUnit: Int,
+        val lutTexUnit: Int,
+        val aiMaskTexUnit: Int,
+        val lutBindTexId: Int,
+        val aiMaskBindTexId: Int
+    ) {
+        val hasSeparateUnits: Boolean
+            get() = mainTexUnit != lutTexUnit &&
+                mainTexUnit != aiMaskTexUnit &&
+                lutTexUnit != aiMaskTexUnit
+    }
+
+    /**
+     * Enforces distinct GL texture units for `uTex` (unit 0), `uLutTex` (unit 1), and `uAiMaskTex` (unit 2)
+     * and supplies a valid 2D dummy texture whenever LUT or AI mask is inactive so OpenGL ES 2.0
+     * never sees `samplerExternalOES` and `sampler2D` bound to the same texture image unit (`0`),
+     * which causes GL_INVALID_OPERATION / blank video on strict drivers such as Mali-G52 MC2.
+     */
+    fun resolveSamplerUnitAssignments(
+        lutActive: Boolean,
+        lutTexId: Int,
+        aiMaskActive: Boolean,
+        aiMaskTexId: Int,
+        dummy2dTexId: Int
+    ): SamplerUnitBindings {
+        val resolvedLutTex = if (lutActive && lutTexId > 0) lutTexId else dummy2dTexId
+        val resolvedAiMaskTex = if (aiMaskActive && aiMaskTexId > 0) aiMaskTexId else dummy2dTexId
+        return SamplerUnitBindings(
+            mainTexUnit = 0,
+            lutTexUnit = 1,
+            aiMaskTexUnit = 2,
+            lutBindTexId = resolvedLutTex,
+            aiMaskBindTexId = resolvedAiMaskTex
+        )
+    }
+
+    /**
+     * Checks that a 4x4 SurfaceTexture transform matrix is finite and non-degenerate.
+     */
+    fun isTransformMatrixValid(matrix: FloatArray?): Boolean {
+        if (matrix == null || matrix.size != 16) return false
+        for (i in 0 until 16) {
+            if (!matrix[i].isFinite()) return false
+        }
+        val scaleMag = abs(matrix[0]) + abs(matrix[1]) + abs(matrix[4]) + abs(matrix[5])
+        return scaleMag > 1e-4f
+    }
+
+    /**
+     * Guards OES SurfaceTexture slots so no two decoders can bind the same SurfaceTexture simultaneously.
+     */
+    fun canClaimOesSlot(
+        boundMediaId: String?,
+        inUseByDecoder: Boolean,
+        hasOwnerSlot: Boolean
+    ): Boolean {
+        return boundMediaId == null && !inUseByDecoder && !hasOwnerSlot
+    }
+
+    /**
+     * Separates proxy asset readiness from decoded GPU frame readiness.
+     */
+    fun isDecodedFrameReady(
+        hasActiveOwner: Boolean,
+        hasFrame: Boolean
+    ): Boolean {
+        return hasActiveOwner && hasFrame
+    }
+
+    data class VideoLayerSlotRequest(
+        val slotKey: String,
+        val mediaId: String,
+        val layerId: String,
+        val timeMs: Long,
+        val priorityScore: Float,
+        val isBackgroundBlur: Boolean = false
+    )
+
+    data class VideoDecoderAllocation(
+        val slotKey: String,
+        val mediaId: String,
+        val layerId: String,
+        val useLiveDecoder: Boolean,
+        val allowHardware: Boolean,
+        val preferProxyOverflow: Boolean,
+        val fallbackToBitmap: Boolean,
+        val isPrimaryForeground: Boolean
+    )
+
+    /**
+     * Detects which mediaIds appear concurrently in the same frame at timestamps diverging
+     * by more than [toleranceMs] (e.g. split-screen clones of the same footage or overlapping
+     * self-transitions). Single-time / sequential cuts do not diverge and keep shared keys.
+     */
+    fun findDivergentConcurrentMediaIds(
+        entries: List<Pair<String, Long>>,
+        toleranceMs: Long = 120L
+    ): Set<String> {
+        if (entries.size < 2) return emptySet()
+        val bounds = HashMap<String, LongArray>()
+        for ((mediaId, timeMs) in entries) {
+            if (mediaId.isBlank()) continue
+            val t = max(0L, timeMs)
+            val pair = bounds[mediaId]
+            if (pair == null) {
+                bounds[mediaId] = longArrayOf(t, t)
+            } else {
+                if (t < pair[0]) pair[0] = t
+                if (t > pair[1]) pair[1] = t
+            }
+        }
+        val divergent = HashSet<String>()
+        for ((mediaId, range) in bounds) {
+            if (range[1] - range[0] > toleranceMs) {
+                divergent.add(mediaId)
+            }
+        }
+        return divergent
+    }
+
+    /**
+     * Resolves decoder slot key. Reuses [mediaId] when only one effective timestamp is active
+     * so cut transitions and background blur remain zero-stutter, and isolates per-layer keys
+     * (`mediaId#layerId`) when the same footage plays simultaneously at divergent offsets.
+     */
+    fun resolveVideoSlotKey(
+        mediaId: String,
+        layerId: String,
+        hasDivergentConcurrentTime: Boolean,
+        isBackgroundBlur: Boolean = false,
+        primaryLayerIdForBg: String? = null
+    ): String {
+        if (!hasDivergentConcurrentTime || mediaId.isBlank()) return mediaId
+        if (isBackgroundBlur) {
+            val targetId = primaryLayerIdForBg?.takeIf { it.isNotBlank() } ?: layerId
+            return if (targetId.isBlank()) mediaId else "$mediaId#$targetId"
+        }
+        return if (layerId.isBlank()) mediaId else "$mediaId#$layerId"
+    }
+
+    /**
+     * Computes a safe concurrent hardware MediaCodec budget reserving headroom against vendor
+     * codec exhaustion (`ERROR_INSUFFICIENT_RESOURCE` / `NO_MEMORY`) on 10-20 clip timelines.
+     */
+    fun computeSafeHwDecoderBudget(
+        reportedMaxInstances: Int,
+        lowRamDevice: Boolean
+    ): Int {
+        if (reportedMaxInstances <= 0) {
+            return if (lowRamDevice) 2 else 3
+        }
+        val cap = if (lowRamDevice) 3 else 4
+        return (reportedMaxInstances - 1).coerceIn(2, cap)
+    }
+
+    /**
+     * Allocates concurrent video layers across:
+     * 1) Top prioritized layers -> live Hardware MediaCodec (zero-copy OES) up to [maxConcurrentHwDecoders]
+     * 2) Secondary active layers -> live Software MediaCodec + Proxy preference up to [maxLiveDecoders]
+     * 3) Overflow concurrent layers (#N+1..20) -> async scaled bitmap frame fallback without blank frames
+     */
+    fun planMultiVideoDecoderAllocations(
+        requests: List<VideoLayerSlotRequest>,
+        preferGpu: Boolean,
+        maxConcurrentHwDecoders: Int,
+        maxLiveDecoders: Int
+    ): Map<String, VideoDecoderAllocation> {
+        if (requests.isEmpty()) return emptyMap()
+        val safeLiveLimit = max(1, maxLiveDecoders)
+        val safeHwLimit = if (preferGpu) max(0, minOf(maxConcurrentHwDecoders, safeLiveLimit)) else 0
+
+        val deduped = LinkedHashMap<String, VideoLayerSlotRequest>(requests.size)
+        for (req in requests) {
+            if (req.slotKey.isBlank() || req.mediaId.isBlank()) continue
+            val existing = deduped[req.slotKey]
+            if (existing == null ||
+                req.priorityScore > existing.priorityScore ||
+                (!req.isBackgroundBlur && existing.isBackgroundBlur && req.priorityScore == existing.priorityScore)
+            ) {
+                deduped[req.slotKey] = req
+            }
+        }
+        if (deduped.isEmpty()) return emptyMap()
+
+        val sorted = deduped.values.sortedByDescending { it.priorityScore }
+        val result = LinkedHashMap<String, VideoDecoderAllocation>(sorted.size)
+        var liveCount = 0
+        var hwCount = 0
+        var primaryAssigned = false
+
+        for (req in sorted) {
+            if (liveCount < safeLiveLimit) {
+                val allowHw = preferGpu && hwCount < safeHwLimit
+                if (allowHw) hwCount++
+                liveCount++
+                val isPrimary = !req.isBackgroundBlur && !primaryAssigned
+                if (isPrimary) primaryAssigned = true
+                result[req.slotKey] = VideoDecoderAllocation(
+                    slotKey = req.slotKey,
+                    mediaId = req.mediaId,
+                    layerId = req.layerId,
+                    useLiveDecoder = true,
+                    allowHardware = allowHw,
+                    preferProxyOverflow = !allowHw,
+                    fallbackToBitmap = false,
+                    isPrimaryForeground = isPrimary
+                )
+            } else {
+                result[req.slotKey] = VideoDecoderAllocation(
+                    slotKey = req.slotKey,
+                    mediaId = req.mediaId,
+                    layerId = req.layerId,
+                    useLiveDecoder = false,
+                    allowHardware = false,
+                    preferProxyOverflow = true,
+                    fallbackToBitmap = true,
+                    isPrimaryForeground = false
+                )
+            }
+        }
+        return result
+    }
+
+    fun computeVideoFallbackBucket(timeMs: Long, isPlaying: Boolean): Long {
+        val safeMs = max(0L, timeMs)
+        return if (isPlaying) safeMs / 450L else safeMs / 120L
+    }
+
     const val BAKED_STRIDE = 26
     const val PARTICLE_STRIDE = 26
 

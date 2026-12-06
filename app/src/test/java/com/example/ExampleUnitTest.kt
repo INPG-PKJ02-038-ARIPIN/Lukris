@@ -622,5 +622,152 @@ class ExampleUnitTest {
     assertTrue(pausedPreroll.shouldRender)
     assertFalse("Paused seek must keep seekInFlight active until target PTS arrives", pausedPreroll.clearSeekInFlight)
   }
+
+  @Test
+  fun nativePlaybackHelpers_oesSamplerUnitsAndSecondVideoDiagnostics() {
+    // 1. Even when LUT and AI mask are inactive, sampler units MUST remain distinct (0, 1, 2)
+    // and bind a valid GL_TEXTURE_2D dummy texture so samplerExternalOES never collides on unit 0.
+    val dummyId = 42
+    val inactiveBindings = NativePlaybackHelpers.resolveSamplerUnitAssignments(
+      lutActive = false,
+      lutTexId = 0,
+      aiMaskActive = false,
+      aiMaskTexId = 0,
+      dummy2dTexId = dummyId
+    )
+    assertTrue(inactiveBindings.hasSeparateUnits)
+    assertEquals(0, inactiveBindings.mainTexUnit)
+    assertEquals(1, inactiveBindings.lutTexUnit)
+    assertEquals(2, inactiveBindings.aiMaskTexUnit)
+    assertEquals(dummyId, inactiveBindings.lutBindTexId)
+    assertEquals(dummyId, inactiveBindings.aiMaskBindTexId)
+
+    val activeBindings = NativePlaybackHelpers.resolveSamplerUnitAssignments(
+      lutActive = true,
+      lutTexId = 101,
+      aiMaskActive = true,
+      aiMaskTexId = 202,
+      dummy2dTexId = dummyId
+    )
+    assertTrue(activeBindings.hasSeparateUnits)
+    assertEquals(101, activeBindings.lutBindTexId)
+    assertEquals(202, activeBindings.aiMaskBindTexId)
+
+    // 2. Non-neutral auto-matched FX (as applied to a second video added after video 1) routes off oesFastProgram onto oesProgram
+    assertFalse(
+      NativePlaybackHelpers.isPlainShaderPass(
+        brightness = 0.03f, contrast = 1.04f, saturation = 0.96f,
+        temperature = 0.02f, tint = 0f, exposure = 0.05f, highlights = 0f, shadows = 0f, fade = 0f,
+        sharpen = 0f, superResolution = 0f, blur = 0f, vignette = 0f, grain = 0f,
+        chromaOn = 0f, outlineW = 0f, maskType = 0f,
+        cropL = 0f, cropT = 0f, cropR = 0f, cropB = 0f,
+        stabDx = 0f, stabDy = 0f, stabRot = 0f, stabScale = 1f, stabShearX = 0f, hasStabMesh = false,
+        wipeType = 0f, hasVfx = false, hasHsl = false, tintOn = false, lutActive = false, aiSegOn = false
+      )
+    )
+
+    // 3. Single-owner SurfaceTexture claim guard + decoded-frame vs proxy readiness + matrix check
+    assertTrue(NativePlaybackHelpers.canClaimOesSlot(boundMediaId = null, inUseByDecoder = false, hasOwnerSlot = false))
+    assertFalse(NativePlaybackHelpers.canClaimOesSlot(boundMediaId = "vid_1", inUseByDecoder = false, hasOwnerSlot = false))
+    assertFalse(NativePlaybackHelpers.canClaimOesSlot(boundMediaId = null, inUseByDecoder = true, hasOwnerSlot = false))
+    assertFalse(NativePlaybackHelpers.canClaimOesSlot(boundMediaId = null, inUseByDecoder = false, hasOwnerSlot = true))
+
+    assertFalse(NativePlaybackHelpers.isDecodedFrameReady(hasActiveOwner = false, hasFrame = true))
+    assertFalse(NativePlaybackHelpers.isDecodedFrameReady(hasActiveOwner = true, hasFrame = false))
+    assertTrue(NativePlaybackHelpers.isDecodedFrameReady(hasActiveOwner = true, hasFrame = true))
+
+    val identity = floatArrayOf(
+      1f, 0f, 0f, 0f,
+      0f, 1f, 0f, 0f,
+      0f, 0f, 1f, 0f,
+      0f, 0f, 0f, 1f
+    )
+    assertTrue(NativePlaybackHelpers.isTransformMatrixValid(identity))
+    assertFalse(NativePlaybackHelpers.isTransformMatrixValid(FloatArray(16)))
+    assertFalse(NativePlaybackHelpers.isTransformMatrixValid(floatArrayOf(Float.NaN, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f)))
+  }
+
+  @Test
+  fun nativePlaybackHelpers_scaleTenToTwentyConcurrentVideos() {
+    // 1. Safe HW decoder budget reserves headroom on MediaTek / mobile SoCs
+    assertEquals(3, NativePlaybackHelpers.computeSafeHwDecoderBudget(reportedMaxInstances = 4, lowRamDevice = false))
+    assertEquals(4, NativePlaybackHelpers.computeSafeHwDecoderBudget(reportedMaxInstances = 8, lowRamDevice = false))
+    assertEquals(3, NativePlaybackHelpers.computeSafeHwDecoderBudget(reportedMaxInstances = 8, lowRamDevice = true))
+    assertEquals(2, NativePlaybackHelpers.computeSafeHwDecoderBudget(reportedMaxInstances = 0, lowRamDevice = true))
+
+    // 2. Divergent concurrent timestamps on the SAME mediaId isolate slot keys while matching times share
+    val sameTimeDivergent = NativePlaybackHelpers.findDivergentConcurrentMediaIds(
+      listOf("m1" to 1200L, "m1" to 1240L, "m2" to 500L)
+    )
+    assertTrue(sameTimeDivergent.isEmpty())
+    assertEquals("m1", NativePlaybackHelpers.resolveVideoSlotKey("m1", "layer_a", hasDivergentConcurrentTime = false))
+
+    val splitCloneDivergent = NativePlaybackHelpers.findDivergentConcurrentMediaIds(
+      listOf("m1" to 1200L, "m1" to 5400L, "m2" to 500L)
+    )
+    assertTrue(splitCloneDivergent.contains("m1"))
+    assertFalse(splitCloneDivergent.contains("m2"))
+    assertEquals("m1#layer_a", NativePlaybackHelpers.resolveVideoSlotKey("m1", "layer_a", hasDivergentConcurrentTime = true))
+    assertEquals(
+      "m1#layer_a",
+      NativePlaybackHelpers.resolveVideoSlotKey(
+        mediaId = "m1",
+        layerId = "__bg_blur__",
+        hasDivergentConcurrentTime = true,
+        isBackgroundBlur = true,
+        primaryLayerIdForBg = "layer_a"
+      )
+    )
+
+    // 3. 20 concurrent video layers + 1 background blur layer planned cleanly without HW exhaustion:
+    //    - Top 3 -> HW MediaCodec (OES)
+    //    - Slots 4..9 -> SW MediaCodec + Proxy preference
+    //    - Slots 10..21 -> Bitmap frame fallback (never blank)
+    val requests = ArrayList<NativePlaybackHelpers.VideoLayerSlotRequest>(21)
+    requests.add(
+      NativePlaybackHelpers.VideoLayerSlotRequest(
+        slotKey = "m_bg",
+        mediaId = "m_bg",
+        layerId = "__bg_blur__",
+        timeMs = 100L,
+        priorityScore = 50f,
+        isBackgroundBlur = true
+      )
+    )
+    for (i in 1..20) {
+      requests.add(
+        NativePlaybackHelpers.VideoLayerSlotRequest(
+          slotKey = "m_$i",
+          mediaId = "m_$i",
+          layerId = "layer_$i",
+          timeMs = i * 250L,
+          priorityScore = 1000f + i * 10f,
+          isBackgroundBlur = false
+        )
+      )
+    }
+    val plan = NativePlaybackHelpers.planMultiVideoDecoderAllocations(
+      requests = requests,
+      preferGpu = true,
+      maxConcurrentHwDecoders = 3,
+      maxLiveDecoders = 9
+    )
+    assertEquals(21, plan.size)
+    val hwAlloc = plan.values.filter { it.useLiveDecoder && it.allowHardware }
+    val swProxyAlloc = plan.values.filter { it.useLiveDecoder && !it.allowHardware }
+    val bitmapAlloc = plan.values.filter { !it.useLiveDecoder && it.fallbackToBitmap }
+    assertEquals(3, hwAlloc.size)
+    assertEquals(6, swProxyAlloc.size)
+    assertEquals(12, bitmapAlloc.size)
+    assertTrue("Top foreground clip m_20 must receive primary HW slot", plan["m_20"]?.allowHardware == true)
+    assertTrue("Top foreground clip m_20 must be primary foreground", plan["m_20"]?.isPrimaryForeground == true)
+    assertTrue("SW overflow slots must prefer proxy stream", swProxyAlloc.all { it.preferProxyOverflow })
+    assertTrue("Low-priority bg blur + overflow clips must fall back to bitmap instead of blanking", plan["m_bg"]?.fallbackToBitmap == true)
+
+    // 4. Fallback frame bucket quantization balances smoothness when paused vs playing
+    assertEquals(2L, NativePlaybackHelpers.computeVideoFallbackBucket(900L, isPlaying = true))
+    assertEquals(8L, NativePlaybackHelpers.computeVideoFallbackBucket(960L, isPlaying = false))
+  }
 }
+
 

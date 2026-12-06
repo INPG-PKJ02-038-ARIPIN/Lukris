@@ -462,6 +462,12 @@ export function buildDiagnosticReportText(m, appState = {}, history = [], merged
   lines.push(`Source Codec/Res/FPS: ${fmtVal(m?.sourceCodec)} · ${fmtVal(m?.sourceRes)} · ${sourceFpsNum !== null ? `${sourceFpsNum} FPS` : 'N/A'}`);
   lines.push(`Active Decoders     : ${m?.activeDecoders ?? 0}/${m?.maxDecoders ?? 0} (HW=${m?.hwActiveDecoders ?? 0}, SW=${m?.swActiveDecoders ?? 0}) ${m?.activeCodecNames || ''}`);
   lines.push(`Proxy Status        : ${m?.proxyActive ? 'Active' : 'Off (Original)'} · Proxy Res: ${fmtVal(m?.proxyRes)} · Ready: ${m?.proxyReadyCount ?? 0}, Queue: ${m?.proxyQueuedCount ?? 0}`);
+  lines.push(`Compositor / GL     : Layer=${fmtVal(m?.compositorLastVideoLayerId)} · Tex=${m?.compositorLastTexId ?? 0}(${fmtVal(m?.compositorLastTexTarget)}) · Shader=${fmtVal(m?.compositorLastShaderMode)} · Visible=${Boolean(m?.compositorVideoLayerVisible)} · Draws=${m?.videoDrawCallCount ?? 0} · PassOK=${m?.lastRenderPassOk !== false} · GLerr=${fmtVal(m?.lastGlError)} (${m?.glDrawErrorCount ?? 0})`);
+  if (Array.isArray(m?.videoSlotsInfo) && m.videoSlotsInfo.length > 0) {
+    m.videoSlotsInfo.forEach((s, idx) => {
+      lines.push(`  [Slot #${idx + 1}] dec=${fmtVal(s.decoderId)} state=${fmtVal(s.decoderState)} layer=${fmtVal(s.timelineLayerId)} media=${fmtVal(s.mediaId)} codec=${fmtVal(s.activeCodecName)}(hw=${Boolean(s.isHardware)}) track=${s.extractorTrackIndex ?? -1} inQ=${s.inputQueuedCount ?? 0} outRcv=${s.outputReceivedCount ?? 0} outRen=${s.renderedOutputCount ?? 0} pts=${s.lastOutputPtsUs ?? -1}us sz=${s.lastOutputSize ?? 0} | oes=${s.oesSlotId ?? -1} tex=${s.texId ?? 0} cb=${s.frameAvailableCount ?? 0} upd=${s.updateTexImageCount ?? 0} matOK=${Boolean(s.texMatrixValid)} err=${fmtVal(s.lastUpdateTexImageError)} | proxy=${Boolean(s.isProxy)} frameReady=${Boolean(s.decodedFrameReady)} src=${fmtVal(s.sourceUri)}`);
+    });
+  }
   lines.push('------------------------------------------------------------');
   lines.push('[CPU DIAGNOSTICS]');
   lines.push(`App Process CPU     : ${fmtFixed(m?.cpuAppPct, 1, '%')}`);

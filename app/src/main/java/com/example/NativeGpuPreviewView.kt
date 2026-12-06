@@ -13,6 +13,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -255,11 +256,26 @@ class NativeGpuPreviewView(
         var byteCount: Int = 0
     )
 
+    private class VideoFallbackTexEntry(
+        val slotKey: String,
+        @Volatile var requestedBucket: Long = -1L,
+        @Volatile var uploadedBucket: Long = -1L,
+        @Volatile var pendingBmp: Bitmap? = null,
+        @Volatile var dirty: Boolean = false,
+        var texId: Int = 0,
+        @Volatile var byteCount: Int = 0,
+        @Volatile var lastUsedSeq: Long = 0L,
+        @Volatile var inFlight: Boolean = false
+    )
+
     private class OesSlot(
+        val slotId: Int,
         val texId: Int,
         val surfaceTexture: SurfaceTexture,
         val surface: Surface
     ) {
+        val surfaceTextureIdentity: Int = System.identityHashCode(surfaceTexture)
+        val surfaceIdentity: Int = System.identityHashCode(surface)
         val texMatrix = FloatArray(16).apply {
             android.opengl.Matrix.setIdentityM(this, 0)
         }
@@ -268,14 +284,67 @@ class NativeGpuPreviewView(
         @Volatile var boundMediaId: String? = null
         @Volatile var ownerSlot: VideoDecoderSlot? = null
         @Volatile var inUseByDecoder = false
+        @Volatile var frameAvailableCount = 0L
+        @Volatile var updateTexImageCount = 0L
+        @Volatile var lastFrameTimestampNs = 0L
+        @Volatile var lastUpdateTexImageError = ""
+        @Volatile var texMatrixValid = true
         var lastUsedSeq: Long = 0L
 
-        fun updateTexImageSafe() {
-            try {
+        @Synchronized
+        fun resetForAcquire(mediaId: String, seq: Long) {
+            boundMediaId = mediaId
+            inUseByDecoder = true
+            hasFrame = false
+            framePendingUpdate.set(false)
+            frameAvailableCount = 0L
+            updateTexImageCount = 0L
+            lastFrameTimestampNs = 0L
+            lastUpdateTexImageError = ""
+            texMatrixValid = true
+            android.opengl.Matrix.setIdentityM(texMatrix, 0)
+            lastUsedSeq = seq
+        }
+
+        @Synchronized
+        fun releaseOwner(expectedOwner: VideoDecoderSlot) {
+            if (ownerSlot === expectedOwner) {
+                if (boundMediaId == expectedOwner.slotKey) {
+                    boundMediaId = null
+                }
+                ownerSlot = null
+                hasFrame = false
+                framePendingUpdate.set(false)
+                inUseByDecoder = false
+                android.opengl.Matrix.setIdentityM(texMatrix, 0)
+            } else if (boundMediaId == expectedOwner.slotKey && ownerSlot == null) {
+                boundMediaId = null
+            }
+        }
+
+        fun updateTexImageSafe(): Boolean {
+            return try {
                 surfaceTexture.updateTexImage()
                 surfaceTexture.getTransformMatrix(texMatrix)
+                updateTexImageCount++
+                lastFrameTimestampNs = try { surfaceTexture.timestamp } catch (_: Exception) { 0L }
+                texMatrixValid = NativePlaybackHelpers.isTransformMatrixValid(texMatrix)
+                lastUpdateTexImageError = ""
                 hasFrame = true
-            } catch (_: Exception) {}
+                true
+            } catch (t: Throwable) {
+                val msg = t.message ?: t.javaClass.simpleName
+                if (lastUpdateTexImageError != msg) {
+                    lastUpdateTexImageError = msg
+                    NativeRuntimeLogStore.log(
+                        "gpu",
+                        "error",
+                        "OesSlot($slotId, media=$boundMediaId) updateTexImage gagal: $msg",
+                        "NativeGpuPreview"
+                    )
+                }
+                false
+            }
         }
 
         fun release() {
@@ -285,15 +354,18 @@ class NativeGpuPreviewView(
     }
 
     private inner class VideoDecoderSlot(
+        val slotKey: String,
         val mediaId: String,
         val fileName: String,
         val sourceKey: String,
         val oesSlot: OesSlot,
+        @Volatile var timelineLayerId: String,
         private val useHardwareGpu: Boolean,
         private val isPrewarm: Boolean = false,
         private val allowBoostHints: Boolean = true,
         private val preferProxy: Boolean = false
     ) {
+        val decoderId: String = "dec_${decoderSeqCounter.incrementAndGet()}_${mediaId.take(6)}"
         private val lock = Object()
         private val running = AtomicBoolean(true)
         private val desiredTimeUs = AtomicLong(0L)
@@ -302,6 +374,28 @@ class NativeGpuPreviewView(
         @Volatile private var currentPtsUs = -1L
         @Volatile private var seekInFlightTargetUs = -1L
         @Volatile private var dirtyTarget = true
+        @Volatile var decoderState = "CREATED"
+            private set
+        @Volatile var sourceUriOrHandle = ""
+            private set
+        @Volatile var extractorTrackIndex = -1
+            private set
+        @Volatile var codecConfigured = false
+            private set
+        @Volatile var codecStarted = false
+            private set
+        @Volatile var inputQueuedCount = 0L
+            private set
+        @Volatile var outputReceivedCount = 0L
+            private set
+        @Volatile var renderedOutputCount = 0L
+            private set
+        @Volatile var lastOutputPtsUs = -1L
+            private set
+        @Volatile var lastOutputSize = 0
+            private set
+        @Volatile var firstOutputTimestampNs = 0L
+            private set
         @Volatile var isHardwareCodec = false
             private set
         @Volatile var activeCodecName = ""
@@ -333,6 +427,7 @@ class NativeGpuPreviewView(
             desiredPlaying = playing
             desiredReversed = reversed
             dirtyTarget = true
+            decoderState = "STARTING"
             worker = Thread({ decodeLoop() }, "MF-NatDec-${mediaId.take(6)}").apply {
                 priority = Thread.MAX_PRIORITY - 1
                 start()
@@ -355,31 +450,25 @@ class NativeGpuPreviewView(
 
         fun releaseAsync() {
             running.set(false)
+            decoderState = "RELEASING"
             synchronized(lock) { lock.notifyAll() }
+        }
+
+        fun joinAndFinalizeRelease(waitMs: Long) {
+            val w = worker
+            worker = null
+            try {
+                if (waitMs > 0L) w?.join(waitMs)
+            } catch (_: Exception) {}
+            if (w == null || !w.isAlive) {
+                oesSlot.releaseOwner(this)
+                decoderState = "RELEASED"
+            }
         }
 
         fun release() {
             releaseAsync()
-            val w = worker
-            worker = null
-            try {
-                w?.join(750)
-            } catch (_: Exception) {}
-            // Only clear OES slot ownership if the worker thread has actually finished
-            // stopping/releasing its MediaCodec (disconnecting from oesSlot.surface).
-            // Otherwise decodeLoop's finally block releases ownership once MediaCodec detaches,
-            // preventing "Surface already connected" on the next video clip.
-            if (w == null || !w.isAlive) {
-                if (oesSlot.ownerSlot === this || oesSlot.boundMediaId == mediaId) {
-                    if (oesSlot.ownerSlot === this) {
-                        oesSlot.ownerSlot = null
-                        oesSlot.hasFrame = false
-                        oesSlot.framePendingUpdate.set(false)
-                        oesSlot.inUseByDecoder = false
-                    }
-                    oesSlot.boundMediaId = null
-                }
-            }
+            joinAndFinalizeRelease(750L)
         }
 
         private fun findCodecName(mime: String, wantHardware: Boolean): String? {
@@ -511,7 +600,10 @@ class NativeGpuPreviewView(
                         } catch (_: Exception) {}
                     }
                     created.configure(fmt, oesSlot.surface, null, 0)
+                    codecConfigured = true
                     created.start()
+                    codecStarted = true
+                    decoderState = "RUNNING"
                     activeCodecName = try { created.name } catch (_: Exception) { codecName ?: "" }
                     isHardwareCodec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         try { created.codecInfo.isHardwareAccelerated } catch (_: Exception) { false }
@@ -521,14 +613,17 @@ class NativeGpuPreviewView(
                     }
                     return created
                 } catch (e: Exception) {
+                    codecConfigured = false
+                    codecStarted = false
                     lastErr = "${codecName ?: "default"}(raw=$useRawFormat): ${e.message ?: e.javaClass.simpleName}"
                     try { candidate?.release() } catch (_: Exception) {}
                 }
             }
+            decoderState = "CODEC_ERROR"
             NativeRuntimeLogStore.log(
                 "gpu",
                 "error",
-                "startCodecWithFallback($mediaId, $mime) semua kandidat gagal: $lastErr",
+                "startCodecWithFallback($decoderId, $mediaId, $mime) semua kandidat gagal: $lastErr",
                 "NativeGpuPreview"
             )
             return null
@@ -539,6 +634,7 @@ class NativeGpuPreviewView(
             var extractor: MediaExtractor? = null
             var codec: MediaCodec? = null
             try {
+                decoderState = "OPENING"
                 mediaHandle = MediaStorageHelper.openResolvedMedia(
                     mediaDir,
                     fileName,
@@ -546,15 +642,24 @@ class NativeGpuPreviewView(
                     allowProxyFallback = true,
                     preferProxy = preferProxy
                 ) ?: run {
+                    decoderState = "OPEN_FAILED"
                     NativeRuntimeLogStore.log(
                         "gpu",
                         "error",
-                        "openResolvedMedia($mediaId, $fileName) null — file video tidak dapat dibuka",
+                        "openResolvedMedia($decoderId, $mediaId, $fileName) null — file video tidak dapat dibuka",
                         "NativeGpuPreview"
                     )
                     return
                 }
                 isProxyStream = mediaHandle.isProxy
+                val srcEntry = MediaStorageHelper.findSourceEntry(mediaId, fileName)
+                sourceUriOrHandle = when {
+                    mediaHandle.isProxy && mediaHandle.file != null -> "proxy://${mediaHandle.file.name}"
+                    mediaHandle.file != null -> mediaHandle.file.absolutePath
+                    srcEntry != null && srcEntry.sourceUri.isNotBlank() -> srcEntry.sourceUri
+                    srcEntry != null && srcEntry.sourcePath.isNotBlank() -> srcEntry.sourcePath
+                    else -> mediaHandle.key
+                }
                 extractor = MediaExtractor()
                 mediaHandle.setDataSource(extractor)
                 var videoTrack = -1
@@ -568,7 +673,11 @@ class NativeGpuPreviewView(
                         break
                     }
                 }
-                if (videoTrack < 0 || videoFormat == null) return
+                if (videoTrack < 0 || videoFormat == null) {
+                    decoderState = "NO_VIDEO_TRACK"
+                    return
+                }
+                extractorTrackIndex = videoTrack
                 extractor.selectTrack(videoTrack)
                 val mime = videoFormat.getString(MediaFormat.KEY_MIME) ?: return
                 sourceCodecLabel = when (mime.lowercase()) {
@@ -595,9 +704,15 @@ class NativeGpuPreviewView(
                     (1_000_000f / sourceFps).toLong().coerceIn(4_000L, 100_000L)
                 } else 33_333L
 
-                val forceSwStart = SystemClock.uptimeMillis() < (hwFallbackUntilMs[mediaId] ?: 0L)
+                val forceSwStart = !useHardwareGpu || SystemClock.uptimeMillis() < (hwFallbackUntilMs[mediaId] ?: 0L)
                 var c = startCodecWithFallback(mime, videoFormat, forceSoftware = forceSwStart) ?: return
                 codec = c
+                NativeRuntimeLogStore.log(
+                    "gpu",
+                    "info",
+                    "Decoder start id=$decoderId layer=$timelineLayerId media=$mediaId codec=$activeCodecName(hw=$isHardwareCodec) track=$videoTrack oesSlot=${oesSlot.slotId}(tex=${oesSlot.texId}) proxy=$isProxyStream src=$sourceUriOrHandle",
+                    "NativeGpuPreview"
+                )
                 var codecStartedUptimeMs = SystemClock.uptimeMillis()
                 var fellBackToSoftware = !isHardwareCodec
 
@@ -615,12 +730,32 @@ class NativeGpuPreviewView(
                 var ptsDeltaSumUs = 0L
                 var ptsDeltaCount = 0
 
+                fun markRenderedOutput(ptsUs: Long, size: Int) {
+                    renderedOutputCount++
+                    lastOutputPtsUs = ptsUs
+                    lastOutputSize = size
+                    if (firstOutputTimestampNs == 0L) {
+                        firstOutputTimestampNs = System.nanoTime()
+                        NativeRuntimeLogStore.log(
+                            "gpu",
+                            "ok",
+                            "First frame rendered id=$decoderId layer=$timelineLayerId media=$mediaId pts=${ptsUs / 1000L}ms size=$size oesSlot=${oesSlot.slotId}(tex=${oesSlot.texId})",
+                            "NativeGpuPreview"
+                        )
+                    }
+                }
+
                 fun releasePendingOutput(render: Boolean) {
                     val idx = pendingOutIdx
+                    val size = pendingOutSize
+                    val pts = pendingOutPtsUs
                     if (idx >= 0) {
                         pendingOutIdx = -1
                         try {
                             c.releaseOutputBuffer(idx, render)
+                            if (render && size > 0) {
+                                markRenderedOutput(pts, size)
+                            }
                         } catch (_: Exception) {}
                     }
                 }
@@ -699,6 +834,7 @@ class NativeGpuPreviewView(
                             } else {
                                 val pts = extractor.sampleTime
                                 c.queueInputBuffer(inIdx, 0, size, pts, 0)
+                                inputQueuedCount++
                                 extractor.advance()
                             }
                         }
@@ -834,6 +970,11 @@ class NativeGpuPreviewView(
                             if (outIdx >= 0) {
                                 val pts = info.presentationTimeUs
                                 val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                                if (info.size > 0) {
+                                    outputReceivedCount++
+                                    lastOutputPtsUs = pts
+                                    lastOutputSize = info.size
+                                }
                                 if (isEos) outputEos = true
                                 val curTarget = desiredTimeUs.get()
                                 recordDecodedPtsDelta(pts, seekInFlightTargetUs >= 0L)
@@ -863,6 +1004,7 @@ class NativeGpuPreviewView(
                                         dirtyTarget = false
                                     }
                                     c.releaseOutputBuffer(outIdx, true)
+                                    markRenderedOutput(pts, info.size)
                                     val decodeMs = (System.nanoTime() - decodeStepStartNs) / 1_000_000f
                                     avgDecodeMs = if (avgDecodeMs < 0f) decodeMs else (avgDecodeMs * 0.75f + decodeMs * 0.25f)
                                 } else {
@@ -932,28 +1074,24 @@ class NativeGpuPreviewView(
                     releasePendingOutput(render = false)
                 }
             } catch (t: Throwable) {
+                decoderState = "ERROR"
                 NativeRuntimeLogStore.log(
                     "gpu",
                     "error",
-                    "VideoDecoderSlot($mediaId) gagal: ${t.message ?: t.javaClass.simpleName}",
+                    "VideoDecoderSlot($decoderId, $mediaId, layer=$timelineLayerId) gagal: ${t.message ?: t.javaClass.simpleName}",
                     "NativeGpuPreview"
                 )
             } finally {
                 running.set(false)
+                if (decoderState == "RUNNING" || decoderState == "STARTING" || decoderState == "OPENING") {
+                    decoderState = "RELEASED"
+                }
                 try { codec?.stop() } catch (_: Exception) {}
                 try { codec?.release() } catch (_: Exception) {}
                 try { extractor?.release() } catch (_: Exception) {}
                 try { mediaHandle?.close() } catch (_: Exception) {}
-                if (oesSlot.ownerSlot === this) {
-                    if (oesSlot.boundMediaId == mediaId) {
-                        oesSlot.boundMediaId = null
-                    }
-                    oesSlot.ownerSlot = null
-                    oesSlot.hasFrame = false
-                    oesSlot.framePendingUpdate.set(false)
-                    oesSlot.inUseByDecoder = false
-                }
-                videoSlots.remove(mediaId, this)
+                oesSlot.releaseOwner(this)
+                videoSlots.remove(slotKey, this)
                 requestRenderOnGlThread()
             }
         }
@@ -1008,24 +1146,39 @@ class NativeGpuPreviewView(
     private var tex2dFastProgram = 0
     private var oesFastUniforms: FastProgramUniforms? = null
     private var tex2dFastUniforms: FastProgramUniforms? = null
+    private var dummy2dTexId = 0
     private var quadVertexBuf: FloatBuffer? = null
     private var meshVertexBuf: FloatBuffer? = null
     private var meshVertexCount = 0
 
-    private val oesPoolSize = 12
-    @Volatile private var maxActiveVideoDecoders = 4
-    @Volatile private var maxGpuFileTextures = 24
+    // P4 Compositor & Shader GLES diagnostics
+    @Volatile private var lastGlDrawError: String = ""
+    @Volatile private var glDrawErrorCount: Long = 0L
+    @Volatile private var lastRenderPassOk: Boolean = true
+    @Volatile private var videoDrawCallCount: Long = 0L
+    @Volatile private var compositorLastVideoLayerId: String = ""
+    @Volatile private var compositorLastTexId: Int = 0
+    @Volatile private var compositorLastTexTarget: String = ""
+    @Volatile private var compositorLastShaderMode: String = ""
+    @Volatile private var compositorVideoLayerVisible: Boolean = false
+
+    private val oesPoolSize = 24
+    @Volatile private var maxActiveVideoDecoders = 8
+    @Volatile private var maxGpuFileTextures = 28
+    @Volatile private var cachedSafeHwBudget = -1
     private val oesPool = mutableListOf<OesSlot>()
+    private val oesSlotSeqCounter = AtomicLong(0L)
+    private val decoderSeqCounter = AtomicLong(0L)
     private val decoderPoolLock = Any()
     private val lastDecoderResyncMs = ConcurrentHashMap<String, Long>()
     private val hwFallbackUntilMs = ConcurrentHashMap<String, Long>()
 
-    private fun scheduleDecoderResyncIfNeeded(mediaId: String) {
-        if (!engineEnabled || mediaId.isBlank()) return
+    private fun scheduleDecoderResyncIfNeeded(key: String) {
+        if (!engineEnabled || key.isBlank()) return
         val now = android.os.SystemClock.uptimeMillis()
-        val prev = lastDecoderResyncMs[mediaId] ?: 0L
+        val prev = lastDecoderResyncMs[key] ?: 0L
         if (now - prev < 450L) return
-        lastDecoderResyncMs[mediaId] = now
+        lastDecoderResyncMs[key] = now
         val h = renderHandler ?: return
         h.removeCallbacks(sceneSyncRunnable)
         h.post(sceneSyncRunnable)
@@ -1042,6 +1195,8 @@ class NativeGpuPreviewView(
         h.post(sceneSyncRunnable)
     }
     private val videoSlots = ConcurrentHashMap<String, VideoDecoderSlot>()
+    private val videoFallbackTextures = ConcurrentHashMap<String, VideoFallbackTexEntry>()
+    @Volatile private var plannedFallbackKeys: Set<String> = emptySet()
     private val imageTextures = HashMap<String, ImageTexEntry>()
     private val imageSourceKeys = ConcurrentHashMap<String, String>()
     private val uploadedTextures = ConcurrentHashMap<String, UploadedTexEntry>()
@@ -1066,7 +1221,7 @@ class NativeGpuPreviewView(
     private val isReleased = AtomicBoolean(false)
     private val imageDecodeQueue = TextureDecodeQueue(
         workerCount = max(2, min(4, Runtime.getRuntime().availableProcessors() / 2)),
-        maxPendingKeys = TextureDecodeQueue.DEFAULT_MAX_PENDING_KEYS
+        maxPendingKeys = 48
     )
     private var slotSeqCounter = 0L
 
@@ -1329,21 +1484,21 @@ class NativeGpuPreviewView(
         val midRamBoost = !lowRam && ramMb >= 3500L
         maxActiveVideoDecoders = if (preferGpu) {
             when (next) {
-                "original" -> if (highRamBoost) 6 else 5
-                "low" -> 3
-                else -> if (highRamBoost) 5 else 4
+                "original" -> if (highRamBoost) 12 else if (midRamBoost) 9 else 6
+                "low" -> if (lowRam) 4 else 5
+                else -> if (highRamBoost) 9 else if (midRamBoost) 7 else 5
             }
         } else {
             when (next) {
-                "original" -> if (midRamBoost) 4 else 3
-                "low" -> 2
-                else -> 3
+                "original" -> if (midRamBoost) 6 else 4
+                "low" -> 3
+                else -> if (lowRam) 4 else 5
             }
         }
         maxGpuFileTextures = when (next) {
-            "original" -> if (highRamBoost) 32 else 24
-            "low" -> if (preferGpu) 14 else 10
-            else -> if (preferGpu) (if (highRamBoost) 26 else 20) else 16
+            "original" -> if (highRamBoost) 40 else 32
+            "low" -> if (preferGpu) 16 else 12
+            else -> if (preferGpu) (if (highRamBoost) 32 else 24) else 18
         }
         val cacheBytes = when (next) {
             "original" -> if (highRamBoost) 48 * 1024 * 1024 else 32 * 1024 * 1024
@@ -2011,11 +2166,11 @@ class NativeGpuPreviewView(
             } else bl
         }
         if (updatedBg != null && updatedBg.type == "video" && updatedBg.mediaId.isNotBlank()) {
-            val bgSlot = videoSlots[updatedBg.mediaId]
+            val bgSlot = resolveBgVideoSlot(updatedBg, scene.layers)
             if (bgSlot != null && bgSlot.isAlive()) {
                 bgSlot.requestTarget(updatedBg.timeMs, playing, updatedBg.reversed)
                 anyVideoTargetSent = true
-            } else {
+            } else if (!isIntentionalVideoFallback(updatedBg.mediaId, updatedBg.id)) {
                 scheduleDecoderResyncIfNeeded(updatedBg.mediaId)
             }
         }
@@ -2023,11 +2178,11 @@ class NativeGpuPreviewView(
         val updatedLayers = if (updates.isEmpty() && prevPlaying == playing) {
             scene.layers.forEach { l ->
                 if (l.type == "video" && l.mediaId.isNotBlank()) {
-                    val sl = videoSlots[l.mediaId]
+                    val sl = resolveActiveVideoSlot(l.mediaId, l.id)
                     if (sl != null && sl.isAlive()) {
                         anyVideoTargetSent = true
-                    } else {
-                        scheduleDecoderResyncIfNeeded(l.mediaId)
+                    } else if (!isIntentionalVideoFallback(l.mediaId, l.id)) {
+                        scheduleDecoderResyncIfNeeded("${l.mediaId}#${l.id}")
                     }
                 }
             }
@@ -2040,12 +2195,12 @@ class NativeGpuPreviewView(
                         val ms = nextMs ?: l.timeMs
                         val updated = l.copy(timeMs = ms, timeSec = ms / 1000f, isPlaying = playing)
                         if (updated.type == "video" && updated.mediaId.isNotBlank()) {
-                            val sl = videoSlots[updated.mediaId]
+                            val sl = resolveActiveVideoSlot(updated.mediaId, updated.id)
                             if (sl != null && sl.isAlive()) {
                                 sl.requestTarget(updated.timeMs, playing, updated.reversed)
                                 anyVideoTargetSent = true
-                            } else {
-                                scheduleDecoderResyncIfNeeded(updated.mediaId)
+                            } else if (!isIntentionalVideoFallback(updated.mediaId, updated.id)) {
+                                scheduleDecoderResyncIfNeeded("${updated.mediaId}#${updated.id}")
                             }
                         } else if (nextMs != null && nextMs != l.timeMs && updated.type != "video") {
                             nonVideoChanged = true
@@ -2053,12 +2208,12 @@ class NativeGpuPreviewView(
                         add(updated)
                     } else {
                         if (l.type == "video" && l.mediaId.isNotBlank()) {
-                            val sl = videoSlots[l.mediaId]
+                            val sl = resolveActiveVideoSlot(l.mediaId, l.id)
                             if (sl != null && sl.isAlive()) {
                                 sl.requestTarget(l.timeMs, playing, l.reversed)
                                 anyVideoTargetSent = true
-                            } else {
-                                scheduleDecoderResyncIfNeeded(l.mediaId)
+                            } else if (!isIntentionalVideoFallback(l.mediaId, l.id)) {
+                                scheduleDecoderResyncIfNeeded("${l.mediaId}#${l.id}")
                             }
                         }
                         add(l)
@@ -2200,10 +2355,10 @@ class NativeGpuPreviewView(
                 } else bl
             }
             if (updatedBg != null && updatedBg.type == "video" && updatedBg.mediaId.isNotBlank()) {
-                val bgSlot = videoSlots[updatedBg.mediaId]
+                val bgSlot = resolveBgVideoSlot(updatedBg, scene.layers)
                 if (bgSlot != null && bgSlot.isAlive()) {
                     bgSlot.requestTarget(updatedBg.timeMs, playing, updatedBg.reversed)
-                } else {
+                } else if (!isIntentionalVideoFallback(updatedBg.mediaId, updatedBg.id)) {
                     scheduleDecoderResyncIfNeeded(updatedBg.mediaId)
                 }
             }
@@ -2226,11 +2381,11 @@ class NativeGpuPreviewView(
                     l
                 }
                 if (nextLayer.type == "video" && nextLayer.mediaId.isNotBlank()) {
-                    val sl = videoSlots[nextLayer.mediaId]
+                    val sl = resolveActiveVideoSlot(nextLayer.mediaId, nextLayer.id)
                     if (sl != null && sl.isAlive()) {
                         sl.requestTarget(nextLayer.timeMs, playing, nextLayer.reversed)
-                    } else {
-                        scheduleDecoderResyncIfNeeded(nextLayer.mediaId)
+                    } else if (!isIntentionalVideoFallback(nextLayer.mediaId, nextLayer.id)) {
+                        scheduleDecoderResyncIfNeeded("${nextLayer.mediaId}#${nextLayer.id}")
                     }
                 }
                 updatedLayers.add(nextLayer)
@@ -2347,12 +2502,12 @@ class NativeGpuPreviewView(
             }
 
             if (tmpl.type == "video" && tmpl.mediaId.isNotBlank()) {
-                val sl = videoSlots[tmpl.mediaId]
+                val sl = resolveActiveVideoSlot(tmpl.mediaId, tmpl.id)
                 if (sl != null && sl.isAlive()) {
                     sl.requestTarget(resolvedTimeMs, playing, tmpl.reversed)
                     anyVideoTargetSent = true
-                } else {
-                    scheduleDecoderResyncIfNeeded(tmpl.mediaId)
+                } else if (!isIntentionalVideoFallback(tmpl.mediaId, tmpl.id)) {
+                    scheduleDecoderResyncIfNeeded("${tmpl.mediaId}#${tmpl.id}")
                 }
             }
 
@@ -2441,11 +2596,11 @@ class NativeGpuPreviewView(
             } else bl
         }
         if (updatedBg != null && updatedBg.type == "video" && updatedBg.mediaId.isNotBlank()) {
-            val bgSlot = videoSlots[updatedBg.mediaId]
+            val bgSlot = resolveBgVideoSlot(updatedBg, nextLayers)
             if (bgSlot != null && bgSlot.isAlive()) {
                 bgSlot.requestTarget(updatedBg.timeMs, playing, updatedBg.reversed)
                 anyVideoTargetSent = true
-            } else {
+            } else if (!isIntentionalVideoFallback(updatedBg.mediaId, updatedBg.id)) {
                 scheduleDecoderResyncIfNeeded(updatedBg.mediaId)
             }
         }
@@ -2466,10 +2621,33 @@ class NativeGpuPreviewView(
 
     fun pauseAndReleaseDecoders() {
         synchronized(decoderPoolLock) {
-            val keys = videoSlots.keys.toList()
-            for (k in keys) {
-                videoSlots.remove(k)?.release()
+            plannedFallbackKeys = emptySet()
+            val dying = videoSlots.keys.toList().mapNotNull { k ->
+                videoSlots.remove(k)?.also { it.releaseAsync() }
             }
+            val deadline = SystemClock.uptimeMillis() + 300L
+            for (d in dying) {
+                val rem = (deadline - SystemClock.uptimeMillis()).coerceAtLeast(1L)
+                d.joinAndFinalizeRelease(rem)
+            }
+            for (entry in videoFallbackTextures.values) {
+                imageDecodeQueue.cancel("vfb:${entry.slotKey}")
+                var pb: Bitmap? = null
+                synchronized(entry) {
+                    if (entry.texId != 0) {
+                        pendingDeleteTexIds.offer(entry.texId)
+                        entry.texId = 0
+                    }
+                    pb = entry.pendingBmp
+                    entry.pendingBmp = null
+                    entry.dirty = false
+                    entry.requestedBucket = -1L
+                    entry.uploadedBucket = -1L
+                    entry.inFlight = false
+                }
+                safeRecycleBitmap(pb)
+            }
+            videoFallbackTextures.clear()
             lastRenderedSceneJson = null
             bakedChunk = null
             lastDecoderResyncMs.clear()
@@ -2508,12 +2686,23 @@ class NativeGpuPreviewView(
         }
         lutTextures.clear()
         aiMaskTextures.clear()
+        for (entry in videoFallbackTextures.values) {
+            var pb: Bitmap? = null
+            synchronized(entry) {
+                entry.dirty = false
+                pb = entry.pendingBmp
+                entry.pendingBmp = null
+            }
+            safeRecycleBitmap(pb)
+        }
+        videoFallbackTextures.clear()
     }
 
     private fun ensureCodecCountsCached() {
-        if (cachedHwVideoDecoders >= 0 && cachedSwVideoDecoders >= 0) return
+        if (cachedHwVideoDecoders >= 0 && cachedSwVideoDecoders >= 0 && cachedSafeHwBudget > 0) return
         var hwVideoDecoders = 0
         var swVideoDecoders = 0
+        var reportedMaxAvcHw = 0
         try {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
             for (info in list.codecInfos) {
@@ -2521,19 +2710,35 @@ class NativeGpuPreviewView(
                 if (info.name.contains(".secure", ignoreCase = true)) continue
                 val isVideo = info.supportedTypes.any { it.startsWith("video/") }
                 if (!isVideo) continue
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    if (info.isHardwareAccelerated) hwVideoDecoders++ else swVideoDecoders++
+                val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isHardwareAccelerated
                 } else {
-                    if (info.name.startsWith("OMX.google.", true) || info.name.startsWith("c2.android.", true)) {
-                        swVideoDecoders++
-                    } else {
-                        hwVideoDecoders++
+                    !info.name.startsWith("OMX.google.", true) && !info.name.startsWith("c2.android.", true)
+                }
+                if (isHw) {
+                    hwVideoDecoders++
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                        info.supportedTypes.any { it.equals("video/avc", ignoreCase = true) }
+                    ) {
+                        try {
+                            val maxInst = info.getCapabilitiesForType("video/avc")?.maxSupportedInstances ?: 0
+                            if (maxInst > reportedMaxAvcHw) reportedMaxAvcHw = maxInst
+                        } catch (_: Exception) {}
                     }
+                } else {
+                    swVideoDecoders++
                 }
             }
         } catch (_: Exception) {}
         cachedHwVideoDecoders = hwVideoDecoders
         cachedSwVideoDecoders = swVideoDecoders
+        val (_, lowRam) = deviceRamMbAndLowMem()
+        cachedSafeHwBudget = NativePlaybackHelpers.computeSafeHwDecoderBudget(reportedMaxAvcHw, lowRam)
+    }
+
+    private fun safeHwConcurrentBudget(): Int {
+        ensureCodecCountsCached()
+        return max(2, cachedSafeHwBudget)
     }
 
     fun getCapabilitiesJson(): JSONObject {
@@ -2546,6 +2751,7 @@ class NativeGpuPreviewView(
             put("swVideoDecoders", swVideoDecoders)
             put("oesPoolSize", oesPoolSize)
             put("maxActiveVideoDecoders", maxActiveVideoDecoders)
+            put("safeHwConcurrentBudget", safeHwConcurrentBudget())
             put("previewQuality", previewQuality)
             put("gpuRenderer", glRendererName)
             put("glesVersion", glVersionString.ifBlank { "OpenGL ES 2.0 Zero-WebGL" })
@@ -2596,14 +2802,45 @@ class NativeGpuPreviewView(
                 if (primarySourceFps <= 0f && slot.sourceFps > 0f) {
                     primarySourceFps = slot.sourceFps
                 }
+                val oes = slot.oesSlot
                 slotDetails.put(
                     JSONObject()
+                        // P1 Decoder Identity
                         .put("mediaId", slot.mediaId)
+                        .put("timelineLayerId", slot.timelineLayerId)
+                        .put("sourceKey", slot.sourceKey)
+                        .put("decoderId", slot.decoderId)
+                        .put("decoderState", slot.decoderState)
+                        .put("sourceUri", slot.sourceUriOrHandle)
+                        .put("activeCodecName", slot.activeCodecName)
                         .put("sourceCodec", slot.sourceCodecLabel)
                         .put("sourceRes", if (slot.sourceWidth > 0 && slot.sourceHeight > 0) "${slot.sourceWidth}×${slot.sourceHeight}" else "")
                         .put("sourceFps", if (slot.sourceFps > 0f) String.format(java.util.Locale.US, "%.1f", slot.sourceFps).toDouble() else JSONObject.NULL)
                         .put("droppedFrames", slot.droppedFrames)
                         .put("isHardware", slot.isHardwareCodec)
+                        // P2 Output Video Evidence
+                        .put("extractorTrackIndex", slot.extractorTrackIndex)
+                        .put("codecConfigured", slot.codecConfigured)
+                        .put("codecStarted", slot.codecStarted)
+                        .put("inputQueuedCount", slot.inputQueuedCount)
+                        .put("outputReceivedCount", slot.outputReceivedCount)
+                        .put("renderedOutputCount", slot.renderedOutputCount)
+                        .put("lastOutputPtsUs", slot.lastOutputPtsUs)
+                        .put("lastOutputSize", slot.lastOutputSize)
+                        .put("firstOutputTimestampNs", slot.firstOutputTimestampNs)
+                        // P3 SurfaceTexture Identity & Callbacks
+                        .put("oesSlotId", oes.slotId)
+                        .put("surfaceTextureIdentity", oes.surfaceTextureIdentity)
+                        .put("surfaceIdentity", oes.surfaceIdentity)
+                        .put("texId", oes.texId)
+                        .put("frameAvailableCount", oes.frameAvailableCount)
+                        .put("updateTexImageCount", oes.updateTexImageCount)
+                        .put("lastFrameTimestampNs", oes.lastFrameTimestampNs)
+                        .put("lastUpdateTexImageError", oes.lastUpdateTexImageError)
+                        .put("texMatrixValid", oes.texMatrixValid)
+                        // P5 Proxy vs Decoded-Frame Separation
+                        .put("isProxy", slot.isProxyStream)
+                        .put("decodedFrameReady", NativePlaybackHelpers.isDecodedFrameReady(oes.ownerSlot === slot, oes.hasFrame))
                 )
             }
         } catch (_: Exception) {}
@@ -2615,9 +2852,11 @@ class NativeGpuPreviewView(
             for (e in uploadedTextures.values) textureBytes += e.byteCount.toLong()
             for (e in lutTextures.values) textureBytes += e.byteCount.toLong()
             for (e in aiMaskTextures.values) textureBytes += e.byteCount.toLong()
+            for (e in videoFallbackTextures.values) textureBytes += e.byteCount.toLong()
             if (fxTexA != 0 && fxW > 0 && fxH > 0) textureBytes += fxW.toLong() * fxH.toLong() * 8L
             if (sceneTexA != 0 && sceneFboW > 0 && sceneFboH > 0) textureBytes += sceneFboW.toLong() * sceneFboH.toLong() * 8L
         } catch (_: Exception) {}
+        val videoFallbackTexCount = try { videoFallbackTextures.count { it.value.texId != 0 } } catch (_: Exception) { 0 }
         val bitmapCacheBytes = try { imageCache.size().toLong() } catch (_: Exception) { 0L }
         val shadersCompiled = (if (oesProgram != 0) 1 else 0) + (if (tex2dProgram != 0) 1 else 0)
         return JSONObject().apply {
@@ -2639,6 +2878,8 @@ class NativeGpuPreviewView(
             put("activeVideoDecoders", activeDecoders)
             put("hwActiveDecoders", hwActiveDecoders)
             put("swActiveDecoders", swActiveDecoders)
+            put("maxConcurrentHwDecoders", safeHwConcurrentBudget())
+            put("overflowBitmapFallbackCount", videoFallbackTexCount)
             put("activeCodecNames", codecNames.joinToString(", "))
             put("sourceCodec", primarySourceCodec.ifEmpty { JSONObject.NULL })
             put("sourceRes", primarySourceRes.ifEmpty { JSONObject.NULL })
@@ -2647,12 +2888,25 @@ class NativeGpuPreviewView(
             put("activeProxyStreams", activeProxyStreams)
             put("proxyRes", primaryProxyRes.ifEmpty { JSONObject.NULL })
             put("maxVideoDecoders", maxActiveVideoDecoders)
-            put("uploadedTextures", uploadedCount + imageTexCount)
+            put("uploadedTextures", uploadedCount + imageTexCount + videoFallbackTexCount)
             put("imageTextures", imageTexCount)
             put("layerTextures", uploadedCount)
             put("textureCacheMb", String.format(java.util.Locale.US, "%.2f", textureBytes / (1024.0 * 1024.0)).toDouble())
             put("bitmapCacheMb", String.format(java.util.Locale.US, "%.2f", bitmapCacheBytes / (1024.0 * 1024.0)).toDouble())
             put("shadersCompiled", shadersCompiled)
+            // P4 Compositor & Shader Status
+            put("oesProgramLinked", oesProgram != 0)
+            put("oesFastProgramLinked", oesFastProgram != 0)
+            put("tex2dProgramLinked", tex2dProgram != 0)
+            put("compositorLastVideoLayerId", compositorLastVideoLayerId)
+            put("compositorLastTexId", compositorLastTexId)
+            put("compositorLastTexTarget", compositorLastTexTarget)
+            put("compositorLastShaderMode", compositorLastShaderMode)
+            put("compositorVideoLayerVisible", compositorVideoLayerVisible)
+            put("videoDrawCallCount", videoDrawCallCount)
+            put("lastRenderPassOk", lastRenderPassOk)
+            put("lastGlError", lastGlDrawError)
+            put("glDrawErrorCount", glDrawErrorCount)
         }
     }
 
@@ -2891,79 +3145,218 @@ class NativeGpuPreviewView(
         }
     }
 
+    private fun resolveActiveVideoSlot(mediaId: String, layerId: String): VideoDecoderSlot? {
+        if (mediaId.isBlank()) return null
+        if (layerId.isNotBlank()) {
+            videoSlots["$mediaId#$layerId"]?.let { return it }
+        }
+        return videoSlots[mediaId]
+    }
+
+    private fun resolveBgVideoSlot(bgLayer: LayerRenderSpec, sceneLayers: List<LayerRenderSpec>): VideoDecoderSlot? {
+        if (bgLayer.mediaId.isBlank()) return null
+        videoSlots[bgLayer.mediaId]?.let { return it }
+        for (l in sceneLayers) {
+            if (l.type == "video" && l.mediaId == bgLayer.mediaId) {
+                videoSlots["${l.mediaId}#${l.id}"]?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun resolveActiveSlotKey(mediaId: String, layerId: String): String {
+        if (mediaId.isBlank()) return ""
+        val scoped = "$mediaId#$layerId"
+        if (layerId.isNotBlank() && (
+                videoSlots.containsKey(scoped) ||
+                    videoFallbackTextures.containsKey(scoped) ||
+                    plannedFallbackKeys.contains(scoped)
+                )
+        ) {
+            return scoped
+        }
+        return mediaId
+    }
+
+    private fun isIntentionalVideoFallback(mediaId: String, layerId: String): Boolean {
+        val set = plannedFallbackKeys
+        if (set.isEmpty()) return false
+        if (layerId.isNotBlank() && set.contains("$mediaId#$layerId")) return true
+        return set.contains(mediaId)
+    }
+
+    private fun estimateVideoLayerPriority(
+        layer: LayerRenderSpec,
+        layerIndex: Int,
+        existingSlot: VideoDecoderSlot?,
+        isBgBlur: Boolean
+    ): Float {
+        if (isBgBlur) return 40f + layer.alpha * 20f
+        val wDenom = max(0.25f, abs(layer.mvp[15]))
+        val scaleX = kotlin.math.hypot(layer.mvp[0].toDouble(), layer.mvp[1].toDouble()).toFloat() / wDenom
+        val scaleY = kotlin.math.hypot(layer.mvp[4].toDouble(), layer.mvp[5].toDouble()).toFloat() / wDenom
+        val areaScore = (scaleX * scaleY).coerceIn(0f, 4f) * 80f
+        val alphaScore = layer.alpha.coerceIn(0f, 1f) * 200f
+        val continuityBonus = if (existingSlot != null && existingSlot.isAlive() && existingSlot.oesSlot.hasFrame) 35f else 0f
+        return 1000f + alphaScore + areaScore + layerIndex * 0.5f + continuityBonus
+    }
+
     private fun syncDecoderPool(scene: SceneSpec) {
         synchronized(decoderPoolLock) {
             if (eglDisplay === EGL14.EGL_NO_DISPLAY || eglContext === EGL14.EGL_NO_CONTEXT) return
-            val neededIds = LinkedHashSet<String>()
-            scene.bgBlurLayer?.let { bl ->
-                if (bl.type == "video" && bl.mediaId.isNotBlank()) neededIds.add(bl.mediaId)
-                if (bl.type == "image" && bl.mediaId.isNotBlank()) ensureImageLoaded(bl.mediaId, bl.fileName)
-            }
+
+            val mediaTimePairs = ArrayList<Pair<String, Long>>(scene.layers.size)
+            var firstLayerIdByMedia = HashMap<String, String>()
             for (l in scene.layers) {
-                if (l.type == "video" && l.mediaId.isNotBlank()) neededIds.add(l.mediaId)
+                if (l.type == "video" && l.mediaId.isNotBlank()) {
+                    mediaTimePairs.add(l.mediaId to l.timeMs)
+                    if (!firstLayerIdByMedia.containsKey(l.mediaId)) {
+                        firstLayerIdByMedia[l.mediaId] = l.id
+                    }
+                }
                 if (l.type == "image" && l.mediaId.isNotBlank()) ensureImageLoaded(l.mediaId, l.fileName)
             }
-            for (p in scene.prewarm) {
-                if (p.mediaId.isBlank() || neededIds.size >= maxActiveVideoDecoders) break
-                neededIds.add(p.mediaId)
+            scene.bgBlurLayer?.let { bl ->
+                if (bl.type == "image" && bl.mediaId.isNotBlank()) ensureImageLoaded(bl.mediaId, bl.fileName)
             }
 
-            val activeIds = LinkedHashSet<String>()
-            scene.bgBlurLayer?.let { bl ->
-                if (bl.type == "video" && bl.mediaId.isNotBlank()) activeIds.add(bl.mediaId)
+            val divergentMediaIds = NativePlaybackHelpers.findDivergentConcurrentMediaIds(mediaTimePairs)
+            val requests = ArrayList<NativePlaybackHelpers.VideoLayerSlotRequest>(scene.layers.size + 1)
+            val requestLayerByKey = LinkedHashMap<String, LayerRenderSpec>(scene.layers.size + 1)
+
+            val bgVideo = scene.bgBlurLayer?.takeIf { it.type == "video" && it.mediaId.isNotBlank() }
+            if (bgVideo != null) {
+                val bgSlotKey = NativePlaybackHelpers.resolveVideoSlotKey(
+                    mediaId = bgVideo.mediaId,
+                    layerId = bgVideo.id,
+                    hasDivergentConcurrentTime = divergentMediaIds.contains(bgVideo.mediaId),
+                    isBackgroundBlur = true,
+                    primaryLayerIdForBg = firstLayerIdByMedia[bgVideo.mediaId]
+                )
+                requests.add(
+                    NativePlaybackHelpers.VideoLayerSlotRequest(
+                        slotKey = bgSlotKey,
+                        mediaId = bgVideo.mediaId,
+                        layerId = bgVideo.id,
+                        timeMs = bgVideo.timeMs,
+                        priorityScore = estimateVideoLayerPriority(bgVideo, -1, videoSlots[bgSlotKey], isBgBlur = true),
+                        isBackgroundBlur = true
+                    )
+                )
+                requestLayerByKey[bgSlotKey] = bgVideo
             }
-            for (l in scene.layers) {
-                if (l.type == "video" && l.mediaId.isNotBlank()) activeIds.add(l.mediaId)
+
+            for (idx in scene.layers.indices) {
+                val l = scene.layers[idx]
+                if (l.type != "video" || l.mediaId.isBlank()) continue
+                val sk = NativePlaybackHelpers.resolveVideoSlotKey(
+                    mediaId = l.mediaId,
+                    layerId = l.id,
+                    hasDivergentConcurrentTime = divergentMediaIds.contains(l.mediaId),
+                    isBackgroundBlur = false
+                )
+                requests.add(
+                    NativePlaybackHelpers.VideoLayerSlotRequest(
+                        slotKey = sk,
+                        mediaId = l.mediaId,
+                        layerId = l.id,
+                        timeMs = l.timeMs,
+                        priorityScore = estimateVideoLayerPriority(l, idx, videoSlots[sk], isBgBlur = false),
+                        isBackgroundBlur = false
+                    )
+                )
+                requestLayerByKey.putIfAbsent(sk, l)
             }
-            val needsNewActiveDecoder = activeIds.any { id ->
-                val sl = videoSlots[id]
+
+            val allocations = NativePlaybackHelpers.planMultiVideoDecoderAllocations(
+                requests = requests,
+                preferGpu = preferGpu,
+                maxConcurrentHwDecoders = safeHwConcurrentBudget(),
+                maxLiveDecoders = maxActiveVideoDecoders
+            )
+
+            val activeLiveKeys = LinkedHashSet<String>()
+            val neededKeys = LinkedHashSet<String>()
+            val nextFallbackKeys = HashSet<String>()
+            for ((sk, alloc) in allocations) {
+                if (alloc.useLiveDecoder) {
+                    activeLiveKeys.add(sk)
+                    neededKeys.add(sk)
+                } else if (alloc.fallbackToBitmap) {
+                    nextFallbackKeys.add(sk)
+                }
+            }
+            plannedFallbackKeys = nextFallbackKeys
+            for (p in scene.prewarm) {
+                if (p.mediaId.isBlank() || neededKeys.size >= maxActiveVideoDecoders) break
+                if (!divergentMediaIds.contains(p.mediaId)) {
+                    neededKeys.add(p.mediaId)
+                }
+            }
+
+            val needsNewActiveDecoder = activeLiveKeys.any { key ->
+                val sl = videoSlots[key]
                 sl == null || !sl.isAlive()
             }
-            val activeWaitingBeforeSync = activeIds.any { id ->
-                val sl = videoSlots[id]
+            val activeWaitingBeforeSync = activeLiveKeys.any { key ->
+                val sl = videoSlots[key]
                 sl != null && !sl.oesSlot.hasFrame
             }
 
-            if (NativePlaybackHelpers.shouldEvictIdleDecoderOnSync(
+            // Evict any slot not needed by live decoder allocation (including overflow layers switched to bitmap fallback)
+            val evictKeys = videoSlots.keys.filter { !neededKeys.contains(it) }
+            if (evictKeys.isNotEmpty() && NativePlaybackHelpers.shouldEvictIdleDecoderOnSync(
                     activeSlotCount = videoSlots.size,
-                    neededSlotCount = neededIds.size,
+                    neededSlotCount = neededKeys.size,
                     maxActiveDecoders = maxActiveVideoDecoders,
                     needsNewActiveDecoder = needsNewActiveDecoder,
                     anyActiveWaitingFirstFrame = activeWaitingBeforeSync
                 )
             ) {
-                for (key in videoSlots.keys.toList()) {
-                    if (!neededIds.contains(key)) {
-                        // Release inactive decoders synchronously so limited HW pools free up before next video configures
-                        videoSlots.remove(key)?.release()
+                // Trigger parallel async teardown first so 10-20 clip cuts never wait N * 750ms sequentially
+                val dying = evictKeys.mapNotNull { key ->
+                    videoSlots.remove(key)?.also { it.releaseAsync() }
+                }
+                if (dying.isNotEmpty() && (needsNewActiveDecoder || activeWaitingBeforeSync || videoSlots.size + dying.size >= maxActiveVideoDecoders)) {
+                    val deadlineMs = SystemClock.uptimeMillis() + 160L
+                    for (d in dying) {
+                        val rem = (deadlineMs - SystemClock.uptimeMillis()).coerceAtLeast(1L)
+                        d.joinAndFinalizeRelease(rem)
                     }
                 }
             }
 
             val seq = ++slotSeqCounter
-            val singleForegroundBoost = activeIds.size <= 1 && scene.prewarm.isEmpty() && videoSlots.size <= 1
-            val bgVideo = scene.bgBlurLayer?.takeIf { it.type == "video" && it.mediaId.isNotBlank() }
-            if (bgVideo != null) {
-                ensureVideoSlot(bgVideo, seq, allowBoostHints = singleForegroundBoost)
-            }
-            for (l in scene.layers) {
-                if (l.type != "video" || l.mediaId.isBlank()) continue
-                ensureVideoSlot(l, seq, allowBoostHints = singleForegroundBoost)
+            val singleForegroundBoost = activeLiveKeys.size <= 1 && scene.prewarm.isEmpty() && videoSlots.size <= 1
+
+            for ((sk, alloc) in allocations) {
+                if (!alloc.useLiveDecoder) continue
+                val layer = requestLayerByKey[sk] ?: continue
+                ensureVideoSlot(
+                    slotKey = sk,
+                    l = layer,
+                    seq = seq,
+                    allowBoostHints = singleForegroundBoost && alloc.isPrimaryForeground,
+                    allowHardware = alloc.allowHardware,
+                    preferProxyOverride = layer.isProxy || alloc.preferProxyOverflow,
+                    protectedKeys = neededKeys
+                )
             }
 
-            // Skip prewarm while an active visible video is still decoding its first frame
-            // or already fell back to SW decoding (preserve CPU/HW headroom for active playback).
-            val activeWaitingFirstFrame = activeIds.any { id ->
-                val sl = videoSlots[id]
+            // Skip prewarm while an active visible video is still decoding its first frame,
+            // already fell back to SW decoding, or live concurrent tracks already saturate pool.
+            val activeWaitingFirstFrame = activeLiveKeys.any { key ->
+                val sl = videoSlots[key]
                 sl == null || !sl.oesSlot.hasFrame
             }
-            val activeUsingSoftware = activeIds.any { id ->
-                val sl = videoSlots[id]
+            val activeUsingSoftware = activeLiveKeys.any { key ->
+                val sl = videoSlots[key]
                 sl != null && !sl.isHardwareCodec
             }
-            if (!activeWaitingFirstFrame && !activeUsingSoftware) {
+            if (!activeWaitingFirstFrame && !activeUsingSoftware && activeLiveKeys.size < maxActiveVideoDecoders) {
                 for (p in scene.prewarm) {
-                    if (p.mediaId.isBlank()) continue
+                    if (p.mediaId.isBlank() || divergentMediaIds.contains(p.mediaId)) continue
+                    if (activeLiveKeys.contains(p.mediaId)) continue
                     val resolvedKey = MediaStorageHelper.peekResolvedMediaKey(
                         mediaDir, p.fileName, p.mediaId, allowProxyFallback = true, preferProxy = p.isProxy
                     ) ?: continue
@@ -2975,13 +3368,15 @@ class NativeGpuPreviewView(
                             videoSlots.remove(p.mediaId)?.release()
                         }
                         if (videoSlots.size < maxActiveVideoDecoders) {
-                            val freeOes = acquireOesSlot(p.mediaId, seq) ?: continue
+                            val freeOes = acquireOesSlot(p.mediaId, seq, neededKeys) ?: continue
                             val slot = VideoDecoderSlot(
+                                slotKey = p.mediaId,
                                 mediaId = p.mediaId,
                                 fileName = p.fileName,
                                 sourceKey = resolvedKey,
                                 oesSlot = freeOes,
-                                useHardwareGpu = preferGpu,
+                                timelineLayerId = "prewarm:${p.mediaId}",
+                                useHardwareGpu = preferGpu && videoSlots.values.count { it.isHardwareCodec } < safeHwConcurrentBudget(),
                                 isPrewarm = true,
                                 allowBoostHints = false,
                                 preferProxy = p.isProxy
@@ -2996,18 +3391,27 @@ class NativeGpuPreviewView(
         }
     }
 
-    private fun ensureVideoSlot(l: LayerRenderSpec, seq: Long, allowBoostHints: Boolean = true) {
+    private fun ensureVideoSlot(
+        slotKey: String,
+        l: LayerRenderSpec,
+        seq: Long,
+        allowBoostHints: Boolean = true,
+        allowHardware: Boolean = preferGpu,
+        preferProxyOverride: Boolean = l.isProxy,
+        protectedKeys: Set<String> = emptySet()
+    ) {
         val resolvedKey = MediaStorageHelper.peekResolvedMediaKey(
-            mediaDir, l.fileName, l.mediaId, allowProxyFallback = true, preferProxy = l.isProxy
+            mediaDir, l.fileName, l.mediaId, allowProxyFallback = true, preferProxy = preferProxyOverride
         )
-        val existing = videoSlots[l.mediaId]
+        val existing = videoSlots[slotKey]
         if (resolvedKey == null) {
             if (existing != null) {
-                videoSlots.remove(l.mediaId)?.releaseAsync()
+                videoSlots.remove(slotKey)?.releaseAsync()
             }
             return
         }
         if (existing != null && existing.isAlive() && existing.sourceKey == resolvedKey) {
+            existing.timelineLayerId = l.id
             existing.oesSlot.lastUsedSeq = seq
             existing.requestTarget(l.timeMs, l.isPlaying, l.reversed)
             if (existing.oesSlot.hasFrame) {
@@ -3015,21 +3419,23 @@ class NativeGpuPreviewView(
             }
         } else {
             if (existing != null) {
-                videoSlots.remove(l.mediaId)?.release()
+                videoSlots.remove(slotKey)?.release()
             }
-            val freeOes = acquireOesSlot(l.mediaId, seq) ?: return
+            val freeOes = acquireOesSlot(slotKey, seq, protectedKeys) ?: return
             val slot = VideoDecoderSlot(
+                slotKey = slotKey,
                 mediaId = l.mediaId,
                 fileName = l.fileName,
                 sourceKey = resolvedKey,
                 oesSlot = freeOes,
-                useHardwareGpu = preferGpu,
+                timelineLayerId = l.id,
+                useHardwareGpu = allowHardware,
                 isPrewarm = false,
                 allowBoostHints = allowBoostHints,
-                preferProxy = l.isProxy
+                preferProxy = preferProxyOverride
             )
             freeOes.ownerSlot = slot
-            videoSlots[l.mediaId] = slot
+            videoSlots[slotKey] = slot
             slot.start(l.timeMs, l.isPlaying, l.reversed)
         }
     }
@@ -3052,8 +3458,9 @@ class NativeGpuPreviewView(
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
         val st = SurfaceTexture(texId)
-        val slot = OesSlot(texId, st, Surface(st))
+        val slot = OesSlot(oesSlotSeqCounter.incrementAndGet().toInt(), texId, st, Surface(st))
         st.setOnFrameAvailableListener({
+            slot.frameAvailableCount++
             slot.framePendingUpdate.set(true)
             requestRenderOnGlThread()
         }, h)
@@ -3061,42 +3468,35 @@ class NativeGpuPreviewView(
         return slot
     }
 
-    private fun acquireOesSlot(mediaId: String, seq: Long): OesSlot? {
-        val unused = oesPool.firstOrNull { it.boundMediaId == null && !it.inUseByDecoder && it.ownerSlot == null }
+    private fun acquireOesSlot(slotKey: String, seq: Long, protectedKeys: Set<String> = emptySet()): OesSlot? {
+        val unused = oesPool.firstOrNull {
+            NativePlaybackHelpers.canClaimOesSlot(it.boundMediaId, it.inUseByDecoder, it.ownerSlot != null)
+        }
         if (unused != null) {
-            unused.boundMediaId = mediaId
-            unused.inUseByDecoder = true
-            unused.hasFrame = false
-            unused.framePendingUpdate.set(false)
-            unused.lastUsedSeq = seq
+            unused.resetForAcquire(slotKey, seq)
             return unused
         }
         if (oesPool.size < oesPoolSize) {
             val created = createOesSlotOnGlThread()
             if (created != null) {
-                created.boundMediaId = mediaId
-                created.inUseByDecoder = true
-                created.hasFrame = false
-                created.framePendingUpdate.set(false)
-                created.lastUsedSeq = seq
+                created.resetForAcquire(slotKey, seq)
                 return created
             }
         }
-        val oldestActive = oesPool
-            .filter { it.boundMediaId != null }
+        // Only evict OES slots NOT protected by active/needed layers in the current scene pass
+        val oldestEvictable = oesPool
+            .filter { it.boundMediaId != null && !protectedKeys.contains(it.boundMediaId) }
             .minByOrNull { it.lastUsedSeq }
-        if (oldestActive != null) {
-            val oldId = oldestActive.boundMediaId
-            if (oldId != null) {
-                videoSlots.remove(oldId)?.release()
+        if (oldestEvictable != null) {
+            val oldKey = oldestEvictable.boundMediaId
+            if (oldKey != null) {
+                videoSlots.remove(oldKey)?.release()
             }
-            val cleanFree = oesPool.firstOrNull { it.boundMediaId == null && !it.inUseByDecoder && it.ownerSlot == null }
+            val cleanFree = oesPool.firstOrNull {
+                NativePlaybackHelpers.canClaimOesSlot(it.boundMediaId, it.inUseByDecoder, it.ownerSlot != null)
+            }
             if (cleanFree != null) {
-                cleanFree.boundMediaId = mediaId
-                cleanFree.inUseByDecoder = true
-                cleanFree.hasFrame = false
-                cleanFree.framePendingUpdate.set(false)
-                cleanFree.lastUsedSeq = seq
+                cleanFree.resetForAcquire(slotKey, seq)
                 return cleanFree
             }
         }
@@ -3105,11 +3505,7 @@ class NativeGpuPreviewView(
         if (oesPool.size < oesPoolSize + 4) {
             val emergency = createOesSlotOnGlThread()
             if (emergency != null) {
-                emergency.boundMediaId = mediaId
-                emergency.inUseByDecoder = true
-                emergency.hasFrame = false
-                emergency.framePendingUpdate.set(false)
-                emergency.lastUsedSeq = seq
+                emergency.resetForAcquire(slotKey, seq)
                 return emergency
             }
         }
@@ -3513,15 +3909,43 @@ class NativeGpuPreviewView(
         tex2dFastProgram = 0
         oesFastUniforms = null
         tex2dFastUniforms = null
+        dummy2dTexId = createDummy2dTextureOnGlThread()
         return true
+    }
+
+    private fun createDummy2dTextureOnGlThread(): Int {
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        val id = ids[0]
+        if (id == 0) return 0
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        val px = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).apply {
+            put(0); put(0); put(0); put(0); position(0)
+        }
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 1, 1, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, px)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        return id
+    }
+
+    private fun bindInitialFullProgramSamplerUnits(prog: Int, u: ProgramUniforms) {
+        GLES20.glUseProgram(prog)
+        if (u.uTex >= 0) GLES20.glUniform1i(u.uTex, 0)
+        if (u.uLutTex >= 0) GLES20.glUniform1i(u.uLutTex, 1)
+        if (u.uAiMaskTex >= 0) GLES20.glUniform1i(u.uAiMaskTex, 2)
     }
 
     private fun ensureOesProgram(): Boolean {
         if (oesProgram != 0 && oesUniforms != null) return true
         val prog = buildShaderProgram(isOes = true)
         if (prog == 0) return false
+        val u = ProgramUniforms(prog)
+        bindInitialFullProgramSamplerUnits(prog, u)
         oesProgram = prog
-        oesUniforms = ProgramUniforms(prog)
+        oesUniforms = u
         return true
     }
 
@@ -3529,8 +3953,10 @@ class NativeGpuPreviewView(
         if (tex2dProgram != 0 && tex2dUniforms != null) return true
         val prog = buildShaderProgram(isOes = false)
         if (prog == 0) return false
+        val u = ProgramUniforms(prog)
+        bindInitialFullProgramSamplerUnits(prog, u)
         tex2dProgram = prog
-        tex2dUniforms = ProgramUniforms(prog)
+        tex2dUniforms = u
         return true
     }
 
@@ -3604,6 +4030,20 @@ class NativeGpuPreviewView(
             }
         }
         aiMaskTextures.clear()
+        for (entry in videoFallbackTextures.values) {
+            if (entry.texId != 0) {
+                try { GLES20.glDeleteTextures(1, intArrayOf(entry.texId), 0) } catch (_: Exception) {}
+                entry.texId = 0
+            }
+            var pb: Bitmap? = null
+            synchronized(entry) {
+                entry.dirty = false
+                pb = entry.pendingBmp
+                entry.pendingBmp = null
+            }
+            safeRecycleBitmap(pb)
+        }
+        videoFallbackTextures.clear()
         drainPendingTextureDeletes()
         releaseOffscreenTargets()
 
@@ -3611,6 +4051,7 @@ class NativeGpuPreviewView(
         if (tex2dProgram != 0) { try { GLES20.glDeleteProgram(tex2dProgram) } catch (_: Exception) {}; tex2dProgram = 0 }
         if (oesFastProgram != 0) { try { GLES20.glDeleteProgram(oesFastProgram) } catch (_: Exception) {}; oesFastProgram = 0 }
         if (tex2dFastProgram != 0) { try { GLES20.glDeleteProgram(tex2dFastProgram) } catch (_: Exception) {}; tex2dFastProgram = 0 }
+        if (dummy2dTexId != 0) { try { GLES20.glDeleteTextures(1, intArrayOf(dummy2dTexId), 0) } catch (_: Exception) {}; dummy2dTexId = 0 }
         oesUniforms = null; tex2dUniforms = null
         oesFastUniforms = null; tex2dFastUniforms = null
 
@@ -4185,6 +4626,8 @@ class NativeGpuPreviewView(
         val linkStatus = IntArray(1)
         GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linkStatus, 0)
         if (linkStatus[0] == 0) {
+            val log = GLES20.glGetProgramInfoLog(prog)
+            NativeRuntimeLogStore.log("gpu", "error", "Shader link gagal (oes=$isOes): $log", "NativeGpuPreview")
             GLES20.glDeleteProgram(prog)
             return 0
         }
@@ -4406,8 +4849,9 @@ class NativeGpuPreviewView(
         var anyOesUpdated = false
         for (slot in oesPool) {
             if (slot.boundMediaId != null && slot.framePendingUpdate.getAndSet(false)) {
-                slot.updateTexImageSafe()
-                anyOesUpdated = true
+                if (slot.updateTexImageSafe()) {
+                    anyOesUpdated = true
+                }
             }
         }
 
@@ -4430,6 +4874,11 @@ class NativeGpuPreviewView(
             }
             if (!hasDirtyTex) {
                 for (e in lutTextures.values) {
+                    if (e.dirty) { hasDirtyTex = true; break }
+                }
+            }
+            if (!hasDirtyTex) {
+                for (e in videoFallbackTextures.values) {
                     if (e.dirty) { hasDirtyTex = true; break }
                 }
             }
@@ -4683,6 +5132,24 @@ class NativeGpuPreviewView(
         )
     }
 
+    private fun checkAndRecordGlDrawError(shaderMode: String, layerId: String, texId: Int, texTarget: Int) {
+        val err = GLES20.glGetError()
+        val targetName = if (texTarget == GLES11Ext.GL_TEXTURE_EXTERNAL_OES) "OES" else "TEX2D"
+        if (err != GLES20.GL_NO_ERROR) {
+            glDrawErrorCount++
+            lastGlDrawError = "0x${err.toString(16)}"
+            lastRenderPassOk = false
+            NativeRuntimeLogStore.log(
+                "gpu",
+                "error",
+                "glDrawArrays error $lastGlDrawError shader=$shaderMode layer=$layerId tex=$texId($targetName)",
+                "NativeGpuPreview"
+            )
+        } else {
+            lastRenderPassOk = true
+        }
+    }
+
     private fun drawSingleLayer(
         layer: LayerRenderSpec,
         targetFbo: Int,
@@ -4703,16 +5170,41 @@ class NativeGpuPreviewView(
 
         when (layer.type) {
             "video" -> {
-                val slot = videoSlots[layer.mediaId]
-                if (slot == null || !slot.isAlive()) {
-                    scheduleDecoderResyncIfNeeded(layer.mediaId)
-                    return
+                val slot = resolveActiveVideoSlot(layer.mediaId, layer.id)
+                val isReady = slot != null &&
+                    slot.isAlive() &&
+                    NativePlaybackHelpers.isDecodedFrameReady(
+                        hasActiveOwner = slot.oesSlot.ownerSlot === slot,
+                        hasFrame = slot.oesSlot.hasFrame
+                    )
+                if (isReady && slot != null) {
+                    texTarget = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
+                    srcTexId = slot.oesSlot.texId
+                    srcTexMat = slot.oesSlot.texMatrix
+                    isOesSource = true
+                } else {
+                    val fbKey = resolveActiveSlotKey(layer.mediaId, layer.id)
+                    if (!isIntentionalVideoFallback(layer.mediaId, layer.id) && (slot == null || !slot.isAlive())) {
+                        scheduleDecoderResyncIfNeeded(fbKey)
+                    }
+                    val fbTex = getOrUploadVideoFallbackTexture(
+                        slotKey = fbKey,
+                        mediaId = layer.mediaId,
+                        fileName = layer.fileName,
+                        timeMs = layer.timeMs,
+                        preferProxy = layer.isProxy,
+                        isPlaying = layer.isPlaying
+                    )
+                    if (fbTex == null) {
+                        compositorLastVideoLayerId = layer.id
+                        compositorVideoLayerVisible = false
+                        return
+                    }
+                    texTarget = GLES20.GL_TEXTURE_2D
+                    srcTexId = fbTex
+                    srcTexMat = identityMat
+                    isOesSource = false
                 }
-                if (!slot.oesSlot.hasFrame) return
-                texTarget = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
-                srcTexId = slot.oesSlot.texId
-                srcTexMat = slot.oesSlot.texMatrix
-                isOesSource = true
             }
             "image" -> {
                 srcTexId = getOrUploadImageTexture(layer.mediaId) ?: return
@@ -4751,6 +5243,10 @@ class NativeGpuPreviewView(
                     GLES20.glClearColor(0f, 0f, 0f, 0f)
                     GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                     drawNeutralPass(passU, vbuf, activeTarget, activeTex, activeMat, orthoMvp, layer.texelX, layer.texelY, vItem)
+                    if (layer.type == "video" && activeOes) {
+                        videoDrawCallCount++
+                        checkAndRecordGlDrawError("oes_full_vfx", layer.id, activeTex, activeTarget)
+                    }
                     activeTex = nextTex
                     activeTarget = GLES20.GL_TEXTURE_2D
                     activeMat = fboFlipYMat
@@ -4804,6 +5300,15 @@ class NativeGpuPreviewView(
                 GLES20.glUniform1f(fastU.uPremul, premul)
                 if (fastU.uDepthDiscard >= 0) GLES20.glUniform1f(fastU.uDepthDiscard, if (useDepth) 1f else 0f)
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                if (layer.type == "video") {
+                    compositorLastVideoLayerId = layer.id
+                    compositorLastTexId = activeTex
+                    compositorLastTexTarget = if (activeTarget == GLES11Ext.GL_TEXTURE_EXTERNAL_OES) "GL_TEXTURE_EXTERNAL_OES" else "GL_TEXTURE_2D"
+                    compositorLastShaderMode = if (activeOes) "oes_fast" else "tex2d_fast"
+                    compositorVideoLayerVisible = (overrideAlpha ?: layer.alpha) > 0.002f
+                    videoDrawCallCount++
+                    checkAndRecordGlDrawError(compositorLastShaderMode, layer.id, activeTex, activeTarget)
+                }
                 return
             }
         }
@@ -4825,6 +5330,15 @@ class NativeGpuPreviewView(
             timeSecOverride = overrideTimeSec,
             depthDiscard = if (useDepth) 1f else 0f
         )
+        if (layer.type == "video") {
+            compositorLastVideoLayerId = layer.id
+            compositorLastTexId = activeTex
+            compositorLastTexTarget = if (activeTarget == GLES11Ext.GL_TEXTURE_EXTERNAL_OES) "GL_TEXTURE_EXTERNAL_OES" else "GL_TEXTURE_2D"
+            compositorLastShaderMode = if (activeOes) "oes_full" else "tex2d_full"
+            compositorVideoLayerVisible = (overrideAlpha ?: layer.alpha) > 0.002f
+            videoDrawCallCount++
+            checkAndRecordGlDrawError(compositorLastShaderMode, layer.id, activeTex, activeTarget)
+        }
     }
 
     private fun drawParticleBatch(
@@ -4975,6 +5489,155 @@ class NativeGpuPreviewView(
         return texId
     }
 
+    private fun getOrUploadVideoFallbackTexture(
+        slotKey: String,
+        mediaId: String,
+        fileName: String,
+        timeMs: Long,
+        preferProxy: Boolean,
+        isPlaying: Boolean
+    ): Int? {
+        if (slotKey.isBlank() || mediaId.isBlank() || isReleased.get()) return null
+        val entry = videoFallbackTextures.computeIfAbsent(slotKey) { VideoFallbackTexEntry(slotKey) }
+        entry.lastUsedSeq = ++slotSeqCounter
+
+        if (entry.dirty) {
+            val bmpToUpload: Bitmap?
+            synchronized(entry) {
+                bmpToUpload = entry.pendingBmp
+                entry.pendingBmp = null
+                entry.dirty = false
+            }
+            if (bmpToUpload != null && !bmpToUpload.isRecycled) {
+                try {
+                    if (entry.texId == 0) {
+                        GLES20.glGenTextures(1, tempIntArr, 0)
+                        entry.texId = tempIntArr[0]
+                    }
+                    if (entry.texId != 0) {
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, entry.texId)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmpToUpload, 0)
+                        entry.byteCount = bmpToUpload.byteCount
+                        entry.uploadedBucket = entry.requestedBucket
+                    }
+                } finally {
+                    safeRecycleBitmap(bmpToUpload)
+                }
+            }
+        }
+
+        val bucket = NativePlaybackHelpers.computeVideoFallbackBucket(timeMs, isPlaying)
+        val shouldRequest = synchronized(entry) {
+            if (!entry.inFlight && entry.requestedBucket != bucket) {
+                entry.requestedBucket = bucket
+                entry.inFlight = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldRequest) {
+            imageDecodeQueue.submit(
+                key = "vfb:$slotKey",
+                work = {
+                    var raw: Bitmap? = null
+                    var scaled: Bitmap? = null
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        if (isReleased.get()) return@submit
+                        MediaStorageHelper.openResolvedMedia(
+                            mediaDir = mediaDir,
+                            fileName = fileName,
+                            mediaId = mediaId,
+                            allowProxyFallback = true,
+                            preferProxy = true
+                        )?.use { handle ->
+                            if (isReleased.get()) return@use
+                            handle.setDataSource(retriever)
+                            val targetUs = max(0L, timeMs) * 1000L
+                            val opt = MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                            raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                                retriever.getScaledFrameAtTime(targetUs, opt, 360, 360)
+                                    ?: retriever.getFrameAtTime(targetUs, opt)
+                            } else {
+                                retriever.getFrameAtTime(targetUs, opt)
+                            }
+                            val decoded = raw
+                            if (decoded != null && !isReleased.get()) {
+                                scaled = if (decoded.width > 360 || decoded.height > 360) {
+                                    val s = min(360f / decoded.width, 360f / decoded.height)
+                                    val nw = max(2, (decoded.width * s).roundToInt())
+                                    val nh = max(2, (decoded.height * s).roundToInt())
+                                    Bitmap.createScaledBitmap(decoded, nw, nh, true).also { sb ->
+                                        if (sb !== decoded) safeRecycleBitmap(decoded)
+                                        raw = null
+                                    }
+                                } else {
+                                    raw = null
+                                    decoded
+                                }
+                                val finalBmp = scaled
+                                if (finalBmp != null && !isReleased.get()) {
+                                    var prevPending: Bitmap? = null
+                                    synchronized(entry) {
+                                        prevPending = entry.pendingBmp
+                                        entry.pendingBmp = finalBmp
+                                        entry.dirty = true
+                                    }
+                                    scaled = null
+                                    safeRecycleBitmap(prevPending)
+                                    sceneContentDirty.set(true)
+                                    requestRenderOnGlThread()
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { retriever.release() } catch (_: Exception) {}
+                        if (scaled != null && scaled !== raw) safeRecycleBitmap(scaled)
+                        safeRecycleBitmap(raw)
+                        synchronized(entry) {
+                            entry.inFlight = false
+                        }
+                    }
+                },
+                onCancel = {
+                    synchronized(entry) {
+                        entry.inFlight = false
+                    }
+                }
+            )
+        }
+
+        if (videoFallbackTextures.size > 24) {
+            val oldest = videoFallbackTextures.entries
+                .filter { it.key != slotKey }
+                .minByOrNull { it.value.lastUsedSeq }
+            if (oldest != null) {
+                val rem = videoFallbackTextures.remove(oldest.key)
+                if (rem != null) {
+                    imageDecodeQueue.cancel("vfb:${rem.slotKey}")
+                    var pb: Bitmap? = null
+                    synchronized(rem) {
+                        if (rem.texId != 0) {
+                            pendingDeleteTexIds.offer(rem.texId)
+                            rem.texId = 0
+                        }
+                        pb = rem.pendingBmp
+                        rem.pendingBmp = null
+                        rem.dirty = false
+                    }
+                    safeRecycleBitmap(pb)
+                }
+            }
+        }
+        return if (entry.texId != 0) entry.texId else null
+    }
+
     private fun getOrUploadUploadedTexture(texKey: String): Int? {
         if (texKey.isBlank()) return null
         val entry = uploadedTextures[texKey] ?: return null
@@ -5105,9 +5768,27 @@ class NativeGpuPreviewView(
         texelY: Float,
         vfx: VfxPassSpec?
     ) {
+        val unitBindings = NativePlaybackHelpers.resolveSamplerUnitAssignments(
+            lutActive = false,
+            lutTexId = 0,
+            aiMaskActive = false,
+            aiMaskTexId = 0,
+            dummy2dTexId = dummy2dTexId
+        )
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(texTarget, texId)
-        GLES20.glUniform1i(u.uTex, 0)
+        GLES20.glUniform1i(u.uTex, unitBindings.mainTexUnit)
+        if (u.uLutTex >= 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, unitBindings.lutBindTexId)
+            GLES20.glUniform1i(u.uLutTex, unitBindings.lutTexUnit)
+        }
+        if (u.uAiMaskTex >= 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, unitBindings.aiMaskBindTexId)
+            GLES20.glUniform1i(u.uAiMaskTex, unitBindings.aiMaskTexUnit)
+        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
 
         vbuf.position(0)
         GLES20.glEnableVertexAttribArray(u.aPos)
@@ -5213,10 +5894,23 @@ class NativeGpuPreviewView(
         GLES20.glUniform1f(u.uFade, layer.fade)
 
         val lutPair = getOrUploadLutTexture(layer.lutKey)
-        if (lutPair != null && layer.lutIntensity > 0.005f) {
+        val lutActive = lutPair != null && layer.lutIntensity > 0.005f
+        val aiMaskTex = getOrUploadAiMaskTexture(layer)
+        val aiMaskActive = aiMaskTex != null
+        val unitBindings = NativePlaybackHelpers.resolveSamplerUnitAssignments(
+            lutActive = lutActive,
+            lutTexId = lutPair?.first ?: 0,
+            aiMaskActive = aiMaskActive,
+            aiMaskTexId = aiMaskTex ?: 0,
+            dummy2dTexId = dummy2dTexId
+        )
+
+        if (u.uLutTex >= 0) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutPair.first)
-            GLES20.glUniform1i(u.uLutTex, 1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, unitBindings.lutBindTexId)
+            GLES20.glUniform1i(u.uLutTex, unitBindings.lutTexUnit)
+        }
+        if (lutActive && lutPair != null) {
             GLES20.glUniform1f(u.uLutOn, 1f)
             GLES20.glUniform1f(u.uLutSize, lutPair.second.toFloat())
             GLES20.glUniform1f(u.uLutIntensity, layer.lutIntensity)
@@ -5226,11 +5920,12 @@ class NativeGpuPreviewView(
             GLES20.glUniform1f(u.uLutIntensity, 0f)
         }
 
-        val aiMaskTex = getOrUploadAiMaskTexture(layer)
-        if (aiMaskTex != null) {
+        if (u.uAiMaskTex >= 0) {
             GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, aiMaskTex)
-            GLES20.glUniform1i(u.uAiMaskTex, 2)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, unitBindings.aiMaskBindTexId)
+            GLES20.glUniform1i(u.uAiMaskTex, unitBindings.aiMaskTexUnit)
+        }
+        if (aiMaskActive) {
             GLES20.glUniform1f(u.uAiMaskOn, 1f)
             GLES20.glUniform1f(u.uAiMaskFeather, layer.aiSegFeather)
             GLES20.glUniform1f(u.uAiMaskInvert, if (layer.aiSegInvert) 1f else 0f)
@@ -5239,6 +5934,7 @@ class NativeGpuPreviewView(
             GLES20.glUniform1f(u.uAiMaskFeather, 0.08f)
             GLES20.glUniform1f(u.uAiMaskInvert, 0f)
         }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
 
         GLES20.glUniform1f(u.uSharpen, layer.sharpen)
         GLES20.glUniform1f(u.uSuperRes, layer.superResolution)

@@ -21,7 +21,7 @@ class ExampleRobolectricTest {
   fun `read string from context`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val appName = context.getString(R.string.app_name)
-    assertEquals("MotionFlow Studio", appName)
+    assertEquals("LUKRIS", appName)
   }
 
   @Test
@@ -34,7 +34,7 @@ class ExampleRobolectricTest {
     assertEquals("text/html", indexResp!!.mimeType)
     assertEquals(200, indexResp.statusCode)
     val htmlText = indexResp.data.bufferedReader().use { it.readText() }
-    assertTrue(htmlText.contains("MotionFlow Studio"))
+    assertTrue(htmlText.contains("LUKRIS"))
 
     val missingResp = helper.interceptRequest(fakeRequest("https://${MediaStorageHelper.APP_HOST}/media/nonexistent.mp4"))
     assertNotNull(missingResp)

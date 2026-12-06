@@ -491,14 +491,18 @@ export class PanelsUI {
       const entry = allCatalog.find((f) => f.id === fid);
       if (!entry) return;
       this._fontGridScrollTop = grid.scrollTop || 0;
-      this.app.ensureCanvasFontLoaded?.(entry.family, entry.weight, entry.italic);
+      const effWeight = entry.category !== 'System' ? (entry.weight || '700') : (tp.fontWeight || '700');
+      const effItalic = entry.category !== 'System' ? Boolean(entry.italic) : Boolean(tp.italic);
       this.app.mutateProject(() => {
         tp.fontFamily = entry.family;
         if (entry.category !== 'System') {
-          tp.fontWeight = entry.weight || '700';
-          tp.italic = Boolean(entry.italic);
+          tp.fontWeight = effWeight;
+          tp.italic = effItalic;
         }
       });
+      this.app.renderer?.clearFontRasterCache?.();
+      this.app.ensureCanvasFontLoaded?.(entry.family, effWeight, effItalic, false);
+      this.app.renderPreview?.();
     };
 
     grid.onclick = (e) => {
@@ -1506,13 +1510,14 @@ export class PanelsUI {
     const isMediaLayer = layer?.type === 'video' || layer?.type === 'image';
 
     const sheetTitleEl = document.querySelector('#sheetKeyframes .offcanvas-title');
+    const activeKfTitle = this.activeKeyframesTitle || 'Animation';
     if (sheetTitleEl) {
       if (isTextLayer) {
-        sheetTitleEl.innerHTML = `<i class="bi bi-type me-2 text-primary"></i>Animation Text`;
+        sheetTitleEl.innerHTML = `<i class="bi bi-type me-2 text-primary"></i>${this.esc(activeKfTitle)}`;
       } else if (isMediaLayer) {
-        sheetTitleEl.innerHTML = `<i class="bi bi-film me-2 text-info"></i>Animation Text`;
+        sheetTitleEl.innerHTML = `<i class="bi bi-film me-2 text-info"></i>${this.esc(activeKfTitle)}`;
       } else {
-        sheetTitleEl.innerHTML = `<i class="bi bi-diamond-half me-2 text-info"></i>Animation Text`;
+        sheetTitleEl.innerHTML = `<i class="bi bi-diamond-half me-2 text-info"></i>${this.esc(activeKfTitle)}`;
       }
     }
 
@@ -1552,9 +1557,13 @@ export class PanelsUI {
     const activeCurve = (hasActiveTabPreset && (!kfAtCur || kfAtCur.presetTag === this.activeAnimTab))
       ? KeyframeEngine.getPresetCategoryCurve(layer, this.activeAnimTab, prop)
       : (kfAtCur || curveFallback);
-    const previewAnimSpec = (this.app._templatePreview?.active && this.app._templatePreview.spec?.kind === 'animation')
+    const previewAnimSpec = (
+      this.app._templatePreview?.active &&
+      (this.app._templatePreview.spec?.kind === 'animation' || this.app._templatePreview.spec?.kind === 'layerAnimation')
+    )
       ? this.app._templatePreview.spec
       : null;
+    const previewActivePresetId = previewAnimSpec?.displayPresetId || previewAnimSpec?.presetId || null;
     const activeEasing = previewAnimSpec?.easing || activeCurve?.easing || 'easeInOut';
     const bez = this.getBezierForEasingMode(
       activeEasing,
@@ -1726,7 +1735,7 @@ export class PanelsUI {
             const animCatLabel = a.multiStage ? 'Multi' : (a.target === 'text' ? (a.cat === 'combo' ? 'Loop' : 'Teks') : (a.cat === 'in' ? 'In' : a.cat === 'out' ? 'Out' : 'Loop'));
             const multiBadge = a.multiStage ? '<span class="badge bg-info text-dark position-absolute top-0 start-0 m-1" style="font-size:0.46rem;z-index:6;">Multi</span>' : '';
             return `
-            <div role="button" tabindex="0" class="mf-preview-tile ${isPresetActive(a.id) ? 'active' : ''} ${previewAnimSpec?.presetId === a.id ? 'is-previewing' : ''}" data-anim-preview="${a.id}" aria-label="Terapkan ${a.label}">
+            <div role="button" tabindex="0" class="mf-preview-tile ${isPresetActive(a.id) ? 'active' : ''} ${previewActivePresetId === a.id ? 'is-previewing' : ''}" data-anim-preview="${a.id}" aria-label="Terapkan ${a.label}">
               <div class="mf-tile-stage ${isTextLayer ? 'mf-anim-text-stage' : ''}">
                 ${isTextLayer
                   ? renderTextChipInnerHtml(a, tileUnit)
@@ -2621,8 +2630,10 @@ export class PanelsUI {
           kind: 'layerAnimation',
           category: pCat !== 'none' ? pCat : this.activeAnimTab,
           layerId: layer.id,
-          durationFrames: durF
+          durationFrames: durF,
+          displayPresetId: pid
         });
+        this.syncAnimPreviewTileState(pid, { replayCss: true });
         this.app.showToast(`Animation "${tileLabel}" (${(durF / fps).toFixed(2)}s) diterapkan`);
       };
       tile.onkeydown = (e) => {
@@ -2638,6 +2649,23 @@ export class PanelsUI {
     if (prevScrollTop > 0) {
       body.scrollTop = prevScrollTop;
     }
+  }
+
+  syncAnimPreviewTileState(activePresetId, opts = {}) {
+    const body = document.getElementById('keyframesBody');
+    if (!body) return;
+    body.querySelectorAll('[data-anim-preview]').forEach((tile) => {
+      const match = Boolean(activePresetId && tile.dataset.animPreview === activePresetId);
+      if (!match) {
+        tile.classList.remove('is-previewing');
+        return;
+      }
+      if (opts.replayCss) {
+        tile.classList.remove('is-previewing');
+        void tile.offsetWidth;
+      }
+      tile.classList.add('is-previewing');
+    });
   }
 
   drawBezierGraph(svg, bez, kfAtCur, rootEl, layer, prop, frame, curVal, easingMode = 'cubicBezier') {
@@ -4511,9 +4539,10 @@ export class PanelsUI {
     const layer = this.app.getSelectedLayer();
 
     const titleEl = document.querySelector('#sheetClipTools .offcanvas-title');
+    const activeClipTitle = this.activeClipToolTitle || 'Speed';
     let innerHtml = '';
     if (!layer) {
-      if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>Clip Tools`;
+      if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>${this.esc(activeClipTitle)}`;
       innerHtml = `<div class="text-center text-secondary py-4 small">Pilih layer Video, Audio, atau Gambar di timeline untuk membuka alat &amp; pengaturan klip.</div>`;
     } else if (layer.type === 'audio') {
       const ap = layer.audioProps || { volume: 1, fadeInFrames: 0, fadeOutFrames: 0, muted: false, voiceEffect: 'none', reduceNoise: false, normalize: false };
@@ -4539,13 +4568,13 @@ export class PanelsUI {
         { id: 'telephone', label: 'Telephone' }
       ];
       const titleMap = {
-        volume: `<i class="bi bi-volume-up me-2 text-warning"></i>Volume Audio`,
-        fade: `<i class="bi bi-graph-up me-2 text-info"></i>Fade Audio`,
-        voicefx: `<i class="bi bi-soundwave me-2 text-info"></i>Voice Effect`,
-        speed: `<i class="bi bi-speedometer2 me-2 text-info"></i>Kecepatan Audio`,
-        clean: `<i class="bi bi-stars me-2 text-success"></i>Noise &amp; Normalize`,
-        dsp: `<i class="bi bi-sliders me-2 text-info"></i>Pitch &amp; EQ`,
-        beat: `<i class="bi bi-music-note-list me-2 text-warning"></i>Beat Audio`
+        volume: `<i class="bi bi-volume-up me-2 text-warning"></i>Volume`,
+        fade: `<i class="bi bi-graph-up me-2 text-info"></i>Fade`,
+        voicefx: `<i class="bi bi-soundwave me-2 text-info"></i>Voice FX`,
+        speed: `<i class="bi bi-speedometer2 me-2 text-info"></i>Speed`,
+        clean: `<i class="bi bi-stars me-2 text-success"></i>Clean`,
+        dsp: `<i class="bi bi-sliders me-2 text-info"></i>Pitch/EQ`,
+        beat: `<i class="bi bi-music-note-list me-2 text-warning"></i>Beat`
       };
       if (titleEl) titleEl.innerHTML = titleMap[tab] || titleMap.volume;
 
@@ -4690,7 +4719,7 @@ export class PanelsUI {
         `;
       }
     } else if (layer.type === 'video') {
-      if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>Clip Tools`;
+      if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>${this.esc(activeClipTitle)}`;
       const ap = layer.audioProps || { volume: 1, fadeInFrames: 0, fadeOutFrames: 0, muted: false, voiceEffect: 'none', reduceNoise: false };
       const beatCount = Array.isArray(this.app.project.beatMarkers) ? this.app.project.beatMarkers.length : 0;
       const voiceEffects = [
@@ -4884,6 +4913,7 @@ export class PanelsUI {
         ${this.renderSpeedCurveEditorHtml(layer)}
       `;
     } else if (layer.type === 'image') {
+      if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>${this.esc(activeClipTitle)}`;
       innerHtml = `
         <div class="d-flex justify-content-between align-items-center mb-2">
           <span class="small fw-semibold text-success"><i class="bi bi-image me-1"></i>Image Layer Settings</span>
@@ -4894,6 +4924,7 @@ export class PanelsUI {
         <div class="text-secondary small text-center mt-1">Gunakan panel Filters, Effects, dan Adjust untuk grading, filter, dan efek lainnya.</div>
       `;
     } else {
+      if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>${this.esc(activeClipTitle)}`;
       innerHtml = `<div class="text-secondary small py-3 text-center">Gunakan panel Effects, Filters, Adjust, Mask, dan Keyframes untuk mengatur item ${this.esc(layer.type)} ini.</div>`;
     }
 
@@ -10703,7 +10734,7 @@ export class PanelsUI {
     this.setBodyHtmlPreservingScroll(body, html);
 
     // Shortcut to Animation Text panel
-    body.querySelector('#btnTextAnimShortcut')?.addEventListener('click', () => this.app.openSheet('sheetKeyframes'));
+    body.querySelector('#btnTextAnimShortcut')?.addEventListener('click', () => this.app.openSheet('sheetKeyframes', null, null, 'Animation Text'));
     body.querySelector('#btnQuickEnableOutline')?.addEventListener('click', () => {
       this.app.setTextInspectorProp(layer, 'outlineEnabled', true, true);
       this.renderTextKeyframePanel({ force: true });

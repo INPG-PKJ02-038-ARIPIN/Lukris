@@ -1971,22 +1971,7 @@ export class TimelineView {
       });
       contentRow.appendChild(relocateBtn);
     } else if (isSelected && layer.type === 'video' && widthPx >= 64 && !layer.audioDetached) {
-      const detachBtn = document.createElement('button');
-      detachBtn.type = 'button';
-      detachBtn.className = 'mf-clip-detach-btn';
-      detachBtn.dataset.act = 'detach-audio';
-      detachBtn.title = 'Pisah Audio ke Track Audio';
-      detachBtn.setAttribute('aria-label', 'Pisah Audio');
-      detachBtn.innerHTML = `<i class="bi bi-music-note-beamed"></i>${widthPx >= 132 ? '<span>Pisah Audio</span>' : ''}`;
-      const stopEvt = (ev) => ev.stopPropagation();
-      detachBtn.addEventListener('pointerdown', stopEvt);
-      detachBtn.addEventListener('mousedown', stopEvt);
-      detachBtn.addEventListener('touchstart', stopEvt, { passive: true });
-      detachBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        this.cb.onDetachAudio?.(layer.id);
-      });
-      contentRow.appendChild(detachBtn);
+      contentRow.appendChild(this._createDetachAudioButton(layer, widthPx));
     }
 
     const badges = getClipStatusBadges(layer);
@@ -2425,6 +2410,7 @@ export class TimelineView {
     lane.dataset.overlayRowId = rowSpec.rowId;
     lane.dataset.overlayType = rowSpec.typeKey;
     lane.dataset.layerId = leadLayer.id;
+    lane.dataset.rowLayerIds = hdr.dataset.rowLayerIds;
     lane.dataset.layerIndex = String(layerIndex);
 
     for (let i = 0; i < layers.length; i++) {
@@ -2938,6 +2924,154 @@ export class TimelineView {
     if (this._activeWheel) {
       this._renderActiveWheelNodes();
     }
+  }
+
+  _createDetachAudioButton(layer, widthPx) {
+    const detachBtn = document.createElement('button');
+    detachBtn.type = 'button';
+    detachBtn.className = 'mf-clip-detach-btn';
+    detachBtn.dataset.act = 'detach-audio';
+    detachBtn.title = 'Pisah Audio ke Track Audio';
+    detachBtn.setAttribute('aria-label', 'Pisah Audio');
+    detachBtn.innerHTML = `<i class="bi bi-music-note-beamed"></i>${widthPx >= 132 ? '<span>Pisah Audio</span>' : ''}`;
+    const stopEvt = (ev) => ev.stopPropagation();
+    detachBtn.addEventListener('pointerdown', stopEvt);
+    detachBtn.addEventListener('mousedown', stopEvt);
+    detachBtn.addEventListener('touchstart', stopEvt, { passive: true });
+    detachBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.cb.onDetachAudio?.(layer.id);
+    });
+    return detachBtn;
+  }
+
+  updateSelectionOnly(project, selectedLayerId, selectedLayerIds = null, multiSelectMode = false) {
+    this.multiSelectMode = Boolean(multiSelectMode);
+    if (selectedLayerIds) {
+      this.selectedLayerIds = new Set(selectedLayerIds);
+    }
+    if (!this.lanesList || !this.headersList || !project) return false;
+    const selSet = this.selectedLayerIds;
+    const layersById = new Map((project.layers || []).map((l) => [l.id, l]));
+    const mainSelected = (project.layers || []).some((l) => l.trackRole === 'main' && l.id === selectedLayerId);
+
+    this.lanesList.querySelectorAll('.mf-clip').forEach((clipEl) => {
+      const cid = clipEl.dataset.layerId;
+      const isSel = cid === selectedLayerId;
+      const isMulti = !isSel && selSet.has(cid);
+      clipEl.classList.toggle('selected', isSel);
+      clipEl.classList.toggle('multi-selected', isMulti);
+      const existingDetach = clipEl.querySelector('.mf-clip-detach-btn');
+      if (isSel) {
+        const layer = layersById.get(cid);
+        const w = parseFloat(clipEl.style.width || '0') || 0;
+        if (layer && layer.type === 'video' && w >= 64 && !layer.audioDetached && !clipEl.classList.contains('is-media-missing')) {
+          if (!existingDetach) {
+            const row = clipEl.querySelector('.mf-clip-content');
+            const badges = row?.querySelector('.mf-clip-badges') || null;
+            const btn = this._createDetachAudioButton(layer, w);
+            if (row) {
+              if (badges) row.insertBefore(btn, badges);
+              else row.appendChild(btn);
+            }
+          }
+        } else if (existingDetach) {
+          existingDetach.remove();
+        }
+      } else if (existingDetach) {
+        existingDetach.remove();
+      }
+    });
+
+    const checkRowSelected = (el) => {
+      if (el.dataset.zone === 'main' || el.dataset.laneType === 'main') return mainSelected;
+      if (el.dataset.rowLayerIds) {
+        return el.dataset.rowLayerIds.split(',').includes(selectedLayerId);
+      }
+      return Boolean(el.dataset.layerId && el.dataset.layerId === selectedLayerId);
+    };
+
+    this.headersList.querySelectorAll('.mf-track-header-item').forEach((hdr) => {
+      hdr.classList.toggle('selected', checkRowSelected(hdr));
+    });
+    this.lanesList.querySelectorAll('.mf-track-lane').forEach((ln) => {
+      ln.classList.toggle('selected', checkRowSelected(ln));
+    });
+    return true;
+  }
+
+  _createDetachAudioButton(layer, widthPx) {
+    const detachBtn = document.createElement('button');
+    detachBtn.type = 'button';
+    detachBtn.className = 'mf-clip-detach-btn';
+    detachBtn.dataset.act = 'detach-audio';
+    detachBtn.title = 'Pisah Audio ke Track Audio';
+    detachBtn.setAttribute('aria-label', 'Pisah Audio');
+    detachBtn.innerHTML = `<i class="bi bi-music-note-beamed"></i>${widthPx >= 132 ? '<span>Pisah Audio</span>' : ''}`;
+    const stopEvt = (ev) => ev.stopPropagation();
+    detachBtn.addEventListener('pointerdown', stopEvt);
+    detachBtn.addEventListener('mousedown', stopEvt);
+    detachBtn.addEventListener('touchstart', stopEvt, { passive: true });
+    detachBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.cb.onDetachAudio?.(layer.id);
+    });
+    return detachBtn;
+  }
+
+  updateSelectionOnly(project, selectedLayerId, selectedLayerIds = null, multiSelectMode = false) {
+    this.multiSelectMode = Boolean(multiSelectMode);
+    if (selectedLayerIds) {
+      this.selectedLayerIds = new Set(selectedLayerIds);
+    }
+    if (!this.lanesList || !this.headersList || !project) return false;
+    const selSet = this.selectedLayerIds;
+    const layersById = new Map((project.layers || []).map((l) => [l.id, l]));
+    const mainSelected = (project.layers || []).some((l) => l.trackRole === 'main' && l.id === selectedLayerId);
+
+    this.lanesList.querySelectorAll('.mf-clip').forEach((clipEl) => {
+      const cid = clipEl.dataset.layerId;
+      const isSel = cid === selectedLayerId;
+      const isMulti = !isSel && selSet.has(cid);
+      clipEl.classList.toggle('selected', isSel);
+      clipEl.classList.toggle('multi-selected', isMulti);
+      const existingDetach = clipEl.querySelector('.mf-clip-detach-btn');
+      if (isSel) {
+        const layer = layersById.get(cid);
+        const w = parseFloat(clipEl.style.width || '0') || 0;
+        if (layer && layer.type === 'video' && w >= 64 && !layer.audioDetached && !clipEl.classList.contains('is-media-missing')) {
+          if (!existingDetach) {
+            const row = clipEl.querySelector('.mf-clip-content');
+            const badges = row?.querySelector('.mf-clip-badges') || null;
+            const btn = this._createDetachAudioButton(layer, w);
+            if (row) {
+              if (badges) row.insertBefore(btn, badges);
+              else row.appendChild(btn);
+            }
+          }
+        } else if (existingDetach) {
+          existingDetach.remove();
+        }
+      } else if (existingDetach) {
+        existingDetach.remove();
+      }
+    });
+
+    const checkRowSelected = (el) => {
+      if (el.dataset.zone === 'main' || el.dataset.laneType === 'main') return mainSelected;
+      if (el.dataset.rowLayerIds) {
+        return el.dataset.rowLayerIds.split(',').includes(selectedLayerId);
+      }
+      return Boolean(el.dataset.layerId && el.dataset.layerId === selectedLayerId);
+    };
+
+    this.headersList.querySelectorAll('.mf-track-header-item').forEach((hdr) => {
+      hdr.classList.toggle('selected', checkRowSelected(hdr));
+    });
+    this.lanesList.querySelectorAll('.mf-track-lane').forEach((ln) => {
+      ln.classList.toggle('selected', checkRowSelected(ln));
+    });
+    return true;
   }
 
   _appendKeyframeSubLanes(project, layer) {
@@ -3585,6 +3719,38 @@ export class TimelineView {
     let slowAccumMs = 0;
     let fineSlideActive = false;
     let effectiveScaledDx = 0;
+    let dragLaneCache = null;
+
+    const getDragLaneCache = () => {
+      const curScrollTop = this.scrollEl?.scrollTop || 0;
+      if (dragLaneCache && dragLaneCache.scrollTop === curScrollTop) {
+        return dragLaneCache;
+      }
+      const allLanes = [...this.lanesList.querySelectorAll('.mf-track-lane')];
+      const entries = allLanes.map((el) => {
+        const r = el.getBoundingClientRect();
+        return {
+          el,
+          top: r.top,
+          bottom: r.bottom,
+          mid: r.top + r.height * 0.5,
+          laneType: el.dataset.laneType || '',
+          zone: el.dataset.zone || ''
+        };
+      });
+      const originEntry = entries.find((e) => e.el === laneEl) || null;
+      const mainEntry = entries.find((e) => e.laneType === 'main') || originEntry;
+      dragLaneCache = {
+        scrollTop: curScrollTop,
+        entries,
+        originTop: originEntry ? originEntry.top : (laneEl?.getBoundingClientRect?.()?.top ?? null),
+        originBottom: originEntry ? originEntry.bottom : (laneEl?.getBoundingClientRect?.()?.bottom ?? null),
+        mainTop: mainEntry ? mainEntry.top : null,
+        overlayEntries: entries.filter((e) => e.zone === 'overlay'),
+        mainDropMarker: mainEntry?.el?.querySelector('.mf-reorder-indicator') || null
+      };
+      return dragLaneCache;
+    };
 
     const isMainMagnetic = Boolean(
       mainCtx &&
@@ -3675,6 +3841,7 @@ export class TimelineView {
         this._activeDragReapply = null;
       }
       clip.classList.remove('is-fine-slide');
+      dragLaneCache = null;
       this._hideSnapGuide();
     };
 
@@ -3807,35 +3974,32 @@ export class TimelineView {
         return;
       }
 
-      // 2D Drag & Drop target detection across lanes when moving out of current lane or >= 14px vertically
-      const lanes = mode === 'move' ? [...this.lanesList.querySelectorAll('.mf-track-lane')] : [];
-      const originRect = laneEl?.getBoundingClientRect?.() || null;
+      // 2D Drag & Drop target detection across lanes using cached lane geometry (avoids per-move layout thrashing)
+      const laneCache = mode === 'move' ? getDragLaneCache() : null;
+      const laneEntries = laneCache ? laneCache.entries : [];
       const crossedLaneVertically = Boolean(
-        originRect && (clientY < originRect.top - 2 || clientY > originRect.bottom + 2)
+        laneCache && laneCache.originTop !== null &&
+        (clientY < laneCache.originTop - 2 || clientY > laneCache.originBottom + 2)
       );
       let hoveredLane = null;
-      if (mode === 'move' && (crossedLaneVertically || Math.abs(dy) >= 14) && lanes.length > 0) {
-        for (const ln of lanes) {
-          const r = ln.getBoundingClientRect();
-          if (clientY >= r.top && clientY <= r.bottom) {
-            hoveredLane = ln;
+      if (mode === 'move' && (crossedLaneVertically || Math.abs(dy) >= 14) && laneEntries.length > 0) {
+        for (const le of laneEntries) {
+          if (clientY >= le.top && clientY <= le.bottom) {
+            hoveredLane = le.el;
             break;
           }
         }
         if (!hoveredLane) {
-          const firstRect = lanes[0].getBoundingClientRect();
-          const lastRect = lanes[lanes.length - 1].getBoundingClientRect();
-          if (clientY < firstRect.top) hoveredLane = lanes[0];
-          else if (clientY > lastRect.bottom) hoveredLane = lanes[lanes.length - 1];
+          if (clientY < laneEntries[0].top) hoveredLane = laneEntries[0].el;
+          else if (clientY > laneEntries[laneEntries.length - 1].bottom) hoveredLane = laneEntries[laneEntries.length - 1].el;
           else {
             let bestLn = null;
             let bestDist = Infinity;
-            for (const ln of lanes) {
-              const r = ln.getBoundingClientRect();
-              const d = Math.abs(clientY - (r.top + r.height * 0.5));
+            for (const le of laneEntries) {
+              const d = Math.abs(clientY - le.mid);
               if (d < bestDist) {
                 bestDist = d;
-                bestLn = ln;
+                bestLn = le.el;
               }
             }
             hoveredLane = bestLn;
@@ -3859,7 +4023,7 @@ export class TimelineView {
           else if (targetSlot >= others.length) seamFrame = others[others.length - 1].endFrame;
           else seamFrame = others[targetSlot].startFrame;
         }
-        const mainDropMarker = hoveredLane.querySelector('.mf-reorder-indicator');
+        const mainDropMarker = laneCache?.mainDropMarker || hoveredLane.querySelector('.mf-reorder-indicator');
         if (mainDropMarker) {
           mainDropMarker.style.left = `${frameToTimelineX(seamFrame, this.pxPerFrame, padLeft)}px`;
           mainDropMarker.classList.remove('d-none');
@@ -3873,10 +4037,7 @@ export class TimelineView {
       }
 
       // Case 2: Main Track clip dragged vertically off Main Track into Overlay zone ONLY (never Audio zone)
-      const mainLaneEl = lanes.find((ln) => ln.dataset.laneType === 'main') || laneEl;
-      const mainRect = mainLaneEl?.getBoundingClientRect();
-      const overlayLanes = lanes.filter((ln) => ln.dataset.zone === 'overlay');
-      const draggedAboveMain = Boolean(mainRect && clientY < mainRect.top);
+      const draggedAboveMain = Boolean(laneCache && laneCache.mainTop !== null && clientY < laneCache.mainTop);
       if (
         mode === 'move' &&
         layer.trackRole === 'main' &&
@@ -3884,7 +4045,7 @@ export class TimelineView {
         ((hoveredLane && hoveredLane.dataset.zone === 'overlay') || (draggedAboveMain && hoveredLane?.dataset?.zone !== 'audio'))
       ) {
         clearDropHighlights();
-        const targetOverlayLane = hoveredLane?.dataset?.zone === 'overlay' ? hoveredLane : (overlayLanes[0] || null);
+        const targetOverlayLane = hoveredLane?.dataset?.zone === 'overlay' ? hoveredLane : (laneCache?.overlayEntries?.[0]?.el || null);
         if (targetOverlayLane) targetOverlayLane.classList.add('drop-target');
         const len = Math.max(5, origEnd - origStart);
         const rawDragStart = Math.max(0, origStart + deltaFrames);

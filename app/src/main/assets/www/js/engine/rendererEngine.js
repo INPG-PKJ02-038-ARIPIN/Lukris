@@ -521,6 +521,12 @@ export class RendererEngine {
     this._charGlyphCache = new Map();
     this._charAtlasCache = new Map();
     this._fontCacheEpoch = 1;
+    this._nativeTexUploadSeq = 0;
+  }
+
+  _nextNativeTexToken() {
+    this._nativeTexUploadSeq = (this._nativeTexUploadSeq || 0) + 1;
+    return this._nativeTexUploadSeq;
   }
 
   _getLruEntry(map, key) {
@@ -1884,6 +1890,7 @@ export class RendererEngine {
     );
     const activeLayerMeta = [];
     let hasEnvLayer = false;
+    let hasCharAtlasLayer = false;
     if (staticEligible) {
       for (const nl of nativeLayers) {
         if (nl.type === 'adjustment' || nl.type === 'environment' || nl.aiSegOn || (nl.subPasses && nl.subPasses.length > 1) || (nl.vfx && nl.vfx.length > 0)) {
@@ -1895,9 +1902,9 @@ export class RendererEngine {
           staticEligible = false;
           break;
         }
-        if (nl.texKey && nl.texKey.endsWith('__charatlas')) {
-          staticEligible = false;
-          break;
+        const isCharAtlas = Boolean(nl.texKey && nl.texKey.endsWith('__charatlas'));
+        if (isCharAtlas) {
+          hasCharAtlasLayer = true;
         }
         const isEnv = orig.type === 'environment';
         if (isEnv) hasEnvLayer = true;
@@ -1906,7 +1913,7 @@ export class RendererEngine {
           staticEligible = false;
           break;
         }
-        if (orig.type === 'text' && ((orig.textAnim?.type && orig.textAnim.type !== 'none') || orig.textAnimUnit === 'wave')) {
+        if (orig.type === 'text' && !isCharAtlas && ((orig.textAnim?.type && orig.textAnim.type !== 'none') || orig.textAnimUnit === 'wave')) {
           staticEligible = false;
           break;
         }
@@ -1924,7 +1931,10 @@ export class RendererEngine {
           ensureLayersById().get(orig.parentId)?.keyframes &&
           Object.values(ensureLayersById().get(orig.parentId).keyframes).some((arr) => Array.isArray(arr) && arr.length > 0)
         );
-        if (hasKf || hasBeatSync || hasTr || hasStab || hasParentKf || activeJunctionMap?.has(orig.id)) {
+        const hasBlockedDynamic = isCharAtlas
+          ? (hasBeatSync || hasStab || activeJunctionMap?.has(orig.id))
+          : (hasKf || hasBeatSync || hasTr || hasStab || hasParentKf || activeJunctionMap?.has(orig.id));
+        if (hasBlockedDynamic) {
           staticEligible = false;
           break;
         }
@@ -1933,7 +1943,9 @@ export class RendererEngine {
           type: nl.type,
           mediaId: nl.mediaId,
           isProxy: Boolean(nl.isProxy),
-          isEnv
+          isEnv,
+          isCharAtlas,
+          charAtlasToken: isCharAtlas ? String(this._charAtlasCache?.get(nl.id)?.token || uploadedTokens?.get?.(nl.texKey) || '') : ''
         });
       }
     }
@@ -1951,6 +1963,7 @@ export class RendererEngine {
         nextPrewarmTriggerFrame,
         proxyUse: Boolean(proxyDecision.useProxy),
         hasEnv: hasEnvLayer,
+        hasCharAtlas: hasCharAtlasLayer,
         layerMeta: activeLayerMeta
       };
     } else if (!isDirectExport) {
@@ -2008,7 +2021,7 @@ export class RendererEngine {
 
   buildNativeTimeDelta(project, frame, mediaMap, isPlaying = true, isFlat2DPreview = true) {
     const snap = this._nativeStaticScene;
-    if (!snap || snap.hasEnv || snap.projectRef !== project || !project || !Array.isArray(project.layers)) return null;
+    if (!snap || snap.hasEnv || snap.hasCharAtlas || snap.projectRef !== project || !project || !Array.isArray(project.layers)) return null;
     if ((this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') || Boolean(isFlat2DPreview) !== snap.isFlat2DPreview) return null;
     const fps = Math.max(1, project.fps || 30);
     if (fps !== snap.fps || project.width !== snap.width || project.height !== snap.height) return null;
@@ -2075,7 +2088,7 @@ export class RendererEngine {
 
   buildNativeParticleTimeDelta(project, frame, mediaMap, isPlaying = true, isFlat2DPreview = true) {
     const snap = this._nativeStaticScene;
-    if (!snap || !snap.hasEnv || snap.projectRef !== project || !project || !Array.isArray(project.layers)) return null;
+    if (!snap || (!snap.hasEnv && !snap.hasCharAtlas) || snap.projectRef !== project || !project || !Array.isArray(project.layers)) return null;
     if ((this.viewport3D?.enabled && this.viewport3D?.viewMode === 'scene') || Boolean(isFlat2DPreview) !== snap.isFlat2DPreview) return null;
     const fps = Math.max(1, project.fps || 30);
     if (fps !== snap.fps || project.width !== snap.width || project.height !== snap.height) return null;
@@ -2172,6 +2185,30 @@ export class RendererEngine {
         );
         envBatches.push({ id: l.id, alpha: layerAlpha, parts: rawParts });
         totalParticles += rawParts.length;
+      } else if (l.type === 'text' && meta.isCharAtlas) {
+        const parentTf = l.parentId && layersById.get(l.parentId)
+          ? this.resolveEffectiveTransform(layersById.get(l.parentId), frame, true)
+          : null;
+        const tf = this.resolveEffectiveTransform(l, frame, true);
+        const trState = this.computeTransitionState(l, frame, project.width, project.height, project);
+        let layerAlpha = Math.max(0, Math.min(1, tf.opacity)) * trState.alphaMul;
+        if (parentTf) layerAlpha *= Math.max(0, Math.min(1, parentTf.opacity));
+        if (!Number.isFinite(layerAlpha)) layerAlpha = 1;
+        const atlasRes = this._buildCharTextNativeAtlas(
+          l,
+          frame,
+          project,
+          viewMat,
+          projMat,
+          isFlat2DPreview,
+          { pTf: parentTf, tf, trState, alpha: layerAlpha },
+          false
+        );
+        if (!atlasRes || !atlasRes.particles?.length || String(atlasRes.token) !== meta.charAtlasToken) {
+          return null;
+        }
+        envBatches.push({ id: l.id, alpha: 1.0, parts: atlasRes.particles });
+        totalParticles += atlasRes.particles.length;
       }
     }
     if (envBatches.length === 0) return null;
@@ -2251,11 +2288,7 @@ export class RendererEngine {
       const step = 4096;
       for (let i = 0; i < bytes.length; i += step) {
         const sub = bytes.subarray(i, Math.min(bytes.length, i + step));
-        let str = '';
-        for (let j = 0; j < sub.length; j++) {
-          str += String.fromCharCode(sub[j]);
-        }
-        chunks.push(str);
+        chunks.push(String.fromCharCode.apply(null, sub));
       }
       return btoa(chunks.join(''));
     }
@@ -5683,7 +5716,7 @@ export class RendererEngine {
           pl.sp.gh / atlasH
         ]);
       }
-      const nextToken = ((atlasEntry?.token || 0) + 1);
+      const nextToken = this._nextNativeTexToken();
       atlasEntry = { sig: cachedEntry.sig, atlasCanvas, uvMap, token: nextToken };
       this._setLruEntry(this._charAtlasCache, layer.id, atlasEntry, 16, (oldAtlas) => this._releaseCanvas(oldAtlas?.atlasCanvas));
     }
@@ -6370,7 +6403,7 @@ export class RendererEngine {
     }
 
     ctx.restore();
-    c._mfVersion = (c._mfVersion || 0) + 1;
+    c._mfVersion = this._nextNativeTexToken();
     this._setLruEntry(this.rasterCache, layer.id, { key, canvas: c, drawW: cw, drawH: ch, contentW: w, contentH: h }, 48, (oldEntry) => this._releaseCanvas(oldEntry?.canvas));
     return c;
   }
@@ -6779,7 +6812,7 @@ export class RendererEngine {
     octx.globalCompositeOperation = 'source-over';
 
     entry.key = key;
-    entry.version = (entry.version || 0) + 1;
+    entry.version = this._nextNativeTexToken();
     entry.dominantBgHex = dominantBgHex;
 
     return {

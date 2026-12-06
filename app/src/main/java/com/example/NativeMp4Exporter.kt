@@ -60,7 +60,7 @@ class NativeMp4Exporter(
     private var fps = 30
     private var totalFrames = 0
     private var outFile: File? = null
-    private var outputName: String = "MotionFlow_Export.mp4"
+    private var outputName: String = "LUKRIS_STUDIO_Export.mp4"
     private var customOutputUri: Uri? = null
 
     @Volatile
@@ -656,7 +656,7 @@ class NativeMp4Exporter(
                 val values = ContentValues().apply {
                     put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
                     put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/MotionFlow Studio")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/LUKRIS STUDIO")
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
                 val resolver = context.contentResolver

@@ -446,7 +446,7 @@ export const TimelineEngine = {
       width: 600,
       height: 140,
       textProps: {
-        text: 'MOTIONFLOW',
+        text: 'LUKRIS STUDIO',
         fontFamily: 'sans-serif',
         fontFallback: 'system-ui, -apple-system, sans-serif',
         fontSize: 72,
@@ -3612,7 +3612,7 @@ export const TimelineEngine = {
     const cw = project.width || 1280;
     const ch = project.height || 720;
     const prevText = String(layer.textProps?.text || '').trim();
-    const keepUserText = !options.replaceText && Boolean(prevText && prevText !== 'MOTIONFLOW');
+    const keepUserText = !options.replaceText && Boolean(prevText && prevText !== 'LUKRIS STUDIO' && prevText !== 'MOTIONFLOW');
 
     const tplProps = deepClone(tpl.textProps || {});
     if (!layer.textProps) layer.textProps = {};

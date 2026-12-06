@@ -182,7 +182,7 @@ export class ExportEngine {
       1,
       Math.round((effProjectFrames / projFps) * safeFps)
     );
-    const baseName = (fileName || `${project.name || 'MotionFlow'}.mp4`).replace(/[\\/:*?"<>|]/g, '_');
+    const baseName = (fileName || `${project.name || 'LUKRIS STUDIO'}.mp4`).replace(/[\\/:*?"<>|]/g, '_');
     const safeName = /\.mp4$/i.test(baseName) ? baseName : `${baseName}.mp4`;
 
     const hasNativeHooks = typeof window !== 'undefined' && window.__mfNative;
@@ -420,7 +420,7 @@ export class ExportEngine {
     const donePromise = new Promise((resolve) => {
       recorder.onstop = async () => {
         const blob = new Blob(chunks, { type: 'video/webm' });
-        const outName = (fileName || 'MotionFlow_Export').replace(/\.mp4$/i, '.webm');
+        const outName = (fileName || 'LUKRIS_STUDIO_Export').replace(/\.mp4$/i, '.webm');
         let savedCustom = false;
         if (fileHandle && typeof fileHandle.createWritable === 'function') {
           try {

@@ -218,7 +218,7 @@ export function serializeProject(project) {
 export function deserializeProject(jsonString) {
   const rawObj = typeof jsonString === 'string' ? JSON.parse(jsonString) : jsonString;
   if (!rawObj || typeof rawObj !== 'object' || !Array.isArray(rawObj.layers)) {
-    throw new Error('Invalid MotionFlow project JSON');
+    throw new Error('Invalid LUKRIS STUDIO project JSON');
   }
   const { _externalMediaManifest: _omitMedia, _externalFontManifest: _omitFonts, ...raw } = rawObj;
   const base = createEmptyProject(raw.name || 'Imported Project', {
@@ -344,6 +344,8 @@ function syncMetaToLocalStorage(project, deletedId = null) {
 const _memProjects = new Map();
 const _memMedia = new Map();
 const _memFonts = new Map();
+let _mediaCacheLoaded = false;
+let _fontsCacheLoaded = false;
 
 function logStorageEvent(level, message) {
   try {
@@ -355,7 +357,7 @@ function logStorageEvent(level, message) {
 
 export const ProjectStorage = {
   async buildExternalSyncPayload(project) {
-    const payload = typeof structuredClone === 'function' ? structuredClone(project) : deepClone(project);
+    const payload = project && typeof project === 'object' ? { ...project } : project;
     if (!payload || typeof payload !== 'object') return payload;
     try {
       const refMediaIds = new Set();
@@ -540,7 +542,7 @@ export const ProjectStorage = {
   },
 
   async listMediaItems() {
-    if (typeof indexedDB === 'undefined') {
+    if (typeof indexedDB === 'undefined' || _mediaCacheLoaded) {
       return Array.from(_memMedia.values()).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
     }
     try {
@@ -560,6 +562,7 @@ export const ProjectStorage = {
       for (const [k, v] of _memMedia.entries()) {
         if (!merged.has(k)) merged.set(k, v);
       }
+      _mediaCacheLoaded = true;
       return Array.from(merged.values()).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
     } catch (err) {
       logStorageEvent('warn', `listMediaItems fallback mem: ${err?.message || err}`);
@@ -599,7 +602,7 @@ export const ProjectStorage = {
   },
 
   async listFontItems() {
-    if (typeof indexedDB === 'undefined') return Array.from(_memFonts.values());
+    if (typeof indexedDB === 'undefined' || _fontsCacheLoaded) return Array.from(_memFonts.values());
     try {
       const db = await openDB();
       const rows = await runIdbTxWithTimeout(db, STORE_FONTS, 'readonly', (tx, done, fail) => {
@@ -610,7 +613,8 @@ export const ProjectStorage = {
       for (const f of rows) {
         if (f?.id) _memFonts.set(f.id, f);
       }
-      return rows;
+      _fontsCacheLoaded = true;
+      return Array.from(_memFonts.values());
     } catch (err) {
       logStorageEvent('warn', `listFontItems fallback mem: ${err?.message || err}`);
       return Array.from(_memFonts.values());

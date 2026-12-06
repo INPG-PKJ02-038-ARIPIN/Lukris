@@ -1787,9 +1787,11 @@ export class TrackerEngine {
         if (autoTrim) targetLayer.endFrame = finalEndF;
       }
 
+      const totalVisibleSpan = finalEndF - firstF;
+      const minFade = totalVisibleSpan >= 12 ? 12 : Math.min(6, Math.max(1, totalVisibleSpan - 1));
       const fadeFrames = tailFrames >= 4
-        ? clamp(Math.round(tailFrames * 0.85), 4, 24)
-        : clamp(Math.round(span * 0.22), Math.min(6, span - 1), 18);
+        ? clamp(Math.round(tailFrames * 0.85), minFade, Math.min(24, totalVisibleSpan))
+        : clamp(Math.round(span * 0.22), minFade, Math.min(18, totalVisibleSpan));
       applySmoothFadeOut(finalEndF - fadeFrames, finalEndF);
     } else if (exitMode === 'fadeTrim' && span >= 6) {
       const fadeFrames = clamp(Math.round(span * 0.35), Math.min(10, span - 1), 32);
@@ -2461,7 +2463,7 @@ export class TrackerEngine {
       offsetX = 0,
       offsetY = 0,
       applyScale = true,
-      use3DDepth = false,
+      use3DDepth = true,
       autoTrim = true,
       maxEndFrame = null,
       projWidth = 1080,

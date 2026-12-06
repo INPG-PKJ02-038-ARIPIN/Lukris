@@ -2551,7 +2551,7 @@ class MotionFlowApp {
         this.isNativeGpuPreviewActive &&
         this._nativeSceneOffloadActive &&
         this._nativeFullOffload &&
-        this.renderer._nativeStaticScene?.hasEnv &&
+        (this.renderer._nativeStaticScene?.hasEnv || this.renderer._nativeStaticScene?.hasCharAtlas) &&
         window.AndroidBridge?.updateNativeParticleFrame
       ) {
         const pDelta = this.renderer.buildNativeParticleTimeDelta?.(
@@ -2797,6 +2797,7 @@ class MotionFlowApp {
     if (!prev) return;
     if (prev.rafId) cancelAnimationFrame(prev.rafId);
     this._templatePreview = null;
+    this.panels?.syncAnimPreviewTileState?.(null);
     this.renderer?.invalidateNativeStaticScene?.();
     this.renderer?.invalidateNativeBakedChunk?.();
     this._lastNativeSceneJsonSent = '';
@@ -2968,15 +2969,21 @@ class MotionFlowApp {
     this._templatePreview = state;
 
     const frameMs = 1000 / fps;
+    const playOnceOnly = spec.kind === 'animation' || spec.kind === 'layerAnimation';
     const isLoopPreview = (spec.kind === 'animation' && KeyframeEngine.getPresetCategory(spec.presetId) === 'combo') ||
       (spec.kind === 'layerAnimation' && spec.category === 'combo');
-    const holdMs = isLoopPreview ? 0 : 340;
-    const cycleMs = span * frameMs + holdMs;
+    const holdMs = isLoopPreview ? 0 : (playOnceOnly ? 220 : 340);
+    const cycleMs = Math.max(250, span * frameMs + holdMs);
     const startMs = performance.now();
     let lastSeekFrame = -9999;
     let lastRenderedFrame = -9999;
     let lastRenderNow = 0;
     const minRenderIntervalMs = fps > 35 ? 28 : 0;
+
+    const activePreviewId = spec.displayPresetId || spec.presetId || null;
+    if (activePreviewId) {
+      this.panels?.syncAnimPreviewTileState?.(activePreviewId, { replayCss: true });
+    }
 
     const step = (now) => {
       if (!this._templatePreview || this._templatePreview.token !== token) return;
@@ -2985,7 +2992,12 @@ class MotionFlowApp {
           state.rafId = requestAnimationFrame(step);
           return;
         }
-        const elapsedInCycle = (now - startMs) % Math.max(200, cycleMs);
+        const elapsed = now - startMs;
+        if (playOnceOnly && elapsed >= cycleMs) {
+          this.stopTemplateLivePreview();
+          return;
+        }
+        const elapsedInCycle = playOnceOnly ? elapsed : (elapsed % Math.max(200, cycleMs));
         const rawStep = elapsedInCycle / frameMs;
         state.isHolding = rawStep > span;
         const curF = Math.min(winEnd, Math.round(winStart + Math.min(span, rawStep)));
@@ -3159,6 +3171,7 @@ class MotionFlowApp {
     this.lastTickMs = startPerfMs;
     this._playAnchorPerfMs = startPerfMs;
     this._playAnchorFrame = this.currentFrame;
+    this._initialAudioSynced = false;
     let lastHudUpdateMs = startPerfMs;
     try {
       if (this.shuttleRate === 1) {
@@ -3227,13 +3240,21 @@ class MotionFlowApp {
               const audioFrame = this.audioEngine?.getAudiblePlaybackFrame?.(this.project, this.currentFrame);
               if (audioFrame !== null && audioFrame !== undefined && Number.isFinite(audioFrame)) {
                 const driftMs = ((targetFloat - audioFrame) / projectFps) * 1000;
-                const inStartupWindow = (now - startPerfMs) < 480;
-                if (Math.abs(driftMs) > (inStartupWindow ? 18 : 30) && Math.abs(driftMs) < 420) {
-                  const gain = inStartupWindow ? 0.72 : 0.42;
-                  const correctedFloat = targetFloat - (targetFloat - audioFrame) * gain;
-                  this._playAnchorFrame = correctedFloat;
+                const inStartupWindow = (now - startPerfMs) < 900;
+                if (!this._initialAudioSynced && inStartupWindow && Math.abs(driftMs) > 8 && Math.abs(driftMs) < 900) {
+                  this._initialAudioSynced = true;
+                  this._playAnchorFrame = audioFrame;
                   this._playAnchorPerfMs = now;
-                  targetFloat = correctedFloat;
+                  targetFloat = audioFrame;
+                } else {
+                  this._initialAudioSynced = true;
+                  if (Math.abs(driftMs) > (inStartupWindow ? 14 : 20) && Math.abs(driftMs) < 480) {
+                    const gain = inStartupWindow ? 0.80 : 0.52;
+                    const correctedFloat = targetFloat - (targetFloat - audioFrame) * gain;
+                    this._playAnchorFrame = correctedFloat;
+                    this._playAnchorPerfMs = now;
+                    targetFloat = correctedFloat;
+                  }
                 }
               }
             }
@@ -3392,6 +3413,25 @@ class MotionFlowApp {
     this.showToast(`Cut Point @ F${target}`);
   }
 
+  _syncUiAfterSelectionChange() {
+    this.updateTransportLabels();
+    const updatedInPlace = this.timelineView?.updateSelectionOnly?.(
+      this.project,
+      this.selectedLayerId,
+      this.selectedLayerIds,
+      Boolean(this.multiSelectMode)
+    );
+    if (!updatedInPlace) {
+      this.updateAllUI();
+      return;
+    }
+    const totalGroupCount = Math.max(this.timelineView?.checkedLayerIds?.size || 0, this.selectedLayerIds.size);
+    document.getElementById('btnGroupChecked')?.classList.toggle('d-none', totalGroupCount < 2);
+    this.renderPreview();
+    this.panels.refreshAll();
+    this.renderBottomToolbar();
+  }
+
   selectLayer(layerId, opts = {}) {
     if (this.selectedLayerId === layerId && !opts.force) return;
     if (this._pending3DLayerPose && this._pending3DLayerPose.layerId !== layerId) {
@@ -3409,7 +3449,11 @@ class MotionFlowApp {
       this.renderBottomToolbar();
       return;
     }
-    this.updateAllUI();
+    if (opts.force) {
+      this.updateAllUI();
+      return;
+    }
+    this._syncUiAfterSelectionChange();
   }
 
   toggleMultiSelectLayer(layerId) {
@@ -3426,7 +3470,7 @@ class MotionFlowApp {
       this.selectedLayerIds.add(layerId);
       this.selectedLayerId = layerId;
     }
-    this.updateAllUI();
+    this._syncUiAfterSelectionChange();
   }
 
   setMarqueeSelection(ids) {
@@ -3711,6 +3755,10 @@ class MotionFlowApp {
             layer.name = trimmed.slice(0, 26);
           }
         }
+        if (prop === 'fontFamily' || prop === 'fontFallback') {
+          this.ensureCanvasFontLoaded?.(layer.textProps.fontFamily, layer.textProps.fontWeight, layer.textProps.italic, true);
+          this.renderer?.clearFontRasterCache?.();
+        }
         return;
       }
 
@@ -3730,6 +3778,10 @@ class MotionFlowApp {
         layer.transform[prop] = keyframeVal;
       } else {
         layer.textProps[prop] = nextVal;
+      }
+      if (prop === 'fontWeight' || prop === 'italic') {
+        this.ensureCanvasFontLoaded?.(layer.textProps.fontFamily, layer.textProps.fontWeight, layer.textProps.italic, true);
+        this.renderer?.clearFontRasterCache?.();
       }
       if (prop === 'fontSize' && (layer.keyframes?.fontSize?.length || 0) === 0) {
         layer.textProps.fontSize = nextVal;
@@ -4990,7 +5042,7 @@ class MotionFlowApp {
     const isEnv = layer.type === 'environment';
     const items = isEnv
       ? [
-          { icon: 'bi-sliders2 text-info', label: 'Atur Environment', fn: () => this.openSheet('sheetEnvironment') },
+          { icon: 'bi-sliders2 text-info', label: 'Atur Environment', fn: () => this.openSheet('sheetEnvironment', null, null, 'Atur Environment') },
           { icon: 'bi-scissors text-info', label: 'Split', fn: () => this.splitSelectedAtPlayhead() },
           { icon: 'bi-copy', label: 'Duplicate', fn: () => this.duplicateSelectedLayer() },
           { icon: 'bi-clipboard', label: 'Copy Clip', fn: () => this.copySelectedLayers() },
@@ -5005,15 +5057,15 @@ class MotionFlowApp {
           { icon: 'bi-clipboard', label: 'Copy Clip', fn: () => this.copySelectedLayers() },
           { icon: 'bi-eyedropper text-info', label: 'Copy FX', fn: () => this.copySelectedStyle() },
           ...(this.copiedClipStyle ? [{ icon: 'bi-clipboard-check text-warning', label: 'Paste FX', fn: () => this.pasteStyleToSelected() }] : []),
-          { icon: 'bi-stars text-info', label: 'Effects', fn: () => this.openSheet('sheetEffects') },
+          { icon: 'bi-stars text-info', label: 'Effects', fn: () => this.openSheet('sheetEffects', null, null, 'Effects') },
           ...(this.canUseTransitions() && (layer.type === 'video' || layer.type === 'image')
-            ? [{ icon: 'bi-intersect text-info', label: 'Transition', fn: () => this.openTransitionsSheet({ layerId: layer.id }) }]
+            ? [{ icon: 'bi-intersect text-info', label: 'Transition', fn: () => this.openTransitionsSheet({ layerId: layer.id, title: 'Transition' }) }]
             : []),
           ...(layer.type === 'video'
             ? [{ icon: 'bi-music-note text-warning', label: 'Pisah Audio', fn: () => this.detachAudioFromSelected() }]
             : []),
           ...(layer.type === 'video' || layer.type === 'audio'
-            ? [{ icon: 'bi-speedometer2 text-info', label: 'Speed Curve', fn: () => this.openSheet('sheetClipTools') }]
+            ? [{ icon: 'bi-speedometer2 text-info', label: 'Speed Curve', fn: () => this.openSheet('sheetClipTools', null, null, 'Speed Curve') }]
             : []),
           ...(layer.type === 'video' || layer.type === 'image'
             ? [{ icon: 'bi-aspect-ratio text-info', label: 'Auto Reframe', fn: () => this.autoReframeLayer(layer.id, 'smart') }]
@@ -5463,7 +5515,20 @@ class MotionFlowApp {
     }
   }
 
-  openSheet(sheetId, styleTab = null, subTab = null) {
+  _setSheetTitle(targetEl, titleText) {
+    if (!targetEl || !titleText) return;
+    const titleEl = targetEl.querySelector('.offcanvas-title');
+    if (!titleEl) return;
+    const iconEl = titleEl.querySelector(':scope > i');
+    if (iconEl) {
+      while (iconEl.nextSibling) iconEl.nextSibling.remove();
+      titleEl.appendChild(document.createTextNode(String(titleText)));
+    } else {
+      titleEl.textContent = String(titleText);
+    }
+  }
+
+  openSheet(sheetId, styleTab = null, subTab = null, customTitle = null) {
     let resolvedSheetId = sheetId;
     if (resolvedSheetId === 'sheetStyle') {
       if (styleTab === 'camera') resolvedSheetId = 'sheetCamera';
@@ -5509,6 +5574,38 @@ class MotionFlowApp {
               ? 'sheetModel3D'
               : 'sheetClipTools';
     }
+
+    const DEFAULT_SHEET_TITLES = {
+      sheetProjects: 'Projects',
+      sheetMedia: 'Media',
+      sheetAddLayer: 'Shapes',
+      sheetKeyframes: 'Animation',
+      sheetEaseCurve: 'Ease Curva',
+      sheetTextKeyframe: 'Edit Text',
+      sheetTextTemplates: 'Templates',
+      sheetBubble: 'Bubble',
+      sheetTtsCaps: 'TTS/Caps',
+      sheetClipTools: 'Speed',
+      sheetShapeStyle: 'Style',
+      sheetFilters: 'Filters',
+      sheetEffects: 'Effects',
+      sheetCamera: '3D Cam',
+      sheetEnvironment: 'Environment',
+      sheetLight3D: 'Lampu 3D',
+      sheetModel3D: 'Model 3D',
+      sheetAdjust: 'Adjust',
+      sheetMask: 'Mask/Crop',
+      sheetTracker: 'Track',
+      sheetRatio: 'Canvas',
+      sheetStickers: 'Stickers',
+      sheetAudioTools: 'Audio',
+      sheetTemplates: 'Templates',
+      sheetTransitions: 'Transitions'
+    };
+    const triggerTitle = customTitle || this._pendingTriggerButtonLabel || null;
+    this._pendingTriggerButtonLabel = null;
+    const effectiveTitle = triggerTitle || DEFAULT_SHEET_TITLES[resolvedSheetId] || null;
+
     if (resolvedSheetId === 'sheetAdjust' && (subTab === 'adjust' || subTab === 'chroma')) {
       this.panels.activeAdjustSubTab = subTab;
     }
@@ -5520,6 +5617,9 @@ class MotionFlowApp {
       }
     }
     if (resolvedSheetId === 'sheetAudioTools' && subTab) this.panels.activeAudioHubTab = subTab;
+    if (resolvedSheetId === 'sheetKeyframes') {
+      this.panels.activeKeyframesTitle = effectiveTitle || 'Animation';
+    }
     if (resolvedSheetId === 'sheetClipTools') {
       const sel = this.getSelectedLayer();
       if (subTab) {
@@ -5529,10 +5629,14 @@ class MotionFlowApp {
       } else {
         this.panels.activeClipToolTab = 'all';
       }
+      this.panels.activeClipToolTitle = effectiveTitle || 'Speed';
     }
 
     const targetEl = document.getElementById(resolvedSheetId);
     if (!targetEl) return;
+    if (effectiveTitle) {
+      this._setSheetTitle(targetEl, effectiveTitle);
+    }
 
     const bsOffcanvas = (typeof bootstrap !== 'undefined' ? bootstrap : window.bootstrap)?.Offcanvas;
 
@@ -5639,7 +5743,8 @@ class MotionFlowApp {
       rightId: opts.rightId || null,
       layerId: opts.layerId || this.selectedLayerId || null
     };
-    this.openSheet('sheetTransitions');
+    const triggerTitle = opts.title || this._pendingTriggerButtonLabel || 'Transitions';
+    this.openSheet('sheetTransitions', null, null, triggerTitle);
   }
 
   applyTransitionFromSheet(typeId, durationFrames, target) {
@@ -6663,7 +6768,7 @@ class MotionFlowApp {
           const dmIcon = document.getElementById('drawModalIcon');
           if (dmIcon) dmIcon.className = 'bi bi-scissors me-2 text-warning';
           const dmTitle = document.getElementById('drawModalTitleText');
-          if (dmTitle) dmTitle.textContent = `Custom Brush Cutout — ${layer.name}`;
+          if (dmTitle) dmTitle.textContent = 'Cutout';
           document.getElementById('drawColorsRow')?.classList.add('d-none');
           document.getElementById('drawCutoutHint')?.classList.remove('d-none');
           const btnSaveDraw = document.getElementById('btnSaveDrawText');
@@ -6691,7 +6796,7 @@ class MotionFlowApp {
     const dmIcon = document.getElementById('drawModalIcon');
     if (dmIcon) dmIcon.className = 'bi bi-brush me-2 text-info';
     const dmTitle = document.getElementById('drawModalTitleText');
-    if (dmTitle) dmTitle.textContent = 'Doodle / Brush Overlay';
+    if (dmTitle) dmTitle.textContent = 'Draw';
     document.getElementById('drawColorsRow')?.classList.remove('d-none');
     document.getElementById('drawCutoutHint')?.classList.add('d-none');
     const btnSaveDraw = document.getElementById('btnSaveDrawText');
@@ -6767,7 +6872,18 @@ class MotionFlowApp {
       btn.type = 'button';
       btn.className = `btn mf-nav-btn ${extraCls}`.trim();
       btn.innerHTML = `<i class="bi ${icon}"></i><span>${label}</span>`;
-      btn.onclick = onClick;
+      btn.onclick = (ev) => {
+        this._pendingTriggerButtonLabel = label;
+        try {
+          onClick?.(ev);
+        } finally {
+          queueMicrotask(() => {
+            if (this._pendingTriggerButtonLabel === label) {
+              this._pendingTriggerButtonLabel = null;
+            }
+          });
+        }
+      };
       return btn;
     };
 
@@ -7067,7 +7183,7 @@ class MotionFlowApp {
 
   openStabilizerUI(layerId = null) {
     if (layerId) this.selectedLayerId = layerId;
-    this.openSheet('sheetClipTools');
+    this.openSheet('sheetClipTools', null, null, 'Stabilize');
     setTimeout(() => {
       document.getElementById('videoStabilizerCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }, 120);
@@ -7587,8 +7703,9 @@ class MotionFlowApp {
         this.ensureSceneTrackSelected(src, this.currentFrame);
       }
     }
+    const triggerTitle = opts.title || this._pendingTriggerButtonLabel || 'Track 3D';
     this.syncTrackerOverlay();
-    this.openSheet('sheetTracker');
+    this.openSheet('sheetTracker', null, null, triggerTitle);
 
     // Keyflow UX: selecting a video without existing scene tracks and clicking Tracking launches analysis automatically
     const shouldAutoAnalyze =
@@ -8094,9 +8211,11 @@ class MotionFlowApp {
   async ensureCanvasFontLoaded(family, weight = '400', italic = false, deferRender = false) {
     if (!family || /^(sans-serif|serif|monospace|cursive|system-ui)$/i.test(String(family))) return;
     if (typeof document === 'undefined' || !document.fonts?.load) return;
-    const w = weight || '400';
+    const w = String(weight || '400');
     const st = italic ? 'italic' : 'normal';
-    const descriptor = `${italic ? 'italic ' : ''}${w} 32px "${family}"`;
+    const prefix = italic ? 'italic ' : '';
+    const descriptor = `${prefix}${w} 32px "${family}"`;
+    const fallbackDesc = w !== '400' ? `${prefix}400 32px "${family}"` : null;
     const key = `${family}|${w}|${st}`;
     if (this._loadedFontKeys.has(key)) {
       const stillLoaded = typeof document.fonts.check === 'function' ? document.fonts.check(descriptor) : true;
@@ -8107,7 +8226,9 @@ class MotionFlowApp {
       let timer = null;
       await Promise.race([
         (async () => {
-          await document.fonts.load(descriptor);
+          const loads = [document.fonts.load(descriptor)];
+          if (fallbackDesc) loads.push(document.fonts.load(fallbackDesc));
+          await Promise.allSettled(loads);
           if (document.fonts.ready) await document.fonts.ready;
         })(),
         new Promise((resolve) => { timer = setTimeout(resolve, 2500); })
@@ -8137,10 +8258,17 @@ class MotionFlowApp {
 
   async registerFontFace(fontItem) {
     try {
-      const face = new FontFace(fontItem.name, `url("${fontItem.url}")`);
+      let face;
+      try {
+        face = new FontFace(fontItem.name, `url("${fontItem.url}")`, { weight: '100 900', style: 'normal' });
+      } catch {
+        face = new FontFace(fontItem.name, `url("${fontItem.url}")`);
+      }
       const loaded = await face.load();
       document.fonts.add(loaded);
       this._loadedFontKeys?.add?.(`${fontItem.name}|400|normal`);
+      this._loadedFontKeys?.add?.(`${fontItem.name}|700|normal`);
+      this._loadedFontKeys?.add?.(`${fontItem.name}|800|normal`);
       this._invalidateAfterFontReady(true);
     } catch {}
   }
@@ -8624,6 +8752,7 @@ class MotionFlowApp {
   }
 
   addEnvironmentLayerAndOpen(presetId = 'spheres') {
+    const triggerTitle = this._pendingTriggerButtonLabel || 'Environment';
     const layer = TimelineEngine.createEnvironmentLayer(this.project, presetId, this.currentFrame);
     this._lastNativeSceneJsonSent = '';
     this.renderer?.invalidateNativeBakedChunk?.();
@@ -8637,12 +8766,13 @@ class MotionFlowApp {
     } else {
       this.renderPreview();
     }
-    this.openSheet('sheetEnvironment');
+    this.openSheet('sheetEnvironment', null, null, triggerTitle);
     this.showToast(`Environment 3D (${layer.name}) ditambahkan`);
     return layer;
   }
 
   addLight3DLayerAndOpen(lightType = 'spot') {
+    const triggerTitle = this._pendingTriggerButtonLabel || 'Lampu 3D';
     const layer = TimelineEngine.createLight3DLayer(this.project, lightType, this.currentFrame);
     this._lastNativeSceneJsonSent = '';
     this.renderer?.invalidateNativeBakedChunk?.();
@@ -8656,7 +8786,7 @@ class MotionFlowApp {
     } else {
       this.renderPreview();
     }
-    this.openSheet('sheetLight3D');
+    this.openSheet('sheetLight3D', null, null, triggerTitle);
     this.showToast(`Lampu 3D (${layer.name}) ditambahkan`);
     return layer;
   }
@@ -9022,10 +9152,34 @@ class MotionFlowApp {
       this.renderPreview();
     }
 
-    if (!opts.silent) {
-      const usedMissing = this._getUsedMissingMediaItems();
-      if (usedMissing.length > 0) {
-        this.showToast(`${usedMissing.length} file media pada project tidak ditemukan — ketuk Temukan File`);
+    if (!this._loggedMissingMediaSigMap) this._loggedMissingMediaSigMap = new Map();
+    let loggedAny = false;
+    for (const item of list) {
+      if (!item || !item.id) continue;
+      if (item.mediaMissing) {
+        const sig = `${item.name || item.fileName || item.id}|${item.missingReason || 'missing'}`;
+        if (this._loggedMissingMediaSigMap.get(item.id) !== sig) {
+          this._loggedMissingMediaSigMap.set(item.id, sig);
+          const itemLabel = item.name || item.fileName || item.id;
+          pushMfRuntimeLog(
+            'activity',
+            'warn',
+            `Media "${itemLabel}" tidak ditemukan (dihapus, diganti nama, atau dipindah). Gunakan "Temukan File" di panel Media.`,
+            'Media'
+          );
+          loggedAny = true;
+        }
+      } else if (this._loggedMissingMediaSigMap.has(item.id)) {
+        this._loggedMissingMediaSigMap.delete(item.id);
+        const itemLabel = item.name || item.fileName || item.id;
+        pushMfRuntimeLog('activity', 'info', `Media "${itemLabel}" terhubung kembali.`, 'Media');
+        loggedAny = true;
+      }
+    }
+    if (loggedAny) {
+      const logListEl = document.getElementById('allLogsList');
+      if (logListEl && logListEl.offsetParent !== null) {
+        this.renderAllLogsPane();
       }
     }
   }
@@ -9040,18 +9194,9 @@ class MotionFlowApp {
   _updateMissingMediaBanner() {
     if (typeof document === 'undefined') return;
     const banner = document.getElementById('mfMissingMediaBanner');
-    const lbl = document.getElementById('lblMissingMediaBanner');
-    if (!banner || !lbl) return;
-    const missingUsed = this._getUsedMissingMediaItems();
-    if (missingUsed.length === 0) {
+    if (banner) {
       banner.classList.add('d-none');
-      return;
     }
-    const firstName = missingUsed[0]?.name || 'file';
-    lbl.textContent = missingUsed.length === 1
-      ? `"${firstName}" tidak ditemukan di folder target`
-      : `${missingUsed.length} file media hilang / diubah / dipindah`;
-    banner.classList.remove('d-none');
   }
 
   startRelocateMissingMedia(mediaId = null) {
@@ -11058,6 +11203,8 @@ class MotionFlowApp {
           const layer = this.getSelectedLayer();
           if (layer?.type === 'text' && layer.textProps) {
             this.mutateProject(() => { layer.textProps.fontFamily = fontObj.name; });
+            this.ensureCanvasFontLoaded?.(fontObj.name, layer.textProps.fontWeight, layer.textProps.italic, true);
+            this._invalidateAfterFontReady(true);
           } else {
             this.panels.renderTextKeyframePanel({ force: true });
           }
@@ -11996,7 +12143,7 @@ class MotionFlowApp {
     if (lbl) {
       lbl.textContent = hasCustom
         ? (this.exportLocation.displayName || 'Lokasi Pilihan')
-        : 'Movies/MotionFlow Studio (Default)';
+        : 'Movies/LUKRIS STUDIO (Default)';
       lbl.classList.toggle('text-info', hasCustom);
       lbl.classList.toggle('text-secondary', !hasCustom);
     }
@@ -12517,7 +12664,7 @@ class MotionFlowApp {
     });
     document.getElementById('btnOpenTrackerQuick')?.addEventListener('click', () => {
       hideToolbarToolsDropdown();
-      this.openTrackerUI();
+      this.openTrackerUI(null, { title: 'Track' });
     });
     document.getElementById('btnCancelSceneTrackHud')?.addEventListener('click', () => {
       this.cancelMotionTrack();
@@ -13586,8 +13733,10 @@ class MotionFlowApp {
     };
 
     let cachedSupports4K = false;
-    const openExportDialog = () => {
+    const openExportDialog = (modalTitle = 'Export') => {
       this.pause();
+      const exportTitleEl = document.querySelector('#modalExport .modal-title');
+      if (exportTitleEl) exportTitleEl.textContent = modalTitle;
       const caps = this.exportEngine.getCapabilities();
       cachedSupports4K = Boolean(caps.supports4K);
       const btn4k = document.getElementById('optExport4k');
@@ -13639,11 +13788,11 @@ class MotionFlowApp {
     };
     document.getElementById('btnOpenExport').onclick = () => {
       hideToolbarToolsDropdown();
-      openExportDialog();
+      openExportDialog('Export');
     };
     document.getElementById('btnQuickExportSpec')?.addEventListener('click', () => {
       hideToolbarToolsDropdown();
-      openExportDialog();
+      openExportDialog('Spec Output');
     });
 
     document.getElementById('btnPickExportLocation')?.addEventListener('click', async () => {
@@ -13674,7 +13823,7 @@ class MotionFlowApp {
       window.AndroidBridge?.clearExportLocation?.();
       this.exportLocation = { uri: '', displayName: '', webHandle: null };
       this.updateExportLocationUI();
-      this.showToast('Lokasi export dikembalikan ke Movies/MotionFlow Studio');
+      this.showToast('Lokasi export dikembalikan ke Movies/LUKRIS STUDIO');
     });
 
     document.getElementById('rngExportRes')?.addEventListener('input', (e) => syncResStep(e.target.value, cachedSupports4K));
@@ -13717,7 +13866,7 @@ class MotionFlowApp {
       const quality = document.getElementById('selExportQuality').value;
       const includeAudio = document.getElementById('chkExportAudio').checked;
       const trimTrailingEmpty = document.getElementById('chkExportTrimTail')?.checked !== false;
-      const fileName = document.getElementById('inpExportFileName').value.trim() || 'MotionFlow_Export.mp4';
+      const fileName = document.getElementById('inpExportFileName').value.trim() || 'LUKRIS_STUDIO_Export.mp4';
 
       const effFrames = this.exportEngine.getEffectiveDurationFrames(this.project, trimTrailingEmpty);
       if (effFrames <= 0) {
@@ -13793,7 +13942,7 @@ class MotionFlowApp {
         document.getElementById('lblExportResultInfo').textContent = result.isCustomLocation
           ? `${result.fileName} disimpan ke lokasi pilihan (${sizeKb} KB)`
           : result.contentUri
-            ? `${result.fileName} saved to Movies/MotionFlow Studio (${sizeKb} KB)`
+            ? `${result.fileName} saved to Movies/LUKRIS STUDIO (${sizeKb} KB)`
             : `${result.fileName} saved internally (${sizeKb} KB — tap Play, Share, or Save As)`;
 
         document.getElementById('btnOpenExported').onclick = () => {

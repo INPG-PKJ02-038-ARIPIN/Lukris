@@ -768,6 +768,14 @@ class ExampleUnitTest {
     assertEquals(2L, NativePlaybackHelpers.computeVideoFallbackBucket(900L, isPlaying = true))
     assertEquals(8L, NativePlaybackHelpers.computeVideoFallbackBucket(960L, isPlaying = false))
   }
+
+  @Test
+  fun nativePlaybackHelpers_pausedTextureEditsDecodeSynchronously() {
+    assertFalse(NativePlaybackHelpers.shouldDecodeUploadedTextureAsync(isPlaying = false, payloadLength = 12_000))
+    assertFalse(NativePlaybackHelpers.shouldDecodeUploadedTextureAsync(isPlaying = false, payloadLength = 180_000))
+    assertTrue(NativePlaybackHelpers.shouldDecodeUploadedTextureAsync(isPlaying = false, payloadLength = 600_000))
+    assertTrue(NativePlaybackHelpers.shouldDecodeUploadedTextureAsync(isPlaying = true, payloadLength = 12_000))
+  }
 }
 
 

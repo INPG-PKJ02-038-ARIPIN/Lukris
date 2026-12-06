@@ -1609,6 +1609,7 @@ class MediaStorageHelper(private val context: Context) {
         var mediaBytes = 0L
         var proxyCount = 0
         var proxyBytes = 0L
+        val localIds = HashSet<String>()
         mediaDir.listFiles()?.forEach { f ->
             if (f.isFile) {
                 val name = f.name
@@ -1619,11 +1620,13 @@ class MediaStorageHelper(private val context: Context) {
                     }
                     !name.startsWith("thumb_") && !name.endsWith(".tmp") -> {
                         mediaCount++
+                        localIds.add(name.substringBeforeLast('.'))
                     }
                 }
                 mediaBytes += f.length()
             }
         }
+        val externalOnlyCount = entriesById.keys.count { !localIds.contains(it) }
         var exportCount = 0
         var exportBytes = 0L
         exportsDir.listFiles()?.forEach { f ->
@@ -1634,7 +1637,7 @@ class MediaStorageHelper(private val context: Context) {
         }
         val appCacheBytes = dirSize(context.cacheDir) + dirSize(context.codeCacheDir)
         return JSONObject().apply {
-            put("mediaCount", mediaCount + entriesById.size)
+            put("mediaCount", mediaCount + externalOnlyCount)
             put("mediaBytes", mediaBytes)
             put("proxyCount", proxyCount)
             put("proxyBytes", proxyBytes)
@@ -1926,7 +1929,7 @@ class MediaStorageHelper(private val context: Context) {
                     }
                 }
             }
-            val bounded = BoundedInputStream(fis, length, pfd)
+            val bounded = BufferedInputStream(BoundedInputStream(fis, length, pfd), 64 * 1024)
             val headers = mapOf(
                 "Accept-Ranges" to "bytes",
                 "Content-Range" to "bytes $start-$end/$totalSize",
@@ -1937,7 +1940,7 @@ class MediaStorageHelper(private val context: Context) {
             return WebResourceResponse(mime, null, 206, "Partial Content", headers, bounded)
         }
 
-        val fis = BufferedInputStream(PfdClosingInputStream(pfd), 32 * 1024)
+        val fis = BufferedInputStream(PfdClosingInputStream(pfd), 64 * 1024)
         val headers = LinkedHashMap<String, String>().apply {
             put("Accept-Ranges", "bytes")
             if (totalSize > 0L) put("Content-Length", totalSize.toString())
@@ -2002,7 +2005,7 @@ class MediaStorageHelper(private val context: Context) {
                     }
                 }
             }
-            val bounded = BoundedInputStream(fis, length)
+            val bounded = BufferedInputStream(BoundedInputStream(fis, length), 64 * 1024)
             val headers = mapOf(
                 "Accept-Ranges" to "bytes",
                 "Content-Range" to "bytes $start-$end/$totalSize",
@@ -2019,7 +2022,7 @@ class MediaStorageHelper(private val context: Context) {
             "Cache-Control" to cacheControl,
             "Access-Control-Allow-Origin" to "*"
         )
-        return WebResourceResponse(mime, null, 200, "OK", headers, BufferedInputStream(FileInputStream(file), 32 * 1024))
+        return WebResourceResponse(mime, null, 200, "OK", headers, BufferedInputStream(FileInputStream(file), 64 * 1024))
     }
 
     private fun notFoundResponse(): WebResourceResponse {

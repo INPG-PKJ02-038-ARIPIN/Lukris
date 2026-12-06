@@ -2207,6 +2207,13 @@ html.mf-theme-light .mf-track-lane.same-row-drop-target {
   animation: none !important;
 }
 
+.mf-anim-tile-grid .mf-preview-tile.is-previewing .mf-anim-clip-chip,
+.mf-anim-tile-grid .mf-preview-tile.is-previewing .mf-anim-text-chip,
+.mf-anim-tile-grid .mf-preview-tile.is-previewing [class*="mf-anim-"] {
+  animation-iteration-count: 1 !important;
+  animation-fill-mode: both !important;
+}
+
 .mf-preview-tile:not(.is-previewing) .mf-tr-clip-b {
   clip-path: inset(0 0 0 50%);
 }

@@ -1766,7 +1766,10 @@ class NativeGpuPreviewView(
                 }
             }
         }
-        val shouldDecodeAsync = (currentScene?.isPlaying == true) || hasExistingTex || dataUrlOrBase64.length > 65536
+        val shouldDecodeAsync = NativePlaybackHelpers.shouldDecodeUploadedTextureAsync(
+            currentScene?.isPlaying == true,
+            dataUrlOrBase64.length
+        )
         if (shouldDecodeAsync) {
             imageDecodeQueue.submit(
                 key = "tex:$texKey",
@@ -3365,7 +3368,7 @@ class NativeGpuPreviewView(
                         existing.oesSlot.lastUsedSeq = seq
                     } else {
                         if (existing != null) {
-                            videoSlots.remove(p.mediaId)?.release()
+                            videoSlots.remove(p.mediaId)?.releaseAsync()
                         }
                         if (videoSlots.size < maxActiveVideoDecoders) {
                             val freeOes = acquireOesSlot(p.mediaId, seq, neededKeys) ?: continue
@@ -3419,7 +3422,7 @@ class NativeGpuPreviewView(
             }
         } else {
             if (existing != null) {
-                videoSlots.remove(slotKey)?.release()
+                videoSlots.remove(slotKey)?.releaseAsync()
             }
             val freeOes = acquireOesSlot(slotKey, seq, protectedKeys) ?: return
             val slot = VideoDecoderSlot(
@@ -3490,7 +3493,7 @@ class NativeGpuPreviewView(
         if (oldestEvictable != null) {
             val oldKey = oldestEvictable.boundMediaId
             if (oldKey != null) {
-                videoSlots.remove(oldKey)?.release()
+                videoSlots.remove(oldKey)?.releaseAsync()
             }
             val cleanFree = oesPool.firstOrNull {
                 NativePlaybackHelpers.canClaimOesSlot(it.boundMediaId, it.inUseByDecoder, it.ownerSlot != null)
@@ -5133,6 +5136,13 @@ class NativeGpuPreviewView(
     }
 
     private fun checkAndRecordGlDrawError(shaderMode: String, layerId: String, texId: Int, texTarget: Int) {
+        // Polling glGetError() on every frame forces a synchronous GPU pipeline flush.
+        // Always check during startup, on shader/texture state transitions, or every 60th draw.
+        val transition = shaderMode != compositorLastShaderMode || texId != compositorLastTexId
+        if (!transition && videoDrawCallCount > 12L && (videoDrawCallCount % 60L) != 0L && lastGlDrawError.isEmpty()) {
+            lastRenderPassOk = true
+            return
+        }
         val err = GLES20.glGetError()
         val targetName = if (texTarget == GLES11Ext.GL_TEXTURE_EXTERNAL_OES) "OES" else "TEX2D"
         if (err != GLES20.GL_NO_ERROR) {

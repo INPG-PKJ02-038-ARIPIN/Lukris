@@ -10,6 +10,7 @@ import android.provider.MediaStore
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Mengelola folder otomatis `Internal/Documents/Lukris`:
@@ -22,6 +23,7 @@ class ProjectFolderSyncHelper(
     @Suppress("UNUSED_PARAMETER") private val storageHelper: MediaStorageHelper
 ) {
     private val syncLock = Any()
+    private val cachedExternalUrisByProjId = ConcurrentHashMap<String, Pair<String, Uri>>()
 
     companion object {
         const val FOLDER_NAME = "Lukris"
@@ -113,7 +115,7 @@ class ProjectFolderSyncHelper(
         ensureLukrisFolderExists()
         val safeTitle = sanitizeFileSegment(projObj.optString("name", "Untitled_Project"))
         val targetFileName = "${safeTitle}__${projId}${PROJ_EXT}"
-        val cleanPayloadText = projObj.toString(2)
+        val cleanPayloadText = projObj.toString()
 
         synchronized(syncLock) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -128,6 +130,7 @@ class ProjectFolderSyncHelper(
     fun deleteExternalProject(projectId: String) {
         val cleanId = projectId.trim()
         if (cleanId.isEmpty()) return
+        cachedExternalUrisByProjId.remove(cleanId)
         synchronized(syncLock) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
@@ -197,6 +200,23 @@ class ProjectFolderSyncHelper(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         return try {
             val resolver = context.contentResolver
+            val cached = cachedExternalUrisByProjId[projId]
+            if (cached != null && cached.first == targetFileName) {
+                val directOk = try {
+                    resolver.openOutputStream(cached.second, "wt")?.use { out ->
+                        out.write(jsonText.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                        true
+                    } ?: false
+                } catch (_: Exception) {
+                    false
+                }
+                if (directOk) {
+                    return true
+                }
+                cachedExternalUrisByProjId.remove(projId)
+            }
+
             val collection = MediaStore.Files.getContentUri("external")
             val oldMatches = queryMediaStoreDocumentsLukris()
                 .filter { isProjectFileForId(it.second, projId) }
@@ -226,6 +246,7 @@ class ProjectFolderSyncHelper(
                     values.clear()
                     values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                     resolver.update(targetUri, values, null, null)
+                    cachedExternalUrisByProjId[projId] = targetFileName to targetUri
                     true
                 } else {
                     false
@@ -235,9 +256,11 @@ class ProjectFolderSyncHelper(
                     out.write(jsonText.toByteArray(Charsets.UTF_8))
                     out.flush()
                 }
+                cachedExternalUrisByProjId[projId] = targetFileName to targetUri
                 true
             }
         } catch (e: Exception) {
+            cachedExternalUrisByProjId.remove(projId)
             NativeRuntimeLogStore.log("storage", "warn", "Simpan project Documents/Lukris gagal: ${e.message}", "ProjectFolderSync")
             false
         }
@@ -286,12 +309,12 @@ class ProjectFolderSyncHelper(
         val rows = queryMediaStoreDocumentsLukris().filter { isProjectJsonFileName(it.second) }
         if (rows.isEmpty()) return false
         var foundAny = false
-        for ((uri, _, size) in rows) {
+        for ((uri, name, size) in rows) {
             if (size > MAX_JSON_BYTES) continue
             val text = try {
                 context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
             } catch (_: Exception) { null } ?: continue
-            if (ingestProjectJsonText(text, seenIds, externalIdsArr, projectsArr, restoredMediaMap)) {
+            if (ingestProjectJsonText(text, seenIds, externalIdsArr, projectsArr, restoredMediaMap, uri, name)) {
                 foundAny = true
             }
         }
@@ -303,12 +326,17 @@ class ProjectFolderSyncHelper(
         seenIds: MutableSet<String>,
         externalIdsArr: JSONArray,
         projectsArr: JSONArray,
-        restoredMediaMap: MutableMap<String, JSONObject>
+        restoredMediaMap: MutableMap<String, JSONObject>,
+        sourceUri: Uri? = null,
+        sourceFileName: String? = null
     ): Boolean {
         val projObj = try { JSONObject(text) } catch (_: Exception) { return false }
         val projId = projObj.optString("id", "").trim()
         val layers = projObj.optJSONArray("layers") ?: return false
         if (projId.isEmpty() || seenIds.contains(projId)) return false
+        if (sourceUri != null && !sourceFileName.isNullOrEmpty()) {
+            cachedExternalUrisByProjId[projId] = sourceFileName to sourceUri
+        }
         seenIds.add(projId)
         externalIdsArr.put(projId)
         extractMediaRefsWithoutCopying(projObj, layers, restoredMediaMap)

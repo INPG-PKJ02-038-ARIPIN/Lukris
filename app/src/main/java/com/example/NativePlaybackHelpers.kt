@@ -510,6 +510,15 @@ object NativePlaybackHelpers {
         return if (isPlaying) safeMs / 450L else safeMs / 120L
     }
 
+    /**
+     * Decodes uploaded vector/overlay textures asynchronously only during active playback or
+     * unusually large (>512 KB) payloads. Paused interactive edits (e.g. Font Size slider scrub)
+     * decode synchronously inline so the Native GPU texture stays locked in step with the box.
+     */
+    fun shouldDecodeUploadedTextureAsync(isPlaying: Boolean, payloadLength: Int): Boolean {
+        return isPlaying || payloadLength > 524_288
+    }
+
     const val BAKED_STRIDE = 26
     const val PARTICLE_STRIDE = 26
 

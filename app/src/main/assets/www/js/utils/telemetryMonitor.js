@@ -443,7 +443,7 @@ export function buildDiagnosticReportText(m, appState = {}, history = [], merged
   const driftNum = toFiniteNumOrNull(m?.audio?.driftMs);
   const lines = [];
   lines.push('============================================================');
-  lines.push('LUKRIS STUDIO (MOTIONFLOW) - DIAGNOSTIC REPORT (P0)');
+  lines.push('LUKRIS STUDIO - DIAGNOSTIC REPORT (P0)');
   lines.push(`Generated At   : ${new Date().toISOString()}`);
   lines.push(`Device         : ${m?.deviceModel || 'Unknown'}`);
   lines.push(`Engine Mode    : Native GPU GLES (MediaCodec + OpenGL ES)`);

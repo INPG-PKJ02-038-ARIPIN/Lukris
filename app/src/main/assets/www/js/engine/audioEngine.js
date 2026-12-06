@@ -639,9 +639,10 @@ export class AudioEngine {
           this.activeSources.length === 0 &&
           this.activeStreams.length === 0 &&
           this.ctx &&
-          this.ctx.state === 'running'
+          this.ctx.state === 'running' &&
+          typeof this.ctx.suspend === 'function'
         ) {
-          this.ctx.suspend().catch(() => {});
+          Promise.resolve(this.ctx.suspend()).catch(() => {});
         }
       }, 1800);
     }
@@ -910,17 +911,71 @@ export class AudioEngine {
     }
     if (candidates.length === 0) return;
 
-    const decodedList = await Promise.all(candidates.map((c) => this.loadBuffer(c.mediaItem)));
+    const bridge = typeof window !== 'undefined' ? window.AndroidBridge : null;
+    const hasNativePreviewAudio = typeof bridge?.startNativeAudioPreview === 'function';
+    const isAndroidNative = Boolean(bridge?.extractAudioWaveformNative);
+    const immediateNativeEntries = [];
+    const immediateNativeLayerIds = new Set();
+    const decodeCandidates = [];
+
+    for (const c of candidates) {
+      const { layer, mediaItem } = c;
+      const shouldStreamNativeImmediate = Boolean(
+        hasNativePreviewAudio &&
+        isAndroidNative &&
+        !layer.reversed &&
+        mediaItem.hasAudio !== false &&
+        (mediaItem.fileName || mediaItem.id) &&
+        !this.buffers.has(mediaItem.id) &&
+        (mediaItem.type === 'video' || (Number(mediaItem.sizeBytes) || 0) > 24 * 1024 * 1024)
+      );
+      if (shouldStreamNativeImmediate) {
+        const params = this._computeStreamClipParams(project, layer, currentFrame, mediaItem);
+        if (params.remainingTimelineSec > 0.02) {
+          immediateNativeLayerIds.add(layer.id);
+          immediateNativeEntries.push({
+            layerId: layer.id,
+            mediaId: mediaItem.id || layer.mediaId || '',
+            fileName: mediaItem.fileName || '',
+            targetSrcSec: params.targetSrcSec,
+            speed: params.rate,
+            volume: params.volume,
+            active: currentFrame >= (Number(layer.startFrame) || 0) && currentFrame < (Number(layer.endFrame) || 0),
+            mediaItem
+          });
+        }
+      } else {
+        decodeCandidates.push(c);
+      }
+    }
+
+    if (immediateNativeEntries.length > 0 && token === this._playToken) {
+      this.nativeTracks = immediateNativeEntries;
+      this._clockCache = null;
+      this._clockCacheAtMs = 0;
+      try {
+        bridge.startNativeAudioPreview(JSON.stringify({
+          fps,
+          currentFrame,
+          tracks: immediateNativeEntries.map(({ mediaItem: _m, ...rest }) => rest)
+        }));
+      } catch (err) {
+        this._lastAudioError = err?.message || 'Native audio preview start failed';
+        try { window?.__mfPushRuntimeLog?.('audio', 'error', this._lastAudioError, 'AudioEngine'); } catch {}
+      }
+    }
+
+    if (decodeCandidates.length === 0) return;
+
+    const decodedList = await Promise.all(decodeCandidates.map((c) => this.loadBuffer(c.mediaItem)));
     if (token !== this._playToken) return;
 
     // Capture AudioContext clock once after async decoding so multi-track audio stays sample-locked
     const now = ctx.currentTime;
-    const bridge = typeof window !== 'undefined' ? window.AndroidBridge : null;
-    const hasNativePreviewAudio = typeof bridge?.startNativeAudioPreview === 'function';
-    const nativeTrackEntries = [];
+    const nativeTrackEntries = [...immediateNativeEntries];
 
-    for (let i = 0; i < candidates.length; i++) {
-      const { layer, mediaItem } = candidates[i];
+    for (let i = 0; i < decodeCandidates.length; i++) {
+      const { layer, mediaItem } = decodeCandidates[i];
       const origBuf = decodedList[i];
       if (!origBuf) {
         if (layer.reversed || mediaItem.hasAudio === false) continue;
@@ -1077,8 +1132,10 @@ export class AudioEngine {
       });
     }
 
-    if (nativeTrackEntries.length > 0 && hasNativePreviewAudio && token === this._playToken) {
+    if (nativeTrackEntries.length > immediateNativeEntries.length && hasNativePreviewAudio && token === this._playToken) {
       this.nativeTracks = nativeTrackEntries;
+      this._clockCache = null;
+      this._clockCacheAtMs = 0;
       try {
         bridge.startNativeAudioPreview(JSON.stringify({
           fps,
@@ -1201,7 +1258,7 @@ export class AudioEngine {
     // 1. Native Android AudioTrack clock (highest priority for 100MB MP4s/audio)
     if (this.nativeTracks.length > 0 && typeof window !== 'undefined' && window.AndroidBridge?.getNativeAudioClockJson) {
       const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      if (!this._clockCache || nowMs - this._clockCacheAtMs >= 28) {
+      if (!this._clockCache || nowMs - this._clockCacheAtMs >= 14) {
         try {
           this._clockCache = JSON.parse(window.AndroidBridge.getNativeAudioClockJson() || '{}');
           this._clockCacheAtMs = nowMs;

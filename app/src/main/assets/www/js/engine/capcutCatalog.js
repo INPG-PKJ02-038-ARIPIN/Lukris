@@ -1973,7 +1973,7 @@ export const TEXT_TEMPLATES = [
     isPro: false,
     defaultTransform: { xRatio: -0.18, yRatio: 0.32 },
     textProps: {
-      text: '@motionflow.studio',
+      text: '@lukris.studio',
       fontFamily: 'Poppins',
       fontFallback: 'system-ui, sans-serif',
       fontSize: 40,
@@ -3041,7 +3041,7 @@ export const TEXT_TEMPLATES = [
     sample: 'CREDITS',
     isPro: false,
     textProps: {
-      text: 'DIRECTED BY\nARIFIN STUDIO\n\nCOLOR & VFX\nMOTIONFLOW TEAM',
+      text: 'DIRECTED BY\nARIFIN STUDIO\n\nCOLOR & VFX\nLUKRIS STUDIO TEAM',
       fontFamily: 'Cormorant Garamond',
       fontFallback: 'Georgia, serif',
       fontSize: 42,

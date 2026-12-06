@@ -424,8 +424,12 @@ class NativeAudioPreviewPlayer(
 
         private fun runLoop() {
             try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            } catch (_: Throwable) {}
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            } catch (_: Throwable) {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                } catch (_: Throwable) {}
+            }
 
             var mediaHandle: MediaStorageHelper.ResolvedMediaHandle? = null
             val extractor = MediaExtractor()

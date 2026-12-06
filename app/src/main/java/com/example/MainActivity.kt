@@ -417,7 +417,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         } catch (_: Exception) {}
-        return result.ifBlank { uri.lastPathSegment?.substringAfterLast('/') ?: "MotionFlow_Export.mp4" }
+        return result.ifBlank { uri.lastPathSegment?.substringAfterLast('/') ?: "LUKRIS_STUDIO_Export.mp4" }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -1418,7 +1418,7 @@ class MainActivity : ComponentActivity() {
                 val safeName = if (suggestedName.endsWith(".mp4", ignoreCase = true)) {
                     suggestedName
                 } else {
-                    "${suggestedName.ifBlank { "MotionFlow_Export" }}.mp4"
+                    "${suggestedName.ifBlank { "LUKRIS_STUDIO_Export" }}.mp4"
                 }
                 pickExportLocationLauncher.launch(safeName)
             }
@@ -1443,7 +1443,7 @@ class MainActivity : ComponentActivity() {
                 val safeName = if (suggestedName.endsWith(".mp4", ignoreCase = true)) {
                     suggestedName
                 } else {
-                    "${suggestedName.ifBlank { "MotionFlow_Export" }}.mp4"
+                    "${suggestedName.ifBlank { "LUKRIS_STUDIO_Export" }}.mp4"
                 }
                 saveExportedAsLauncher.launch(safeName)
             }
@@ -1469,7 +1469,7 @@ class MainActivity : ComponentActivity() {
                     bitrateMbps = cfg.optInt("bitrateMbps", 8),
                     totalFrames = cfg.optInt("totalFrames", 150),
                     includeAudio = cfg.optBoolean("includeAudio", false),
-                    fileName = cfg.optString("fileName", "MotionFlow_Export.mp4"),
+                    fileName = cfg.optString("fileName", "LUKRIS_STUDIO_Export.mp4"),
                     customUri = targetUri
                 )
                 JSONObject().put("ok", true).toString()
@@ -1582,7 +1582,7 @@ class MainActivity : ComponentActivity() {
                     bitrateMbps = cfg.optInt("bitrateMbps", 8),
                     totalFrames = cfg.optInt("totalFrames", 150),
                     includeAudio = cfg.optBoolean("includeAudio", false),
-                    fileName = cfg.optString("fileName", "MotionFlow_Export.mp4"),
+                    fileName = cfg.optString("fileName", "LUKRIS_STUDIO_Export.mp4"),
                     customUri = targetUri
                 )
                 JSONObject().put("ok", true).toString()

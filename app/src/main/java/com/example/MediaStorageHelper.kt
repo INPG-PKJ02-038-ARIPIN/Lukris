@@ -60,7 +60,11 @@ class MediaStorageHelper(private val context: Context) {
         val sizeBytes: Long,
         val lastModified: Long,
         val fileFingerprint: String,
-        val mimeType: String
+        val mimeType: String,
+        val proxyFileName: String = "",
+        val width: Int = 0,
+        val height: Int = 0,
+        val durationMs: Long = 0L
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("mediaId", mediaId)
@@ -73,6 +77,10 @@ class MediaStorageHelper(private val context: Context) {
             put("lastModified", lastModified)
             put("fileFingerprint", fileFingerprint)
             put("mimeType", mimeType)
+            if (proxyFileName.isNotEmpty()) put("proxyFileName", proxyFileName)
+            if (width > 0) put("width", width)
+            if (height > 0) put("height", height)
+            if (durationMs > 0L) put("durationMs", durationMs)
         }
 
         companion object {
@@ -93,7 +101,11 @@ class MediaStorageHelper(private val context: Context) {
                     sizeBytes = obj.optLong("sizeBytes", 0L),
                     lastModified = obj.optLong("lastModified", 0L),
                     fileFingerprint = obj.optString("fileFingerprint", ""),
-                    mimeType = obj.optString("mimeType", "")
+                    mimeType = obj.optString("mimeType", ""),
+                    proxyFileName = obj.optString("proxyFileName", "").trim(),
+                    width = obj.optInt("width", 0),
+                    height = obj.optInt("height", 0),
+                    durationMs = obj.optLong("durationMs", 0L)
                 )
             }
         }
@@ -224,9 +236,27 @@ class MediaStorageHelper(private val context: Context) {
 
         fun registerSourceEntry(entry: SourceEntry) {
             synchronized(registryLock) {
-                if (entry.mediaId.isNotEmpty()) entriesById[entry.mediaId] = entry
-                if (entry.fileName.isNotEmpty()) entriesByFileName[File(entry.fileName).name] = entry
+                val prev = entriesById[entry.mediaId] ?: entriesByFileName[File(entry.fileName).name]
+                val finalEntry = if (entry.proxyFileName.isBlank() && prev?.proxyFileName?.isNotBlank() == true) {
+                    entry.copy(proxyFileName = prev.proxyFileName)
+                } else entry
+                if (finalEntry.mediaId.isNotEmpty()) entriesById[finalEntry.mediaId] = finalEntry
+                if (finalEntry.fileName.isNotEmpty()) entriesByFileName[File(finalEntry.fileName).name] = finalEntry
                 persistRegistryLocked()
+            }
+        }
+
+        fun updateProxyFileForMedia(mediaId: String, proxyFileName: String) {
+            val cleanProxy = File(proxyFileName.trim()).name
+            if (mediaId.isBlank() || cleanProxy.isBlank()) return
+            synchronized(registryLock) {
+                val existing = entriesById[mediaId.trim()] ?: entriesByFileName.values.firstOrNull { it.mediaId == mediaId.trim() }
+                if (existing != null) {
+                    val updated = existing.copy(proxyFileName = cleanProxy)
+                    if (updated.mediaId.isNotEmpty()) entriesById[updated.mediaId] = updated
+                    if (updated.fileName.isNotEmpty()) entriesByFileName[File(updated.fileName).name] = updated
+                    persistRegistryLocked()
+                }
             }
         }
 
@@ -255,6 +285,8 @@ class MediaStorageHelper(private val context: Context) {
                     val sPath = obj.optString("sourcePath", "").trim()
                     if (sUri.isEmpty() && sPath.isEmpty()) continue
                     if (id.isEmpty() && fn.isEmpty()) continue
+                    val prev = entriesById[id] ?: entriesByFileName[File(fn).name]
+                    val incomingProxy = obj.optString("proxyFileName", "").trim().ifBlank { prev?.proxyFileName ?: "" }
                     val entry = SourceEntry(
                         mediaId = id,
                         fileName = fn,
@@ -265,7 +297,11 @@ class MediaStorageHelper(private val context: Context) {
                         sizeBytes = obj.optLong("sizeBytes", 0L),
                         lastModified = obj.optLong("lastModified", 0L),
                         fileFingerprint = obj.optString("fileFingerprint", ""),
-                        mimeType = obj.optString("mimeType", "")
+                        mimeType = obj.optString("mimeType", ""),
+                        proxyFileName = incomingProxy,
+                        width = obj.optInt("width", prev?.width ?: 0),
+                        height = obj.optInt("height", prev?.height ?: 0),
+                        durationMs = obj.optLong("durationMs", prev?.durationMs ?: 0L)
                     )
                     if (entry.mediaId.isNotEmpty()) entriesById[entry.mediaId] = entry
                     if (entry.fileName.isNotEmpty()) entriesByFileName[File(entry.fileName).name] = entry
@@ -362,6 +398,25 @@ class MediaStorageHelper(private val context: Context) {
             return false to "missing"
         }
 
+        private fun resolveProxyFileForMedia(
+            mediaDir: File,
+            mediaId: String,
+            entry: SourceEntry?
+        ): File? {
+            val candNames = LinkedHashSet<String>(3)
+            if (mediaId.isNotBlank()) candNames.add(VideoProxyWorker.proxyFileNameForId(mediaId))
+            if (entry != null) {
+                if (entry.proxyFileName.isNotBlank()) candNames.add(File(entry.proxyFileName).name)
+                if (entry.mediaId.isNotBlank()) candNames.add(VideoProxyWorker.proxyFileNameForId(entry.mediaId))
+            }
+            for (pName in candNames) {
+                if (pName.isBlank()) continue
+                val f = File(mediaDir, pName)
+                if (f.exists() && f.isFile && f.length() > 1024L) return f
+            }
+            return null
+        }
+
         /**
          * Fast, zero-IPC lookup returning the same stable source key as [openResolvedMedia]
          * without querying ContentResolver or opening a ParcelFileDescriptor on the GL thread.
@@ -373,13 +428,10 @@ class MediaStorageHelper(private val context: Context) {
             allowProxyFallback: Boolean = true,
             preferProxy: Boolean = false
         ): String? {
-            if (preferProxy && mediaId.isNotBlank()) {
-                val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(mediaId))
-                if (proxy.exists() && proxy.isFile && proxy.length() > 1024L) {
-                    return proxy.name
-                }
-            }
             val entry = findSourceEntry(mediaId, fileName)
+            if (preferProxy) {
+                resolveProxyFileForMedia(mediaDir, mediaId, entry)?.let { return it.name }
+            }
             if (entry != null) {
                 if (entry.sourceUri.isNotBlank()) {
                     return "${entry.mediaId}_${entry.sourceUri.hashCode()}"
@@ -397,12 +449,8 @@ class MediaStorageHelper(private val context: Context) {
                         return "${entry.mediaId}_local_${localCopy.name}"
                     }
                 }
-                if (allowProxyFallback && (entry.mediaId.isNotBlank() || mediaId.isNotBlank())) {
-                    val pid = entry.mediaId.ifBlank { mediaId }
-                    val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(pid))
-                    if (proxy.exists() && proxy.isFile && proxy.length() > 0L) {
-                        return proxy.name
-                    }
+                if (allowProxyFallback) {
+                    resolveProxyFileForMedia(mediaDir, mediaId, entry)?.let { return it.name }
                 }
             }
             if (fileName.isNotBlank()) {
@@ -411,11 +459,8 @@ class MediaStorageHelper(private val context: Context) {
                     return direct.name
                 }
             }
-            if (allowProxyFallback && mediaId.isNotBlank()) {
-                val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(mediaId))
-                if (proxy.exists() && proxy.isFile && proxy.length() > 0L) {
-                    return proxy.name
-                }
+            if (allowProxyFallback) {
+                resolveProxyFileForMedia(mediaDir, mediaId, entry)?.let { return it.name }
             }
             return null
         }
@@ -427,9 +472,9 @@ class MediaStorageHelper(private val context: Context) {
             allowProxyFallback: Boolean = false,
             preferProxy: Boolean = false
         ): ResolvedMediaHandle? {
-            if (preferProxy && mediaId.isNotBlank()) {
-                val proxy = File(mediaDir, VideoProxyWorker.proxyFileNameForId(mediaId))
-                if (proxy.exists() && proxy.isFile && proxy.length() > 1024L) {
+            val entry = findSourceEntry(mediaId, fileName)
+            if (preferProxy) {
+                resolveProxyFileForMedia(mediaDir, mediaId, entry)?.let { proxy ->
                     return ResolvedMediaHandle(
                         key = proxy.name,
                         file = proxy,
@@ -440,7 +485,6 @@ class MediaStorageHelper(private val context: Context) {
                 }
             }
             val ctx = appContext
-            val entry = findSourceEntry(mediaId, fileName)
             if (entry != null) {
                 if (ctx != null) {
                     // Verify name/path wasn't renamed or removed before opening
@@ -1095,7 +1139,10 @@ class MediaStorageHelper(private val context: Context) {
                     sizeBytes = fileSize,
                     lastModified = meta.lastModified,
                     fileFingerprint = fingerprint,
-                    mimeType = rawMime
+                    mimeType = rawMime,
+                    width = width,
+                    height = height,
+                    durationMs = durationMs
                 )
             )
         }
@@ -1551,19 +1598,97 @@ class MediaStorageHelper(private val context: Context) {
         return inSampleSize
     }
 
+    fun findExactReusableProxy(
+        excludeMediaId: String = "",
+        name: String = "",
+        sourceUri: String = "",
+        sourcePath: String = "",
+        displayPath: String = "",
+        sizeBytes: Long = 0L,
+        lastModified: Long = 0L,
+        fileFingerprint: String = "",
+        width: Int = 0,
+        height: Int = 0,
+        durationMs: Long = 0L
+    ): String? {
+        if (sizeBytes <= 0L) return null
+        val normName = name.trim().lowercase()
+        val normUri = sourceUri.trim()
+        val normPath = sourcePath.trim().replace('\\', '/').trimEnd('/').lowercase()
+        val normDisplay = displayPath.trim().replace('\\', '/').trimEnd('/').lowercase()
+        val normFp = fileFingerprint.trim().lowercase()
+
+        val snapshot = synchronized(registryLock) {
+            val all = LinkedHashMap<String, SourceEntry>()
+            for (e in entriesById.values) all[e.mediaId.ifBlank { e.fileName }] = e
+            for (e in entriesByFileName.values) all.putIfAbsent(e.mediaId.ifBlank { e.fileName }, e)
+            all.values.toList()
+        }
+
+        for (entry in snapshot) {
+            if (excludeMediaId.isNotBlank() && entry.mediaId == excludeMediaId) continue
+            if (entry.sizeBytes <= 0L || entry.sizeBytes != sizeBytes) continue
+            if (normName.isNotEmpty() && entry.name.isNotBlank() && entry.name.trim().lowercase() != normName) continue
+            val entryFp = entry.fileFingerprint.trim().lowercase()
+            if (normFp.isNotEmpty() && entryFp.isNotEmpty() && entryFp != normFp) continue
+            if (lastModified > 0L && entry.lastModified > 0L && entry.lastModified != lastModified) continue
+            if (width > 0 && height > 0 && entry.width > 0 && entry.height > 0 && (entry.width != width || entry.height != height)) continue
+            if (durationMs > 0L && entry.durationMs > 0L && kotlin.math.abs(entry.durationMs - durationMs) > 250L) continue
+
+            val entryUri = entry.sourceUri.trim()
+            val entryPath = entry.sourcePath.trim().replace('\\', '/').trimEnd('/').lowercase()
+            val entryDisplay = entry.displayPath.trim().replace('\\', '/').trimEnd('/').lowercase()
+
+            if (normUri.isNotEmpty() && entryUri.isNotEmpty() && normUri != entryUri) continue
+            if (normPath.isNotEmpty() && entryPath.isNotEmpty() && normPath != entryPath) continue
+            if (normDisplay.isNotEmpty() && entryDisplay.isNotEmpty() && normDisplay != entryDisplay) continue
+
+            val hasCanonicalMatch =
+                (normUri.isNotEmpty() && entryUri == normUri) ||
+                (normPath.isNotEmpty() && entryPath == normPath) ||
+                (normDisplay.isNotEmpty() && entryDisplay == normDisplay) ||
+                (normFp.isNotEmpty() && entryFp == normFp)
+            if (!hasCanonicalMatch) continue
+
+            val candProxy = entry.proxyFileName.ifBlank {
+                if (entry.mediaId.isNotBlank()) VideoProxyWorker.proxyFileNameForId(entry.mediaId) else ""
+            }
+            if (candProxy.isBlank()) continue
+            val proxyFile = File(mediaDir, File(candProxy).name)
+            if (proxyFile.exists() && proxyFile.isFile && proxyFile.length() > 1024L) {
+                return proxyFile.name
+            }
+        }
+        return null
+    }
+
     fun deleteMediaFile(fileName: String) {
         val safeName = File(fileName).name
         val id = safeName.substringBeforeLast('.')
+        val ownProxyName = "proxy_${id}.mp4"
+        var ownEntry: SourceEntry? = null
+        var proxyStillShared = false
+        synchronized(registryLock) {
+            ownEntry = entriesById[id] ?: entriesByFileName[safeName]
+            entriesByFileName.remove(safeName)
+            entriesById.remove(id)
+            val removedProxy = ownEntry?.proxyFileName?.takeIf { it.isNotBlank() } ?: ownProxyName
+            for (e in entriesById.values) {
+                val eProxy = e.proxyFileName.ifBlank { VideoProxyWorker.proxyFileNameForId(e.mediaId) }
+                if (eProxy == removedProxy || eProxy == ownProxyName) {
+                    proxyStillShared = true
+                    break
+                }
+            }
+            persistRegistryLocked()
+        }
         // Only remove app cache/internal generated files; NEVER delete user's original file!
         File(mediaDir, safeName).delete()
         File(thumbsDir, "thumb_${id}.jpg").delete()
         File(mediaDir, "thumb_${id}.jpg").delete()
-        File(mediaDir, "proxy_${id}.mp4").delete()
-        File(mediaDir, "proxy_${id}.mp4.tmp").delete()
-        synchronized(registryLock) {
-            entriesByFileName.remove(safeName)
-            entriesById.remove(id)
-            persistRegistryLocked()
+        if (!proxyStillShared) {
+            File(mediaDir, ownProxyName).delete()
+            File(mediaDir, "${ownProxyName}.tmp").delete()
         }
     }
 

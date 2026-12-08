@@ -765,7 +765,37 @@ class MainActivity : ComponentActivity() {
                             val proxyStatus = if (mediaType == "video" && ::videoProxyWorker.isInitialized) {
                                 val mediaId = importedObj.optString("id", probe.id).trim()
                                 val fileName = importedObj.optString("fileName", "").trim()
-                                if (mediaId.isNotEmpty() && fileName.isNotEmpty()) {
+                                val reusableProxy = storageHelper.findExactReusableProxy(
+                                    excludeMediaId = mediaId,
+                                    name = importedObj.optString("name", probe.name),
+                                    sourceUri = importedObj.optString("sourceUri", ""),
+                                    sourcePath = importedObj.optString("sourcePath", ""),
+                                    displayPath = importedObj.optString("displayPath", ""),
+                                    sizeBytes = importedObj.optLong("sizeBytes", 0L),
+                                    lastModified = importedObj.optLong("lastModified", 0L),
+                                    fileFingerprint = importedObj.optString("fileFingerprint", ""),
+                                    width = importedObj.optInt("width", 0),
+                                    height = importedObj.optInt("height", 0),
+                                    durationMs = importedObj.optLong("durationMs", 0L)
+                                )
+                                val reusedInfo = if (mediaId.isNotEmpty() && !reusableProxy.isNullOrBlank()) {
+                                    videoProxyWorker.reuseExistingProxy(
+                                        mediaId = mediaId,
+                                        existingProxyName = reusableProxy,
+                                        rawWidth = importedObj.optInt("width", 0),
+                                        rawHeight = importedObj.optInt("height", 0)
+                                    )
+                                } else null
+                                if (reusedInfo != null) {
+                                    importedObj.put("proxyFileName", reusedInfo.optString("proxyFileName"))
+                                    importedObj.put("proxyUrl", reusedInfo.optString("proxyUrl"))
+                                    importedObj.put("proxyWidth", reusedInfo.optInt("proxyWidth"))
+                                    importedObj.put("proxyHeight", reusedInfo.optInt("proxyHeight"))
+                                    importedObj.put("proxySizeBytes", reusedInfo.optLong("proxySizeBytes"))
+                                    importedObj.put("proxyHwAccelerated", reusedInfo.optBoolean("proxyHwAccelerated"))
+                                    NativeRuntimeLogStore.log("proxy", "info", "Memakai ulang proxy identik: $reusableProxy untuk $mediaId", "MainActivity")
+                                    "ready"
+                                } else if (mediaId.isNotEmpty() && fileName.isNotEmpty()) {
                                     videoProxyWorker.enqueue(
                                         VideoProxyWorker.ProxyJob(
                                             mediaId = mediaId,
@@ -819,15 +849,33 @@ class MainActivity : ComponentActivity() {
             val height = obj.optInt("height", 0)
             val durationMs = obj.optLong("durationMs", 0L)
             if (mediaId.isNotEmpty() && fileName.isNotEmpty()) {
-                videoProxyWorker.enqueue(
-                    VideoProxyWorker.ProxyJob(
-                        mediaId = mediaId,
-                        fileName = fileName,
-                        width = width,
-                        height = height,
-                        durationMs = durationMs
-                    )
+                val reusableProxy = storageHelper.findExactReusableProxy(
+                    excludeMediaId = mediaId,
+                    name = obj.optString("name", ""),
+                    sourceUri = obj.optString("sourceUri", ""),
+                    sourcePath = obj.optString("sourcePath", ""),
+                    displayPath = obj.optString("displayPath", ""),
+                    sizeBytes = obj.optLong("sizeBytes", 0L),
+                    lastModified = obj.optLong("lastModified", 0L),
+                    fileFingerprint = obj.optString("fileFingerprint", ""),
+                    width = width,
+                    height = height,
+                    durationMs = durationMs
                 )
+                val reused = if (!reusableProxy.isNullOrBlank()) {
+                    videoProxyWorker.reuseExistingProxy(mediaId, reusableProxy, width, height)
+                } else null
+                if (reused == null) {
+                    videoProxyWorker.enqueue(
+                        VideoProxyWorker.ProxyJob(
+                            mediaId = mediaId,
+                            fileName = fileName,
+                            width = width,
+                            height = height,
+                            durationMs = durationMs
+                        )
+                    )
+                }
             }
         }
     }

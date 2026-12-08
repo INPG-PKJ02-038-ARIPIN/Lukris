@@ -1059,6 +1059,198 @@ export class RendererEngine {
     return c;
   }
 
+  getAnimParticleSpriteCanvas(shape = 'spark') {
+    if (!this._animSpriteCache) this._animSpriteCache = new Map();
+    const key = String(shape || 'spark');
+    const cached = this._animSpriteCache.get(key);
+    if (cached) return cached;
+    if (typeof document === 'undefined') return null;
+
+    const sz = 64;
+    const c = document.createElement('canvas');
+    c.width = sz;
+    c.height = sz;
+    const ctx = c.getContext('2d');
+    const cx = sz * 0.5;
+    const cy = sz * 0.5;
+
+    if (key === 'confetti') {
+      ctx.fillStyle = '#FFFFFF';
+      if (ctx.roundRect) {
+        ctx.beginPath();
+        ctx.roundRect(14, 20, 36, 24, 5);
+        ctx.fill();
+      } else {
+        ctx.fillRect(14, 20, 36, 24);
+      }
+    } else if (key === 'shard') {
+      const grad = ctx.createLinearGradient(12, 12, 52, 52);
+      grad.addColorStop(0, '#FFFFFF');
+      grad.addColorStop(0.7, 'rgba(255,255,255,0.88)');
+      grad.addColorStop(1, 'rgba(255,255,255,0.35)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(cx, 8);
+      ctx.lineTo(54, 28);
+      ctx.lineTo(42, 54);
+      ctx.lineTo(14, 46);
+      ctx.closePath();
+      ctx.fill();
+    } else if (key === 'star') {
+      const g = ctx.createRadialGradient(cx, cy, 1, cx, cy, 28);
+      g.addColorStop(0, '#FFFFFF');
+      g.addColorStop(0.35, 'rgba(255,255,255,0.85)');
+      g.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 28, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      for (let arm = 0; arm < 2; arm++) {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate((arm * Math.PI) / 2);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 26, 3.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    } else if (key === 'ember') {
+      const g = ctx.createRadialGradient(cx, cy, 1, cx, cy, 29);
+      g.addColorStop(0, '#FFFFFF');
+      g.addColorStop(0.32, 'rgba(255,255,255,0.92)');
+      g.addColorStop(0.68, 'rgba(255,255,255,0.38)');
+      g.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 29, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // 'spark' — bright core + 4-way streak flare
+      const g = ctx.createRadialGradient(cx, cy, 1, cx, cy, 26);
+      g.addColorStop(0, '#FFFFFF');
+      g.addColorStop(0.4, 'rgba(255,255,255,0.82)');
+      g.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 26, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      for (let arm = 0; arm < 2; arm++) {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate((arm * Math.PI) / 2);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 28, 2.6, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    this._animSpriteCache.set(key, c);
+    return c;
+  }
+
+  _buildAnimParticleBatch(layer, frame, fps, project, viewMat, projMat, isFlat2DPreview, mediaMap, allowPending, parentTf = null) {
+    if (!layer || !KeyframeEngine.hasParticleAnimation(layer)) return null;
+    const mediaItem = layer.mediaId ? mediaMap?.get?.(layer.mediaId) : null;
+    const rawW = Number(layer.width) || Number(mediaItem?.width) || 320;
+    const rawH = Number(layer.height) || Number(mediaItem?.height) || 240;
+    const tf = this.resolveEffectiveTransform(layer, frame, allowPending);
+    const trState = this.computeTransitionState(layer, frame, project.width, project.height, project);
+    const baseSx = Math.max(0.45, Math.abs(layer.transform?.scaleX ?? 1));
+    const baseSy = Math.max(0.45, Math.abs(layer.transform?.scaleY ?? 1));
+    const spanW = rawW * baseSx;
+    const spanH = rawH * baseSy;
+
+    const rawParticles = KeyframeEngine.evaluateAnimationParticles(layer, frame, project.width, project.height, fps, spanW, spanH);
+    if (!rawParticles || rawParticles.length === 0) return null;
+
+    const firstShape = rawParticles[0].shape || 'spark';
+    const sprite = this.getAnimParticleSpriteCanvas(firstShape);
+    if (!sprite) return null;
+
+    let layerWorld = Mat4.identity();
+    if (parentTf) {
+      layerWorld = Mat4.translate(layerWorld, parentTf.x, -parentTf.y, isFlat2DPreview ? 0 : (parentTf.z || 0));
+      layerWorld = Mat4.rotateZ(layerWorld, (-parentTf.rotation * Math.PI) / 180);
+      if (!isFlat2DPreview) {
+        layerWorld = Mat4.rotateX(layerWorld, ((parentTf.rotX || 0) * Math.PI) / 180);
+        layerWorld = Mat4.rotateY(layerWorld, ((parentTf.rotY || 0) * Math.PI) / 180);
+      }
+      layerWorld = Mat4.scale(layerWorld, parentTf.scaleX, parentTf.scaleY, parentTf.scaleZ ?? 1);
+    }
+    layerWorld = Mat4.translate(layerWorld, tf.x + trState.dx, -(tf.y + trState.dy), isFlat2DPreview ? 0 : (tf.z || 0));
+
+    const layerView = Mat4.multiply(viewMat, layerWorld);
+    const viewZoom = Math.hypot(viewMat[0], viewMat[4], viewMat[8]) || 1;
+    const parentUniformScale = parentTf ? Math.sqrt(Math.max(0.01, Math.abs((parentTf.scaleX ?? 1) * (parentTf.scaleY ?? 1)))) : 1;
+    const billboardScale = viewZoom * parentUniformScale;
+    const baseOp = Math.max(0, Math.min(1, (layer.transform?.opacity ?? 1))) *
+      (parentTf ? Math.max(0, Math.min(1, parentTf.opacity ?? 1)) : 1) *
+      (trState.alphaMul ?? 1);
+
+    if (!this._animScratchMv) this._animScratchMv = new Float32Array(16);
+    const mv = this._animScratchMv;
+    mv[10] = 1;
+    mv[15] = 1;
+    const m0 = layerView[0], m1 = layerView[1], m2 = layerView[2];
+    const m4 = layerView[4], m5 = layerView[5], m6 = layerView[6];
+    const m8 = layerView[8], m9 = layerView[9], m10 = layerView[10];
+    const m12 = layerView[12], m13 = layerView[13], m14 = layerView[14];
+
+    const out = [];
+    for (let i = 0; i < rawParticles.length; i++) {
+      const p = rawParticles[i];
+      const pa = p.alpha * baseOp;
+      if (pa <= 0.004) continue;
+      const wx = p.x;
+      const wy = -p.y;
+      const wz = isFlat2DPreview ? 0 : (p.z || 0);
+      const vx = m0 * wx + m4 * wy + m8 * wz + m12;
+      const vy = m1 * wx + m5 * wy + m9 * wz + m13;
+      const vz = m2 * wx + m6 * wy + m10 * wz + m14;
+      if (!isFlat2DPreview && vz > -16) continue;
+
+      const pw = p.size * billboardScale;
+      const ph = p.size * (p.shape === 'confetti' ? 0.68 : 1) * billboardScale;
+      const cosT = p.tiltAngle ? Math.cos(p.tiltAngle) : 1;
+      const sinT = p.tiltAngle ? Math.sin(p.tiltAngle) : 0;
+      mv[0] = cosT * pw;
+      mv[1] = -sinT * pw;
+      mv[2] = 0;
+      mv[3] = 0;
+      mv[4] = sinT * ph;
+      mv[5] = cosT * ph;
+      mv[6] = 0;
+      mv[7] = 0;
+      mv[8] = 0;
+      mv[9] = 0;
+      mv[11] = 0;
+      mv[12] = vx;
+      mv[13] = vy;
+      mv[14] = vz;
+
+      out.push({
+        mvp: Mat4.multiply(projMat, mv),
+        alpha: pa,
+        vz,
+        colorRgb: p.colorRgb || null,
+        colorHex: p.colorHex || null
+      });
+    }
+    if (out.length === 0) return null;
+    out.sort((a, b) => a.vz - b.vz);
+    return {
+      shape: firstShape,
+      additive: Boolean(rawParticles[0].additive),
+      sprite,
+      texKey: `__animpart_${firstShape}`,
+      texTok: `animpart_${firstShape}_v1`,
+      particles: out
+    };
+  }
+
   _buildEnvParticleMvps(layer, subFrame, fps, project, viewMat, projMat, isFlat2DPreview, parentTf, tf, trState, envViewCtx = null) {
     const ep = layer.envProps || {};
     const clipSpeed = Number(layer.speed) || 1;
@@ -1726,6 +1918,88 @@ export class RendererEngine {
           if (entry) {
             offloadedIds.add(layer.id);
             nativeLayers.push(entry);
+            if (fullNative && KeyframeEngine.hasParticleAnimation(layer)) {
+              let pTf = null;
+              if (layer.parentId) {
+                const par = ensureLayersById().get(layer.parentId);
+                if (par) pTf = this.resolveEffectiveTransform(par, subFrame, allowPending);
+              }
+              const animBatch = this._buildAnimParticleBatch(layer, subFrame, fps, project, viewMat, projMat, isFlat2DPreview, mediaMap, allowPending, pTf);
+              if (animBatch && animBatch.particles.length > 0) {
+                this._encodeDrawableForNative(animBatch.texKey, animBatch.sprite, animBatch.texTok, uploadedTokens, textureUploads, false);
+                nativeLayers.push({
+                  id: `${layer.id}__animpart`,
+                  type: 'uploaded',
+                  mediaId: '',
+                  fileName: '',
+                  isProxy: false,
+                  texKey: animBatch.texKey,
+                  timeMs: 0,
+                  timeSec: 0,
+                  texW: animBatch.sprite.width,
+                  texH: animBatch.sprite.height,
+                  reversed: false,
+                  mvp: entry.mvp,
+                  alpha: 1,
+                  brightness: 0,
+                  contrast: 1,
+                  saturation: 1,
+                  temperature: 0,
+                  tint: 0,
+                  exposure: 0,
+                  highlights: 0,
+                  shadows: 0,
+                  fade: 0,
+                  sharpen: 0,
+                  superResolution: 0,
+                  blur: 0,
+                  vignette: 0,
+                  grain: 0,
+                  lutKey: '',
+                  lutIntensity: 1,
+                  aiSegOn: false,
+                  aiSegFeather: 0.15,
+                  aiSegInvert: false,
+                  chromaOn: false,
+                  chromaR: 0,
+                  chromaG: 1,
+                  chromaB: 0,
+                  chromaSim: 0.35,
+                  chromaInt: 1,
+                  chromaSmooth: 0.12,
+                  chromaSpill: 0.5,
+                  outlineW: 0,
+                  outlineRgb: [1, 1, 1],
+                  maskType: 0,
+                  maskOffsetX: 0,
+                  maskOffsetY: 0,
+                  maskScaleX: 0.85,
+                  maskScaleY: 0.85,
+                  maskRot: 0,
+                  maskFeather: 0.05,
+                  maskInvert: false,
+                  cropL: 0,
+                  cropT: 0,
+                  cropR: 0,
+                  cropB: 0,
+                  stabDx: 0,
+                  stabDy: 0,
+                  stabRot: 0,
+                  stabShearX: 0,
+                  stabScale: 1,
+                  wipeType: 0,
+                  wipeProgress: 1,
+                  blendMode: animBatch.additive ? 'add' : 'normal',
+                  particles: animBatch.particles.map((pt) => ({
+                    mvp: Array.from(pt.mvp),
+                    alpha: pt.alpha,
+                    ...(pt.colorRgb ? { tint: pt.colorRgb } : {})
+                  })),
+                  _eyeZ: entry._eyeZ,
+                  _depthBucket: 0
+                });
+              }
+            }
           }
         }
       } else {
@@ -1740,6 +2014,88 @@ export class RendererEngine {
           if (entry) {
             offloadedIds.add(layer.id);
             nativeLayers.push(entry);
+            if (fullNative && KeyframeEngine.hasParticleAnimation(layer)) {
+              let pTf = null;
+              if (layer.parentId) {
+                const par = ensureLayersById().get(layer.parentId);
+                if (par) pTf = this.resolveEffectiveTransform(par, subFrame, allowPending);
+              }
+              const animBatch = this._buildAnimParticleBatch(layer, subFrame, fps, project, viewMat, projMat, isFlat2DPreview, mediaMap, allowPending, pTf);
+              if (animBatch && animBatch.particles.length > 0) {
+                this._encodeDrawableForNative(animBatch.texKey, animBatch.sprite, animBatch.texTok, uploadedTokens, textureUploads, false);
+                nativeLayers.push({
+                  id: `${layer.id}__animpart`,
+                  type: 'uploaded',
+                  mediaId: '',
+                  fileName: '',
+                  isProxy: false,
+                  texKey: animBatch.texKey,
+                  timeMs: 0,
+                  timeSec: 0,
+                  texW: animBatch.sprite.width,
+                  texH: animBatch.sprite.height,
+                  reversed: false,
+                  mvp: entry.mvp,
+                  alpha: 1,
+                  brightness: 0,
+                  contrast: 1,
+                  saturation: 1,
+                  temperature: 0,
+                  tint: 0,
+                  exposure: 0,
+                  highlights: 0,
+                  shadows: 0,
+                  fade: 0,
+                  sharpen: 0,
+                  superResolution: 0,
+                  blur: 0,
+                  vignette: 0,
+                  grain: 0,
+                  lutKey: '',
+                  lutIntensity: 1,
+                  aiSegOn: false,
+                  aiSegFeather: 0.15,
+                  aiSegInvert: false,
+                  chromaOn: false,
+                  chromaR: 0,
+                  chromaG: 1,
+                  chromaB: 0,
+                  chromaSim: 0.35,
+                  chromaInt: 1,
+                  chromaSmooth: 0.12,
+                  chromaSpill: 0.5,
+                  outlineW: 0,
+                  outlineRgb: [1, 1, 1],
+                  maskType: 0,
+                  maskOffsetX: 0,
+                  maskOffsetY: 0,
+                  maskScaleX: 0.85,
+                  maskScaleY: 0.85,
+                  maskRot: 0,
+                  maskFeather: 0.05,
+                  maskInvert: false,
+                  cropL: 0,
+                  cropT: 0,
+                  cropR: 0,
+                  cropB: 0,
+                  stabDx: 0,
+                  stabDy: 0,
+                  stabRot: 0,
+                  stabShearX: 0,
+                  stabScale: 1,
+                  wipeType: 0,
+                  wipeProgress: 1,
+                  blendMode: animBatch.additive ? 'add' : 'normal',
+                  particles: animBatch.particles.map((pt) => ({
+                    mvp: Array.from(pt.mvp),
+                    alpha: pt.alpha,
+                    ...(pt.colorRgb ? { tint: pt.colorRgb } : {})
+                  })),
+                  _eyeZ: entry._eyeZ,
+                  _depthBucket: 0
+                });
+              }
+            }
           }
         }
       }
@@ -1893,7 +2249,7 @@ export class RendererEngine {
     let hasCharAtlasLayer = false;
     if (staticEligible) {
       for (const nl of nativeLayers) {
-        if (nl.type === 'adjustment' || nl.type === 'environment' || nl.aiSegOn || (nl.subPasses && nl.subPasses.length > 1) || (nl.vfx && nl.vfx.length > 0)) {
+        if (nl.id.endsWith('__animpart') || nl.type === 'adjustment' || nl.type === 'environment' || nl.aiSegOn || (nl.subPasses && nl.subPasses.length > 1) || (nl.vfx && nl.vfx.length > 0)) {
           staticEligible = false;
           break;
         }
@@ -5571,6 +5927,9 @@ export class RendererEngine {
     if (resolvedTp.bgEnabled) return null;
     const needsSplitPasses = Boolean(
       ts && (
+        ts.textFillOpacity < 0.999 ||
+        ts.strokeOpacity < 0.999 ||
+        (ts.glowEnabled && ts.glowIntensity > 0.1) ||
         ts.textBlur > 0.05 ||
         ts.strokeBlur > 0.05 ||
         ts.textGlow > 0.1 ||
@@ -5602,21 +5961,21 @@ export class RendererEngine {
     const mRight = Math.max(0, Number(margin.right ?? 0));
     const mBottom = Math.max(0, Number(margin.bottom ?? 0));
     const mLeft = Math.max(0, Number(margin.left ?? 0));
-    const strokeExtra = (resolvedTp.strokeWidth || 0) * 2;
+    const strokeExtra = (resolvedTp.outlineEnabled !== false && (resolvedTp.strokeWidth || 0) > 0) ? (resolvedTp.strokeWidth || 0) * 2 : 0;
     const padLeft = mLeft;
     const padRight = mRight;
     const padTop = mTop;
     const padBottom = mBottom;
 
     const fontEpoch = this._fontCacheEpoch || 1;
-    const measureSig = `f${fontEpoch}|${baseTp.text || ''}|${baseTp.textCase || ''}|${baseTp._rev || 0}|${fontSpec}|${lineHeight}|${letterSpacing}|${wordSpacing}|${baselineShift}|${curveDeg}|${mTop},${mRight},${mBottom},${mLeft}|${strokeExtra}|${layer.width || 0}|${layer.height || 0}`;
+    const measureSig = `f${fontEpoch}|${baseTp.text || ''}|${baseTp.textCase || ''}|${baseTp._rev || 0}|${fontSpec}|${lineHeight}|${letterSpacing}|${wordSpacing}|${baselineShift}|${curveDeg}|${mTop},${mRight},${mBottom},${mLeft}|${strokeExtra}`;
     if (!this._charMeasureCache) this._charMeasureCache = new Map();
     let mCached = this._getLruEntry(this._charMeasureCache, layer.id);
     if (!mCached || mCached.sig !== measureSig) {
       const lines = this._formatRichTextLines(baseTp);
       const unitLayout = this._extractTextUnitLayout(lines);
-      let w = 2;
-      let h = 2;
+      let w = 32;
+      let h = 32;
       let visualMidOffset = 0;
       if (unitLayout.charCount > 0) {
         const mCtx = this._getGlyphMeasureCtx();
@@ -5625,8 +5984,10 @@ export class RendererEngine {
         mCtx.textBaseline = 'middle';
         const maxLineW = lines.reduce((acc, ln) => Math.max(acc, this._measureLineWithSpacing(mCtx, ln, letterSpacing, wordSpacing)), 20);
         const curvePadH = Math.abs(curveDeg) > 1 ? Math.round(maxLineW * Math.min(0.45, Math.abs(curveDeg) / 220)) : 0;
-        w = Math.max(2, Math.ceil(layer.width || 300), Math.ceil(maxLineW + strokeExtra + padLeft + padRight + 12));
-        h = Math.max(2, Math.ceil(layer.height || 200), Math.ceil(lines.length * lineHeight + strokeExtra + padTop + padBottom + curvePadH + Math.abs(baselineShift) * 2));
+        w = Math.max(32, Math.ceil(maxLineW + strokeExtra + padLeft + padRight + 12));
+        h = Math.max(32, Math.ceil(lines.length * lineHeight + strokeExtra + padTop + padBottom + curvePadH + Math.abs(baselineShift) * 2));
+        layer.width = w;
+        layer.height = h;
         const glyphMetrics = mCtx.measureText(lines[0] || 'Ag');
         const mAsc = Number.isFinite(glyphMetrics.actualBoundingBoxAscent) ? glyphMetrics.actualBoundingBoxAscent : fontSize * 0.36;
         const mDesc = Number.isFinite(glyphMetrics.actualBoundingBoxDescent) ? glyphMetrics.actualBoundingBoxDescent : fontSize * 0.36;
@@ -5786,8 +6147,8 @@ export class RendererEngine {
   }
 
   getOrRasterizeVectorLayer(layer, frame = 0, isExport = false) {
-    let w = Math.max(2, Math.ceil(layer.width || 300));
-    let h = Math.max(2, Math.ceil(layer.height || 200));
+    let w = layer.type === 'text' ? 0 : Math.max(2, Math.ceil(layer.width || 300));
+    let h = layer.type === 'text' ? 0 : Math.max(2, Math.ceil(layer.height || 200));
     const rasterScale = isExport ? 1 : Math.max(0.4, Math.min(1, Number(this.vectorRasterScale) || 1));
     const ts = (layer.type === 'text' && layer.textProps)
       ? KeyframeEngine.resolveTextStyleAtFrame(layer, frame)
@@ -5900,6 +6261,9 @@ export class RendererEngine {
             outlineEnabled: ts.outlineEnabled,
             strokeWidth: ts.strokeWidth,
             strokeColor: ts.strokeColor,
+            strokeOpacity: ts.strokeOpacity,
+            strokeBlur: ts.strokeBlur,
+            strokeGlow: ts.strokeGlow,
             strokeGradientEnabled: ts.strokeGradientEnabled,
             strokeGradientColor2: ts.strokeGradientColor2,
             strokeGradientAngle: ts.strokeGradientAngle,
@@ -5907,13 +6271,18 @@ export class RendererEngine {
             gradientColor2: ts.gradientColor2,
             gradientAngle: ts.gradientAngle,
             color: ts.color,
+            textFillOpacity: ts.textFillOpacity,
+            textBlur: ts.textBlur,
+            textGlow: ts.textGlow,
             shadowEnabled: ts.shadowEnabled,
+            shadowOpacity: ts.shadowOpacity,
             shadowColor: ts.shadowColorRgba,
             shadowBlur: ts.shadowBlur,
             shadowOffsetX: ts.shadowOffsetX,
             shadowOffsetY: ts.shadowOffsetY,
             glowEnabled: ts.glowEnabled,
             glowColor: ts.glowColor,
+            glowIntensity: ts.glowIntensity,
             glowRadius: ts.glowRadius
           }
         : baseTp;
@@ -5930,7 +6299,7 @@ export class RendererEngine {
       const mRight = Math.max(0, Number(margin.right ?? 0));
       const mBottom = Math.max(0, Number(margin.bottom ?? 0));
       const mLeft = Math.max(0, Number(margin.left ?? 0));
-      const strokeExtra = (resolvedTp.strokeWidth || 0) * 2;
+      const strokeExtra = (resolvedTp.outlineEnabled !== false && (resolvedTp.strokeWidth || 0) > 0) ? (resolvedTp.strokeWidth || 0) * 2 : 0;
       const bgStrokeExtra = resolvedTp.bgEnabled ? Math.max(0, Number(resolvedTp.bgStrokeWidth) || 0) * 2 : 0;
       bgPad = resolvedTp.bgEnabled ? Math.max(4, Number(resolvedTp.bgPadding ?? 20)) : 0;
       padLeft = bgPad + mLeft;
@@ -5939,8 +6308,10 @@ export class RendererEngine {
       padBottom = Math.round(bgPad * 0.7) + mBottom;
       const maxLineW = lines.reduce((acc, ln) => Math.max(acc, this._measureLineWithSpacing(ctx, ln, letterSpacing, wordSpacing)), 20);
       const curvePadH = Math.abs(curveDeg) > 1 ? Math.round(maxLineW * Math.min(0.45, Math.abs(curveDeg) / 220)) : 0;
-      w = Math.max(w, Math.ceil(maxLineW + strokeExtra + bgStrokeExtra + padLeft + padRight + 12));
-      h = Math.max(h, Math.ceil(lines.length * lineHeight + strokeExtra + bgStrokeExtra + padTop + padBottom + curvePadH + Math.abs(baselineShift) * 2));
+      w = Math.max(32, Math.ceil(maxLineW + strokeExtra + bgStrokeExtra + padLeft + padRight + 12));
+      h = Math.max(32, Math.ceil(lines.length * lineHeight + strokeExtra + bgStrokeExtra + padTop + padBottom + curvePadH + Math.abs(baselineShift) * 2));
+      layer.width = w;
+      layer.height = h;
     }
 
     const cw = w + padX * 2;
@@ -6290,6 +6661,7 @@ export class RendererEngine {
         ts && (
           ts.textFillOpacity < 0.999 ||
           ts.strokeOpacity < 0.999 ||
+          (ts.glowEnabled && ts.glowIntensity > 0.1) ||
           ts.textBlur > 0.05 ||
           ts.strokeBlur > 0.05 ||
           ts.textGlow > 0.1 ||
@@ -6352,7 +6724,7 @@ export class RendererEngine {
           fctx.restore();
           this._applyCanvasPassEffects(fc, {
             blur: ts.textBlur,
-            glow: Math.max(ts.textGlow, ts.fxTextGlow),
+            glow: Math.max(ts.textGlow, ts.fxTextGlow, ts.glowEnabled ? ts.glowIntensity : 0),
             glowColor: ts.glowEnabled ? (ts.glowColor || ts.color || '#A3FF12') : (ts.color || '#FFFFFF'),
             glowRadius: ts.glowRadius,
             motionBlur: ts.fxTextMotionBlur,
@@ -8323,6 +8695,47 @@ export class RendererEngine {
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       }
     }
+    // Render active In/Out/Loop animation particles across all visible layers (including Three.js & partial-offloaded layers)
+    if (project?.layers?.length) {
+      const partLayersById = getLayersById();
+      const { viewMat: pViewMat, projMat: pProjMat } = this.computeCameraMatrices(project, frame, isFlat2DPreview, allowPending);
+      for (let i = project.layers.length - 1; i >= 0; i--) {
+        const pLayer = project.layers[i];
+        if (!pLayer || !pLayer.visible || pLayer.type === 'audio' || pLayer.type === 'group' || pLayer.type === 'camera' || pLayer.type === 'light3d') continue;
+        if (frame < pLayer.startFrame || frame > pLayer.endFrame) continue;
+        if (!KeyframeEngine.hasParticleAnimation(pLayer)) continue;
+        let pParentTf = null;
+        if (pLayer.parentId) {
+          const par = partLayersById.get(pLayer.parentId);
+          if (par && (!par.visible || frame < par.startFrame || frame > par.endFrame)) continue;
+          if (par) pParentTf = this.resolveEffectiveTransform(par, frame, allowPending);
+        }
+        const batch = this._buildAnimParticleBatch(pLayer, frame, fps, project, pViewMat, pProjMat, isFlat2DPreview, mediaMap, allowPending, pParentTf);
+        if (!batch || batch.particles.length === 0) continue;
+        this.getOrCreateTexture(compositor, batch.texKey, batch.sprite, batch.texTok);
+        this._resetDefaultShaderUniforms(compositor);
+        this.bindCompositorQuadBuffer(compositor, compositor.posBuf);
+        gl.disable(gl.DEPTH_TEST);
+        gl.enable(gl.BLEND);
+        gl.uniform1f(uPremul, 0);
+        if (batch.additive) {
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+        } else {
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        }
+        if (compositor.uUvRect) gl.uniform4f(compositor.uUvRect, 0, 0, 1, 1);
+        for (let pi = 0; pi < batch.particles.length; pi++) {
+          const pt = batch.particles[pi];
+          if (uColorTint && pt.colorRgb) {
+            gl.uniform4f(uColorTint, pt.colorRgb[0], pt.colorRgb[1], pt.colorRgb[2], 0.96);
+          }
+          gl.uniformMatrix4fv(uMvp, false, pt.mvp);
+          gl.uniform1f(uAlpha, pt.alpha);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }
+        if (uColorTint) gl.uniform4f(uColorTint, 1, 1, 1, 0);
+      }
+    }
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   }
 
@@ -8868,6 +9281,47 @@ export class RendererEngine {
       );
       if (fg2d) {
         ctx.drawImage(fg2d, 0, 0, project.width, project.height);
+      }
+    }
+    // Render active In/Out/Loop animation particles in Canvas 2D fallback
+    if (project?.layers?.length) {
+      const fps2d = Math.max(1, project.fps || 30);
+      const mats2d = this.computeCameraMatrices(project, frame, isFlat2DPreview, allowPending);
+      const byId2d = getLayersById2d();
+      for (let i = project.layers.length - 1; i >= 0; i--) {
+        const pLayer = project.layers[i];
+        if (!pLayer || !pLayer.visible || pLayer.type === 'audio' || pLayer.type === 'group' || pLayer.type === 'camera' || pLayer.type === 'light3d') continue;
+        if (frame < pLayer.startFrame || frame > pLayer.endFrame) continue;
+        if (!KeyframeEngine.hasParticleAnimation(pLayer)) continue;
+        let pParentTf = null;
+        if (pLayer.parentId) {
+          const par = byId2d.get(pLayer.parentId);
+          if (par && (!par.visible || frame < par.startFrame || frame > par.endFrame)) continue;
+          if (par) pParentTf = this.resolveEffectiveTransform(par, frame, allowPending);
+        }
+        const batch = this._buildAnimParticleBatch(pLayer, frame, fps2d, project, mats2d.viewMat, mats2d.projMat, isFlat2DPreview, mediaMap, allowPending, pParentTf);
+        if (!batch || batch.particles.length === 0) continue;
+        ctx.save();
+        ctx.globalCompositeOperation = batch.additive ? 'lighter' : 'source-over';
+        for (let pi = 0; pi < batch.particles.length; pi++) {
+          const pt = batch.particles[pi];
+          const c = this.projectMatPoint(pt.mvp, 0, 0, 0, project.width, project.height);
+          const rEdge = this.projectMatPoint(pt.mvp, 0.5, 0, 0, project.width, project.height);
+          const bEdge = this.projectMatPoint(pt.mvp, 0, 0.5, 0, project.width, project.height);
+          if (!c || !rEdge || !bEdge) continue;
+          const halfW = Math.hypot(rEdge.x - c.x, rEdge.y - c.y);
+          const halfH = Math.hypot(bEdge.x - c.x, bEdge.y - c.y);
+          if (halfW < 0.4 || halfH < 0.4 || halfW > project.width * 2) continue;
+          const spr = pt.colorHex ? (this.getEnvironmentSpriteCanvas({ shape: batch.shape === 'confetti' ? 'square' : 'glow', color: pt.colorHex, color2: pt.colorHex, glow: 0.7 }, pt.colorHex) || batch.sprite) : batch.sprite;
+          ctx.save();
+          ctx.globalAlpha = pt.alpha;
+          ctx.translate(c.x, c.y);
+          const ang = Math.atan2(rEdge.y - c.y, rEdge.x - c.x);
+          if (Math.abs(ang) > 0.005) ctx.rotate(ang);
+          ctx.drawImage(spr, -halfW, -halfH, halfW * 2, halfH * 2);
+          ctx.restore();
+        }
+        ctx.restore();
       }
     }
     ctx.restore();
@@ -9741,9 +10195,16 @@ export class RendererEngine {
       }
 
       const tf = this.resolveEffectiveTransform(l, frame, true);
+      if (l.type === 'text' && l.textProps) {
+        this.getOrRasterizeVectorLayer(l, frame, false);
+      }
       const cachedRaster = this.rasterCache.get(l.id);
-      const baseW = Math.max(l.width || 300, cachedRaster?.contentW || 0);
-      const baseH = Math.max(l.height || 200, cachedRaster?.contentH || 0);
+      const baseW = l.type === 'text'
+        ? Math.max(32, cachedRaster?.contentW || l.width || 120)
+        : Math.max(l.width || 300, cachedRaster?.contentW || 0);
+      const baseH = l.type === 'text'
+        ? Math.max(32, cachedRaster?.contentH || l.height || 64)
+        : Math.max(l.height || 200, cachedRaster?.contentH || 0);
 
       let model = Mat4.identity();
       if (parentTf) {
@@ -10751,12 +11212,6 @@ export class RendererEngine {
 
     const box = this.lastOverlayBox;
     if (box && !(this.viewport3D?.enabled && this.viewport3D.tool === 'camera')) {
-      if (Array.isArray(box.corners) && box.corners.length >= 3) {
-        for (const c of box.corners) {
-          if (Math.hypot(px - c.x, py - c.y) <= 18) return 'scale';
-        }
-      }
-
       const dx = px - box.cx;
       const dy = py - box.cy;
       const cos = Math.cos(-box.rad);
@@ -10764,14 +11219,28 @@ export class RendererEngine {
       const lx = dx * cos - dy * sin;
       const ly = dx * sin + dy * cos;
 
-      if (!this.viewport3D?.enabled && Math.hypot(lx - 0, ly - (-box.bh / 2 - 22)) <= 18) {
+      const minDim = Math.max(12, Math.min(box.bw || 40, box.bh || 40));
+      const centerDragR = Math.min(22, minDim * 0.30);
+      const cornerHitR = Math.min(18, Math.max(8, minDim * 0.22));
+
+      if (!this.viewport3D?.enabled && Math.hypot(lx - 0, ly - (-box.bh / 2 - 22)) <= 20) {
         return 'rotate';
       }
 
-      if (Array.isArray(box.corners) && box.corners.length >= 3 && this._pointInConvexQuad(px, py, box.corners, 8)) {
+      if (Math.hypot(dx, dy) <= centerDragR) {
         return 'move';
       }
-      if (Math.abs(lx) <= box.bw / 2 + 10 && Math.abs(ly) <= box.bh / 2 + 10) return 'move';
+
+      if (Array.isArray(box.corners) && box.corners.length >= 3) {
+        for (const c of box.corners) {
+          if (Math.hypot(px - c.x, py - c.y) <= cornerHitR) return 'scale';
+        }
+      }
+
+      if (Array.isArray(box.corners) && box.corners.length >= 3 && this._pointInConvexQuad(px, py, box.corners, 14)) {
+        return 'move';
+      }
+      if (Math.abs(lx) <= box.bw / 2 + 14 && Math.abs(ly) <= box.bh / 2 + 14) return 'move';
     }
 
     if (this.viewport3D?.enabled && this.lastOriginHit) {
@@ -10814,9 +11283,16 @@ export class RendererEngine {
   }
 
   hitTestAnyLayer(px, py) {
-    if (!Array.isArray(this.renderedLayerQuads)) return null;
-    for (const q of this.renderedLayerQuads) {
-      if (this._pointInConvexQuad(px, py, q.corners, 6)) {
+    if (!Array.isArray(this.renderedLayerQuads) || this.renderedLayerQuads.length === 0) return null;
+    for (let i = this.renderedLayerQuads.length - 1; i >= 0; i--) {
+      const q = this.renderedLayerQuads[i];
+      if (this._pointInConvexQuad(px, py, q.corners, 14)) {
+        return q.layerId;
+      }
+    }
+    for (let i = this.renderedLayerQuads.length - 1; i >= 0; i--) {
+      const q = this.renderedLayerQuads[i];
+      if (this._pointInConvexQuad(px, py, q.corners, 22)) {
         return q.layerId;
       }
     }

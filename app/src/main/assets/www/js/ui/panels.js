@@ -142,6 +142,9 @@ export class PanelsUI {
     this._textColorDrawerOpen = false;
     this._textColorDrawerTab = 'fill';
     this._textGradStopByTarget = { color: 0, strokeColor: 0 };
+    this.activeClipToolTab = 'clip';
+    this._clipUniformScale = true;
+    this._isScrubbingClipTransform = false;
     this.favoritesByCat = this._loadCatalogFavorites();
   }
 
@@ -4533,13 +4536,31 @@ export class PanelsUI {
   }
 
   renderClipToolsPanel(opts = {}) {
-    if (!opts.force && !this.isSheetOpen('sheetClipTools')) return;
+    if (!opts.force && (!this.isSheetOpen('sheetClipTools') || this._isScrubbingClipTransform)) return;
     const body = document.getElementById('clipToolsBody');
     if (!body) return;
     const layer = this.app.getSelectedLayer();
 
     const titleEl = document.querySelector('#sheetClipTools .offcanvas-title');
     const activeClipTitle = this.activeClipToolTitle || 'Speed';
+    const isVideoOrImage = Boolean(layer && (layer.type === 'video' || layer.type === 'image'));
+    const clipTab = isVideoOrImage && ['clip', 'grading', 'transform'].includes(this.activeClipToolTab)
+      ? this.activeClipToolTab
+      : 'clip';
+    const topClipTabsHtml = isVideoOrImage ? `
+      <div class="btn-group btn-group-sm mf-hscroll-tabs w-100 mb-2" data-scroll-key="clip_tools_main_tabs" role="tablist">
+        <button type="button" class="btn ${clipTab === 'clip' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-clip-tool-tab="clip">
+          <i class="bi ${layer.type === 'video' ? 'bi-sliders2' : 'bi-image'} me-1"></i>${layer.type === 'video' ? 'Klip & Audio' : 'Info & 3D'}
+        </button>
+        <button type="button" class="btn ${clipTab === 'grading' ? 'btn-warning text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-clip-tool-tab="grading">
+          <i class="bi bi-palette-fill me-1"></i>Color Grading
+        </button>
+        <button type="button" class="btn ${clipTab === 'transform' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-clip-tool-tab="transform">
+          <i class="bi bi-bounding-box me-1"></i>Transform
+        </button>
+      </div>
+    ` : '';
+
     let innerHtml = '';
     if (!layer) {
       if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>${this.esc(activeClipTitle)}`;
@@ -4718,6 +4739,15 @@ export class PanelsUI {
           </div>
         `;
       }
+    } else if (isVideoOrImage && clipTab === 'grading') {
+      if (titleEl) titleEl.innerHTML = `<i class="bi bi-palette-fill me-2 text-warning"></i>Color Grading`;
+      if (!['adjust', 'filters', 'chroma', 'effects'].includes(this.activeFxSubTab)) {
+        this.activeFxSubTab = 'adjust';
+      }
+      innerHtml = `${topClipTabsHtml}${this.buildFxTabHtml(layer)}`;
+    } else if (isVideoOrImage && clipTab === 'transform') {
+      if (titleEl) titleEl.innerHTML = `<i class="bi bi-bounding-box me-2 text-info"></i>Transform`;
+      innerHtml = `${topClipTabsHtml}${this._buildClipTransformTabHtml(layer)}`;
     } else if (layer.type === 'video') {
       if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>${this.esc(activeClipTitle)}`;
       const ap = layer.audioProps || { volume: 1, fadeInFrames: 0, fadeOutFrames: 0, muted: false, voiceEffect: 'none', reduceNoise: false };
@@ -4734,6 +4764,7 @@ export class PanelsUI {
         { id: 'synth', label: 'Synth' }
       ];
       innerHtml = `
+        ${topClipTabsHtml}
         <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
           <div class="d-flex flex-wrap gap-2">
             <div class="form-check form-switch mb-0">
@@ -4913,15 +4944,16 @@ export class PanelsUI {
         ${this.renderSpeedCurveEditorHtml(layer)}
       `;
     } else if (layer.type === 'image') {
-      if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>${this.esc(activeClipTitle)}`;
+      if (titleEl) titleEl.innerHTML = `<i class="bi bi-image me-2 text-success"></i>${this.esc(activeClipTitle === 'Speed' ? 'Edit Image' : activeClipTitle)}`;
       innerHtml = `
+        ${topClipTabsHtml}
         <div class="d-flex justify-content-between align-items-center mb-2">
           <span class="small fw-semibold text-success"><i class="bi bi-image me-1"></i>Image Layer Settings</span>
           <button id="btnStyleReplaceImg" class="btn btn-xs btn-outline-light py-1 px-2"><i class="bi bi-arrow-left-right me-1"></i>Replace Media</button>
         </div>
         ${this.renderLayer3DExtrudeCardHtml(layer)}
         ${this.renderLayerMotionBlurCardHtml(layer)}
-        <div class="text-secondary small text-center mt-1">Gunakan panel Filters, Effects, dan Adjust untuk grading, filter, dan efek lainnya.</div>
+        <div class="text-secondary small text-center mt-1">Gunakan tab Color Grading untuk Adjust/HSL, Filters, Effects &amp; Cutout, atau tab Transform untuk posisi, skala &amp; rotasi.</div>
       `;
     } else {
       if (titleEl) titleEl.innerHTML = `<i class="bi bi-sliders2 me-2 text-info"></i>${this.esc(activeClipTitle)}`;
@@ -4930,6 +4962,28 @@ export class PanelsUI {
 
     this.setBodyHtmlPreservingScroll(body, innerHtml);
     if (!layer) return;
+
+    if (isVideoOrImage) {
+      body.querySelectorAll('[data-clip-tool-tab]').forEach((btn) => {
+        btn.onclick = () => {
+          this._isScrubbingClipTransform = false;
+          const nextTab = btn.dataset.clipToolTab || 'clip';
+          this.activeClipToolTab = nextTab;
+          if (nextTab === 'grading') {
+            this.activeFxSubTab = 'adjust';
+          }
+          this.renderClipToolsPanel({ force: true });
+        };
+      });
+      if (clipTab === 'grading') {
+        this.bindFxTabEvents(body, layer, () => this.renderClipToolsPanel({ force: true }));
+        return;
+      }
+      if (clipTab === 'transform') {
+        this._bindClipTransformTabEvents(body, layer, () => this.renderClipToolsPanel({ force: true }));
+        return;
+      }
+    }
 
     if (layer.type === 'image') {
       body.querySelector('#btnStyleReplaceImg')?.addEventListener('click', () => this.app.replaceSelectedClip());
@@ -5097,6 +5151,266 @@ export class PanelsUI {
       });
       this.bindSpeedCurveEditorEvents(body, layer);
     }
+  }
+
+  _getClipTransformSpecs() {
+    const pw = Math.max(320, Number(this.app.project?.width) || 1080);
+    const ph = Math.max(320, Number(this.app.project?.height) || 1920);
+    const halfW = pw / 2;
+    const halfH = ph / 2;
+    const roundDec = (v, d = 1) => {
+      const m = Math.pow(10, d);
+      return Math.round(Number(v) * m) / m;
+    };
+    return [
+      { id: 'x', prop: 'x', label: 'Position X', unit: 'px', min: -pw, max: pw * 2, fineStep: 1, decimals: 1, toUi: (r) => roundDec(halfW + Number(r || 0), 1), toRaw: (u) => roundDec(Number(u) - halfW, 2), resetRaw: 0, info: 'Menggeser posisi horizontal klip pada kanvas.' },
+      { id: 'y', prop: 'y', label: 'Position Y', unit: 'px', min: -ph, max: ph * 2, fineStep: 1, decimals: 1, toUi: (r) => roundDec(halfH + Number(r || 0), 1), toRaw: (u) => roundDec(Number(u) - halfH, 2), resetRaw: 0, info: 'Menggeser posisi vertikal klip pada kanvas.' },
+      { id: 'scaleX', prop: 'scaleX', label: 'Scale X', unit: '%', min: 5, max: 500, fineStep: 1, decimals: 1, toUi: (r) => roundDec((Number(r ?? 1) || 0.01) * 100, 1), toRaw: (u) => roundDec(Math.max(0.01, Number(u) / 100), 4), resetRaw: 1, info: 'Memperbesar atau memperkecil skala horizontal klip.' },
+      { id: 'scaleY', prop: 'scaleY', label: 'Scale Y', unit: '%', min: 5, max: 500, fineStep: 1, decimals: 1, toUi: (r) => roundDec((Number(r ?? 1) || 0.01) * 100, 1), toRaw: (u) => roundDec(Math.max(0.01, Number(u) / 100), 4), resetRaw: 1, info: 'Memperbesar atau memperkecil skala vertikal klip.' },
+      { id: 'rotation', prop: 'rotation', label: 'Rotation', unit: '°', min: -360, max: 360, fineStep: 0.5, decimals: 1, resetRaw: 0, info: 'Memutar klip searah atau berlawanan arah jarum jam.' },
+      { id: 'opacity', prop: 'opacity', label: 'Opacity', unit: '%', min: 0, max: 100, fineStep: 1, decimals: 0, toUi: (r) => Math.round(clamp(Number(r ?? 1), 0, 1) * 100), toRaw: (u) => roundDec(clamp(Number(u) / 100, 0, 1), 4), resetRaw: 1, info: 'Mengatur transparansi klip dari 0% hingga 100%.' },
+      { id: 'z', prop: 'z', label: 'Position Z (3D)', unit: 'px', min: -1500, max: 1500, fineStep: 2, decimals: 0, resetRaw: 0, info: 'Mengatur kedalaman maju-mundur pada ruang 3D.' },
+      { id: 'rotX', prop: 'rotX', label: 'Tilt X (3D)', unit: '°', min: -180, max: 180, fineStep: 0.5, decimals: 1, resetRaw: 0, info: 'Memiringkan klip ke depan atau belakang pada sumbu X 3D.' },
+      { id: 'rotY', prop: 'rotY', label: 'Tilt Y (3D)', unit: '°', min: -180, max: 180, fineStep: 0.5, decimals: 1, resetRaw: 0, info: 'Memutar klip ke kiri atau kanan pada sumbu Y 3D.' },
+      { id: 'scaleZ', prop: 'scaleZ', label: 'Scale Z (3D)', unit: '%', min: 10, max: 500, fineStep: 1, decimals: 1, toUi: (r) => roundDec((Number(r ?? 1) || 0.01) * 100, 1), toRaw: (u) => roundDec(Math.max(0.01, Number(u) / 100), 4), resetRaw: 1, info: 'Mengatur skala kedalaman sumbu Z 3D.' },
+      { id: 'anchorX', prop: 'anchorX', label: 'Anchor X', unit: 'px', min: -500, max: 500, fineStep: 1, decimals: 1, resetRaw: 0, info: 'Menggeser titik poros rotasi dan skala secara horizontal.' },
+      { id: 'anchorY', prop: 'anchorY', label: 'Anchor Y', unit: 'px', min: -500, max: 500, fineStep: 1, decimals: 1, resetRaw: 0, info: 'Menggeser titik poros rotasi dan skala secara vertikal.' }
+    ];
+  }
+
+  _buildClipTransformTabHtml(layer) {
+    const frame = Math.max(0, Math.round(this.app.currentFrame || 0));
+    const tf = this.app.getEffectiveLayerTransform(layer, frame) || {};
+    const specs = this._getClipTransformSpecs();
+    const kfOpts = KeyframeEngine.getTimelineKeyframeFilterOpts(layer);
+    const uniformLock = this._clipUniformScale !== false;
+    const formatNum = (val, decimals) => {
+      const m = Math.pow(10, decimals);
+      const r = Math.round(Number(val) * m) / m;
+      if (decimals <= 0) return String(Math.round(r));
+      return Number.isInteger(r) ? String(r) : r.toFixed(decimals).replace(/\.?0+$/, '');
+    };
+    const cardsHtml = specs.map((spec) => {
+      const rawVal = Number(tf[spec.prop] ?? KeyframeEngine.getDefaultPropValue(layer, spec.prop) ?? spec.resetRaw ?? 0);
+      const uiVal = typeof spec.toUi === 'function' ? spec.toUi(rawVal) : rawVal;
+      const clampedUi = clamp(uiVal, spec.min, spec.max);
+      const valStr = formatNum(uiVal, spec.decimals);
+      const hasKfAtFrame = Boolean(KeyframeEngine.getKeyframeAtFrame(layer, spec.prop, frame, kfOpts));
+      const hasTrack = (layer.keyframes?.[spec.prop] || []).some((k) => !kfOpts?.excludePresetTags?.includes(k.presetTag));
+      return `
+        <div class="mf-text-kf-param-card ${hasKfAtFrame ? 'has-kf' : ''}" data-ctf-card="${spec.id}">
+          <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
+            <div class="d-flex align-items-center gap-1 min-w-0 flex-wrap">
+              <span class="small fw-semibold">${spec.label}</span>
+              ${hasTrack ? `<span class="badge bg-info-subtle text-info" style="font-size:0.56rem;">Anim</span>` : ''}
+            </div>
+            <div class="d-flex align-items-center gap-1 flex-shrink-0">
+              <button type="button" class="btn btn-dark border-secondary-subtle mf-prec-step-btn" data-ctf-step="-1" data-ctf-id="${spec.id}" aria-label="Kurangi ${spec.label}">-</button>
+              <input type="number" class="form-control form-control-sm mf-prec-val-input" value="${valStr}" step="${spec.fineStep}" data-ctf-num="${spec.id}" aria-label="Nilai ${spec.label}" />
+              <button type="button" class="btn btn-dark border-secondary-subtle mf-prec-step-btn" data-ctf-step="1" data-ctf-id="${spec.id}" aria-label="Tambah ${spec.label}">+</button>
+              <button type="button" class="btn btn-xs mf-prec-kf-btn ${hasKfAtFrame ? 'btn-info text-dark' : 'btn-outline-info'}" data-ctf-diamond="${spec.prop}" title="Toggle Keyframe ${spec.label} @ F${frame}">
+                <i class="bi ${hasKfAtFrame ? 'bi-diamond-fill' : 'bi-diamond'}"></i>
+              </button>
+              ${this._sliderInfoBtnHtml(spec.label, spec.info)}
+            </div>
+          </div>
+          <input type="range" class="form-range mf-sett-range" data-ctf-range="${spec.id}" min="${spec.min}" max="${spec.max}" step="${spec.fineStep}" value="${clampedUi}" aria-label="${spec.label}" />
+        </div>
+      `;
+    }).join('');
+    return `
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-1 mb-2 p-2 rounded bg-dark border border-secondary-subtle">
+        <div class="d-flex flex-wrap gap-1">
+          <button id="btnCtfFitCanvas" type="button" class="btn btn-xs btn-outline-info py-1 px-2"><i class="bi bi-aspect-ratio me-1"></i>Fit</button>
+          <button id="btnCtfFlipX" type="button" class="btn btn-xs ${layer.flipX ? 'btn-info text-dark fw-semibold' : 'btn-outline-light'} py-1 px-2"><i class="bi bi-symmetry-vertical me-1"></i>Flip H</button>
+          <button id="btnCtfFlipY" type="button" class="btn btn-xs ${layer.flipY ? 'btn-info text-dark fw-semibold' : 'btn-outline-light'} py-1 px-2"><i class="bi bi-symmetry-horizontal me-1"></i>Flip V</button>
+          <button id="btnCtfRotL" type="button" class="btn btn-xs btn-outline-light py-1 px-2">-90°</button>
+          <button id="btnCtfRotR" type="button" class="btn btn-xs btn-outline-light py-1 px-2">+90°</button>
+        </div>
+        <div class="d-flex align-items-center gap-1">
+          <button id="btnCtfLockScale" type="button" class="btn btn-xs ${uniformLock ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'} py-1 px-2" title="Kunci proporsi Scale X dan Scale Y">
+            <i class="bi ${uniformLock ? 'bi-lock-fill' : 'bi-unlock'} me-1"></i>Rasio
+          </button>
+          <button id="btnCtfReset" type="button" class="btn btn-xs btn-outline-danger py-1 px-2">Reset</button>
+        </div>
+      </div>
+      <div class="d-flex flex-column gap-2" id="clipTransformParamsList">
+        ${cardsHtml}
+      </div>
+      ${this.renderLayer3DExtrudeCardHtml(layer)}
+    `;
+  }
+
+  _bindClipTransformTabEvents(body, layer, onRefresh = null) {
+    if (!body || !layer) return;
+    const frame = Math.max(0, Math.round(this.app.currentFrame || 0));
+    const specs = this._getClipTransformSpecs();
+    const specById = new Map(specs.map((s) => [s.id, s]));
+    const refresh = () => (typeof onRefresh === 'function' ? onRefresh() : this.renderClipToolsPanel({ force: true }));
+    const formatNum = (val, decimals) => {
+      const m = Math.pow(10, decimals);
+      const r = Math.round(Number(val) * m) / m;
+      if (decimals <= 0) return String(Math.round(r));
+      return Number.isInteger(r) ? String(r) : r.toFixed(decimals).replace(/\.?0+$/, '');
+    };
+
+    body.querySelector('#btnCtfReset')?.addEventListener('click', () => {
+      this.app.resetSelectedTransform(layer);
+      refresh();
+    });
+    body.querySelector('#btnCtfFitCanvas')?.addEventListener('click', () => {
+      this.app.fitSelectedToCanvas(layer);
+      refresh();
+    });
+    body.querySelector('#btnCtfFlipX')?.addEventListener('click', () => {
+      this.app.flipSelected('x');
+      refresh();
+    });
+    body.querySelector('#btnCtfFlipY')?.addEventListener('click', () => {
+      this.app.flipSelected('y');
+      refresh();
+    });
+    body.querySelector('#btnCtfRotL')?.addEventListener('click', () => {
+      this.app.rotateSelected90(-90);
+      refresh();
+    });
+    body.querySelector('#btnCtfRotR')?.addEventListener('click', () => {
+      this.app.rotateSelected90(90);
+      refresh();
+    });
+    body.querySelector('#btnCtfLockScale')?.addEventListener('click', () => {
+      this._clipUniformScale = !(this._clipUniformScale !== false);
+      refresh();
+    });
+
+    const readSpecUi = (spec) => {
+      const tf = this.app.getEffectiveLayerTransform(layer, frame) || {};
+      const rawVal = Number(tf[spec.prop] ?? KeyframeEngine.getDefaultPropValue(layer, spec.prop) ?? spec.resetRaw ?? 0);
+      return typeof spec.toUi === 'function' ? spec.toUi(rawVal) : rawVal;
+    };
+
+    const syncSiblingScaleUi = (siblingProp, rawVal) => {
+      const sibSpec = specById.get(siblingProp);
+      if (!sibSpec) return;
+      const sibUi = typeof sibSpec.toUi === 'function' ? sibSpec.toUi(rawVal) : rawVal;
+      const sibNum = body.querySelector(`[data-ctf-num="${siblingProp}"]`);
+      const sibRange = body.querySelector(`[data-ctf-range="${siblingProp}"]`);
+      if (sibNum && document.activeElement !== sibNum) sibNum.value = formatNum(sibUi, sibSpec.decimals);
+      if (sibRange && document.activeElement !== sibRange) sibRange.value = String(clamp(sibUi, sibSpec.min, sibSpec.max));
+    };
+
+    const applySpecUiValue = (spec, nextUi, pushHistory = false, ratioSeed = null) => {
+      const clampedUi = clamp(Number(nextUi), spec.min, spec.max);
+      const m = Math.pow(10, spec.decimals);
+      const quantizedUi = Math.round(clampedUi * m) / m;
+      const rawVal = typeof spec.toRaw === 'function' ? spec.toRaw(quantizedUi) : quantizedUi;
+
+      const numEl = body.querySelector(`[data-ctf-num="${spec.id}"]`);
+      const rangeEl = body.querySelector(`[data-ctf-range="${spec.id}"]`);
+      if (numEl && document.activeElement !== numEl) numEl.value = formatNum(quantizedUi, spec.decimals);
+      if (rangeEl && document.activeElement !== rangeEl) rangeEl.value = String(quantizedUi);
+
+      const updates = { [spec.prop]: rawVal };
+      if ((spec.prop === 'scaleX' || spec.prop === 'scaleY') && this._clipUniformScale !== false) {
+        const siblingProp = spec.prop === 'scaleX' ? 'scaleY' : 'scaleX';
+        let sibVal;
+        if (ratioSeed && ratioSeed.baseSelf > 1e-4) {
+          sibVal = Number(clamp((rawVal / ratioSeed.baseSelf) * ratioSeed.baseSib, 0.01, 5).toFixed(4));
+        } else {
+          const curTf = this.app.getEffectiveLayerTransform(layer, frame) || {};
+          const curSelf = Math.max(0.01, Number(curTf[spec.prop] ?? 1));
+          const curSib = Math.max(0.01, Number(curTf[siblingProp] ?? 1));
+          sibVal = Number(clamp((rawVal / curSelf) * curSib, 0.01, 5).toFixed(4));
+        }
+        updates[siblingProp] = sibVal;
+        syncSiblingScaleUi(siblingProp, sibVal);
+      }
+
+      this.app.setLayerTransformProps(layer, updates, pushHistory, { allowDirect3D: true });
+      return quantizedUi;
+    };
+
+    body.querySelectorAll('[data-ctf-diamond]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.app.toggleTextInspectorPropKeyframe(layer, btn.dataset.ctfDiamond, frame);
+        refresh();
+      });
+    });
+
+    body.querySelectorAll('[data-ctf-step]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const spec = specById.get(btn.dataset.ctfId);
+        if (!spec) return;
+        const dir = Number(btn.dataset.ctfStep) || 1;
+        const numEl = body.querySelector(`[data-ctf-num="${spec.id}"]`);
+        const curUi = Number(numEl?.value ?? readSpecUi(spec));
+        applySpecUiValue(spec, curUi + dir * spec.fineStep, true);
+        refresh();
+      });
+    });
+
+    body.querySelectorAll('[data-ctf-num]').forEach((inp) => {
+      const spec = specById.get(inp.dataset.ctfNum);
+      if (!spec) return;
+      inp.addEventListener('change', () => {
+        const v = Number(inp.value);
+        if (Number.isFinite(v)) {
+          applySpecUiValue(spec, v, true);
+          refresh();
+        }
+      });
+    });
+
+    body.querySelectorAll('[data-ctf-range]').forEach((rangeEl) => {
+      const spec = specById.get(rangeEl.dataset.ctfRange);
+      if (!spec) return;
+      let pushedUndo = false;
+      let ratioSeed = null;
+      const beginScrub = () => {
+        if (!pushedUndo) {
+          this.app.pushUndo?.();
+          pushedUndo = true;
+          if (spec.prop === 'scaleX' || spec.prop === 'scaleY') {
+            const sibProp = spec.prop === 'scaleX' ? 'scaleY' : 'scaleX';
+            const tfNow = this.app.getEffectiveLayerTransform(layer, frame) || {};
+            ratioSeed = {
+              baseSelf: Math.max(0.01, Number(tfNow[spec.prop] ?? 1)),
+              baseSib: Math.max(0.01, Number(tfNow[sibProp] ?? 1))
+            };
+          }
+        }
+        this._isScrubbingClipTransform = true;
+      };
+      rangeEl.addEventListener('pointerdown', beginScrub);
+      rangeEl.addEventListener('touchstart', beginScrub, { passive: true });
+      rangeEl.addEventListener('input', (e) => {
+        beginScrub();
+        applySpecUiValue(spec, Number(e.target.value), false, ratioSeed);
+      });
+      rangeEl.addEventListener('change', (e) => {
+        this._isScrubbingClipTransform = false;
+        applySpecUiValue(spec, Number(e.target.value), !pushedUndo, ratioSeed);
+        ratioSeed = null;
+        if (pushedUndo) {
+          pushedUndo = false;
+          this.app.commitWithoutHistory?.();
+        }
+        refresh();
+      });
+      rangeEl.addEventListener('pointercancel', () => {
+        this._isScrubbingClipTransform = false;
+        pushedUndo = false;
+        ratioSeed = null;
+      });
+      rangeEl.addEventListener('dblclick', () => {
+        if (spec.resetRaw === undefined) return;
+        const resetUi = typeof spec.toUi === 'function' ? spec.toUi(spec.resetRaw) : spec.resetRaw;
+        applySpecUiValue(spec, resetUi, true);
+        refresh();
+      });
+    });
+
+    this.bindLayer3DExtrudeEvents(body, layer);
   }
 
   renderCameraPanel(opts = {}) {
@@ -6871,25 +7185,26 @@ export class PanelsUI {
     `;
   }
 
-  bindFxTabEvents(body, layer) {
+  bindFxTabEvents(body, layer, onRefresh = null) {
     if (layer && (layer.type === 'audio' || layer.type === 'group')) return;
+    const refresh = typeof onRefresh === 'function' ? onRefresh : () => this.renderStylePanel();
 
     body.querySelectorAll('[data-fx-sub]').forEach((btn) => {
       btn.onclick = () => {
         this.activeFxSubTab = btn.dataset.fxSub;
-        this.renderStylePanel();
+        refresh();
       };
     });
     body.querySelectorAll('[data-ef-cat]').forEach((btn) => {
       btn.onclick = () => {
         this.activeEffectCat = btn.dataset.efCat;
-        this.renderStylePanel();
+        refresh();
       };
     });
     body.querySelectorAll('[data-flt-cat]').forEach((btn) => {
       btn.onclick = () => {
         this.activeFilterCat = btn.dataset.fltCat;
-        this.renderStylePanel();
+        refresh();
       };
     });
 
@@ -6949,8 +7264,8 @@ export class PanelsUI {
         }
       };
     });
-    this.bindLutControlEvents(body, layer, () => this.renderStylePanel());
-    this._bindFavoriteButtons(body, () => this.renderStylePanel());
+    this.bindLutControlEvents(body, layer, refresh);
+    this._bindFavoriteButtons(body, refresh);
     this._hydrateAsyncStageImages(body);
     this._scheduleFilterThumbBatch();
 
@@ -6963,7 +7278,7 @@ export class PanelsUI {
       row.onclick = (e) => {
         if (e.target.closest('[data-vfx-toggle]') || e.target.closest('[data-vfx-del]')) return;
         this.selectedVfxId = row.dataset.vfxSelect;
-        this.renderStylePanel();
+        refresh();
       };
     });
     body.querySelectorAll('[data-vfx-toggle]').forEach((btn) => {
@@ -7170,7 +7485,7 @@ export class PanelsUI {
     body.querySelectorAll('[data-hsl-ch]').forEach((btn) => {
       btn.onclick = () => {
         this.selectedHslIdx = Number(btn.dataset.hslCh) || 0;
-        this.renderStylePanel();
+        refresh();
       };
     });
     const hslVec = fx.hsl[this.selectedHslIdx];
@@ -7197,7 +7512,7 @@ export class PanelsUI {
       this.app.mutateProject(() => { fx.outlineColor = e.target.value; });
     });
 
-    this.bindChromaKeyCardEvents(body, layer, fx, { onRefresh: () => this.renderStylePanel() });
+    this.bindChromaKeyCardEvents(body, layer, fx, { onRefresh: refresh });
     this.bindLayerMotionBlurEvents(body, layer);
   }
 
@@ -9973,7 +10288,7 @@ export class PanelsUI {
   _renderColorPalette50GridHtml({ selectedHex = '#ffffff', prop = 'color', disabled = false }) {
     const activeNorm = normalizeHexColor(String(selectedHex || '#ffffff'), '#ffffff').toUpperCase();
     return `
-      <div class="mf-color-palette-50" role="listbox" aria-label="Palet 50 Warna">
+      <div class="mf-color-palette-50 ${disabled ? 'opacity-75' : ''}" role="listbox" aria-label="Palet 50 Warna">
         ${TEXT_COLOR_PALETTE_50.map((hex) => {
           const isSel = hex.toUpperCase() === activeNorm;
           const upper = hex.toUpperCase();
@@ -9987,7 +10302,6 @@ export class PanelsUI {
               title="${upper}"
               aria-label="Pilih warna ${upper}"
               aria-selected="${isSel ? 'true' : 'false'}"
-              ${disabled ? 'disabled' : ''}
             ></button>
           `;
         }).join('')}
@@ -10011,6 +10325,7 @@ export class PanelsUI {
     disabled = false,
     lockedReason = '',
     enableBtnId = '',
+    enableSwitchProp = '',
     compact = false
   }) {
     const kfOpts = KeyframeEngine.getTimelineKeyframeFilterOpts(layer);
@@ -10040,8 +10355,15 @@ export class PanelsUI {
               </div>
             </div>
           </div>
-          <div class="d-flex align-items-center gap-1 flex-shrink-0">
-            ${disabled && enableBtnId ? `
+          <div class="d-flex align-items-center gap-2 flex-shrink-0">
+            ${enableSwitchProp ? `
+              <button type="button" class="btn btn-xs mf-prec-kf-btn ${hasActiveKf ? 'btn-info text-dark' : 'btn-outline-info'}" data-tkf-diamond="${activeKfProp}" title="Toggle Keyframe Warna @ F${frame}">
+                <i class="bi ${hasActiveKf ? 'bi-diamond-fill' : 'bi-diamond'}"></i>
+              </button>
+              <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" id="chk_${cardId}_${compact ? 'c' : 'f'}" data-tkf-bool="${enableSwitchProp}" ${!disabled ? 'checked' : ''} aria-label="Aktifkan ${this.esc(title)}" />
+              </div>
+            ` : (disabled && enableBtnId ? `
               <button type="button" id="${enableBtnId}" class="btn btn-xs btn-warning text-dark fw-bold py-1 px-2">
                 <i class="bi bi-toggle-on me-1"></i>Aktifkan
               </button>
@@ -10049,21 +10371,21 @@ export class PanelsUI {
               <button type="button" class="btn btn-xs mf-prec-kf-btn ${hasActiveKf ? 'btn-info text-dark' : 'btn-outline-info'}" data-tkf-diamond="${activeKfProp}" title="Toggle Keyframe Warna @ F${frame}">
                 <i class="bi ${hasActiveKf ? 'bi-diamond-fill' : 'bi-diamond'}"></i>
               </button>
-            `}
+            `)}
           </div>
         </div>
 
         ${disabled && lockedReason ? `
           <div class="small text-warning mb-2" style="font-size:0.68rem;">
-            <i class="bi bi-lock-fill me-1"></i>${this.esc(lockedReason)}
+            <i class="bi bi-info-circle me-1"></i>${this.esc(lockedReason)}
           </div>
         ` : ''}
 
         ${gradToggleProp && gradColor2Prop ? `
           <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap mb-2">
             <div class="btn-group btn-group-sm mf-color-mode-switch" role="group" aria-label="Mode Warna">
-              <button type="button" class="btn btn-xs ${!gradEnabled ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'}" data-grad-mode="solid" data-grad-prop="${gradToggleProp}" ${disabled ? 'disabled' : ''}>Solid</button>
-              <button type="button" class="btn btn-xs ${gradEnabled ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'}" data-grad-mode="gradient" data-grad-prop="${gradToggleProp}" ${disabled ? 'disabled' : ''}>
+              <button type="button" class="btn btn-xs ${!gradEnabled ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'}" data-grad-mode="solid" data-grad-prop="${gradToggleProp}">Solid</button>
+              <button type="button" class="btn btn-xs ${gradEnabled ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'}" data-grad-mode="gradient" data-grad-prop="${gradToggleProp}">
                 <i class="bi bi-rainbow me-1"></i>Gradient
               </button>
             </div>
@@ -10241,6 +10563,9 @@ export class PanelsUI {
         const hex = btn.dataset.paletteHex;
         if (!prop || !hex) return;
         this.app.setTextInspectorProp(layer, prop, hex, true);
+        if (prop === 'strokeColor' || prop === 'strokeGradientColor2') {
+          this.app.setTextInspectorProp(layer, 'outlineEnabled', true, false);
+        }
         if (prop === 'shadowColor') this.app.setTextInspectorProp(layer, 'shadowEnabled', true, false);
         if (prop === 'glowColor') this.app.setTextInspectorProp(layer, 'glowEnabled', true, false);
         this.renderTextKeyframePanel({ force: true });
@@ -10253,6 +10578,9 @@ export class PanelsUI {
         const isGrad = btn.dataset.gradMode === 'gradient';
         if (!prop) return;
         this.app.setTextInspectorProp(layer, prop, isGrad, true);
+        if (prop === 'strokeGradientEnabled') {
+          this.app.setTextInspectorProp(layer, 'outlineEnabled', true, false);
+        }
         this.renderTextKeyframePanel({ force: true });
       });
     });
@@ -10456,8 +10784,9 @@ export class PanelsUI {
               layer,
               frame,
               disabled: !outlineActive,
-              lockedReason: 'Outline sedang OFF. Tekan Aktifkan untuk memberi warna & gradient outline.',
+              lockedReason: 'Ketuk warna di bawah atau aktifkan switch untuk menyalakan Outline.',
               enableBtnId: 'btnDrawerEnableOutline',
+              enableSwitchProp: 'outlineEnabled',
               compact: true
             })}
             ${outlineActive && strokeWidthSpec ? `<div class="mt-2">${renderSliderCardsHtml([strokeWidthSpec])}</div>` : ''}
@@ -10648,8 +10977,9 @@ export class PanelsUI {
             layer,
             frame,
             disabled: !outlineActive,
-            lockedReason: 'Outline sedang OFF. Aktifkan toggle Outline di tab Typography (atau tekan tombol di kanan) untuk mengatur warna & gradient outline.',
-            enableBtnId: 'btnSettEnableOutline'
+            lockedReason: 'Ketuk warna di bawah atau aktifkan switch Outline di kanan untuk mengatur warna & gradient.',
+            enableBtnId: 'btnSettEnableOutline',
+            enableSwitchProp: 'outlineEnabled'
           })}
           ${this._renderCapCutShadowCardHtml({
             layer,
@@ -10751,6 +11081,7 @@ export class PanelsUI {
     // Multi-tab switch
     body.querySelectorAll('[data-text-kf-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        this._isScrubbingTextKf = false;
         this.activeTextKfTab = btn.dataset.textKfTab;
         this.renderTextKeyframePanel({ force: true });
       });

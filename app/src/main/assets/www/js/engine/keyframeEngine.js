@@ -306,8 +306,64 @@ export const ANIMATION_PRESETS = [
   { id: 'swayFloat', cat: 'combo', label: 'Goyang Halus', icon: 'bi-wind' },
   { id: 'bounceFallLoop', cat: 'combo', label: 'Lompat Beat', icon: 'bi-music-note-beamed' },
   { id: 'float3D', cat: 'combo', label: '3D Float', icon: 'bi-badge-3d' },
-  { id: 'seqHeroShowcase', cat: 'combo', label: 'Showcase Multi', icon: 'bi-layers-half', multiStage: true }
+  { id: 'seqHeroShowcase', cat: 'combo', label: 'Showcase Multi', icon: 'bi-layers-half', multiStage: true },
+  // 10 NEW IN Presets
+  { id: 'sparkBurstIn', cat: 'in', label: 'Percikan Masuk', icon: 'bi-stars' },
+  { id: 'stardustRiseIn', cat: 'in', label: 'Bintang Naik', icon: 'bi-magic' },
+  { id: 'flipCardX3DIn', cat: 'in', label: 'Kartu 3D X In', icon: 'bi-badge-3d' },
+  { id: 'doorSwing3DIn', cat: 'in', label: 'Pintu 3D In', icon: 'bi-door-open' },
+  { id: 'vortexSpiralIn', cat: 'in', label: 'Pusaran 3D In', icon: 'bi-tornado' },
+  { id: 'glitchFlickerIn', cat: 'in', label: 'Glitch Kilat In', icon: 'bi-lightning-charge' },
+  { id: 'elasticDropIn', cat: 'in', label: 'Jatuh Membal', icon: 'bi-arrow-down-circle' },
+  { id: 'depthZoom3DIn', cat: 'in', label: 'Terbang Maju 3D', icon: 'bi-badge-3d' },
+  { id: 'cometTrailIn', cat: 'in', label: 'Jejak Komet In', icon: 'bi-fire' },
+  { id: 'rollTumble3DIn', cat: 'in', label: 'Guling 3D In', icon: 'bi-arrow-clockwise' },
+  // 10 NEW OUT Presets
+  { id: 'shatterParticleOut', cat: 'out', label: 'Hancur Partikel', icon: 'bi-stars' },
+  { id: 'emberDissolveOut', cat: 'out', label: 'Debu Bara Out', icon: 'bi-fire' },
+  { id: 'flipCardX3DOut', cat: 'out', label: 'Kartu 3D X Out', icon: 'bi-badge-3d' },
+  { id: 'doorSwing3DOut', cat: 'out', label: 'Pintu 3D Out', icon: 'bi-door-closed' },
+  { id: 'vortexSuckOut', cat: 'out', label: 'Hisap Pusaran', icon: 'bi-tornado' },
+  { id: 'glitchVanishOut', cat: 'out', label: 'Glitch Hilang', icon: 'bi-lightning-charge' },
+  { id: 'blackHolePullOut', cat: 'out', label: 'Lubang Hitam', icon: 'bi-disc' },
+  { id: 'depthFlyAway3DOut', cat: 'out', label: 'Terbang Jauh 3D', icon: 'bi-badge-3d' },
+  { id: 'meteorDropOut', cat: 'out', label: 'Meteor Jatuh', icon: 'bi-meteor' },
+  { id: 'rollTumble3DOut', cat: 'out', label: 'Guling 3D Out', icon: 'bi-arrow-counterclockwise' },
+  // 10 NEW LOOP Presets
+  { id: 'particleOrbitLoop', cat: 'combo', label: 'Orbit Partikel', icon: 'bi-globe2' },
+  { id: 'sparkleAuraLoop', cat: 'combo', label: 'Aura Kilau', icon: 'bi-stars' },
+  { id: 'confettiRainLoop', cat: 'combo', label: 'Hujan Konfeti', icon: 'bi-balloon' },
+  { id: 'turntable3DLoop', cat: 'combo', label: 'Putar 3D Y', icon: 'bi-badge-3d' },
+  { id: 'gyroCube3DLoop', cat: 'combo', label: 'Giroskop 3D', icon: 'bi-box' },
+  { id: 'levitateOrbit3DLoop', cat: 'combo', label: 'Melayang 3D Pro', icon: 'bi-badge-3d' },
+  { id: 'shockwavePulseLoop', cat: 'combo', label: 'Denyut Kejut', icon: 'bi-bullseye' },
+  { id: 'neonStrobeLoop', cat: 'combo', label: 'Strobo Neon', icon: 'bi-lightning' },
+  { id: 'fireflySwarmLoop', cat: 'combo', label: 'Kunang-Kunang', icon: 'bi-brightness-high' },
+  { id: 'pendulum3DLoop', cat: 'combo', label: 'Ayun 3D', icon: 'bi-stopwatch' }
 ];
+
+export const PARTICLE_ANIMATION_SPECS = {
+  sparkBurstIn: { cat: 'in', mode: 'burstOut', shape: 'spark', count: 28, palette: ['#facc15', '#a3ff12', '#ffffff', '#fb923c'], glow: 0.9 },
+  stardustRiseIn: { cat: 'in', mode: 'riseUp', shape: 'star', count: 24, palette: ['#38bdf8', '#e0f2fe', '#a78bfa', '#ffffff'], glow: 0.85 },
+  vortexSpiralIn: { cat: 'in', mode: 'spiralIn', shape: 'spark', count: 30, palette: ['#22d3ee', '#818cf8', '#c084fc', '#ffffff'], glow: 0.9 },
+  glitchFlickerIn: { cat: 'in', mode: 'glitchJitter', shape: 'shard', count: 22, palette: ['#f43f5e', '#22d3ee', '#a3ff12', '#ffffff'], glow: 0.7 },
+  cometTrailIn: { cat: 'in', mode: 'trailDiagIn', shape: 'ember', count: 26, palette: ['#fb923c', '#facc15', '#fef08a', '#ffffff'], glow: 0.95 },
+
+  shatterParticleOut: { cat: 'out', mode: 'shatter', shape: 'shard', count: 34, palette: ['#facc15', '#f472b6', '#38bdf8', '#ffffff'], glow: 0.75 },
+  emberDissolveOut: { cat: 'out', mode: 'emberRise', shape: 'ember', count: 28, palette: ['#fb923c', '#f97316', '#fde047', '#f43f5e'], glow: 0.9 },
+  vortexSuckOut: { cat: 'out', mode: 'spiralIn', shape: 'spark', count: 32, palette: ['#22d3ee', '#a855f7', '#38bdf8', '#ffffff'], glow: 0.9 },
+  glitchVanishOut: { cat: 'out', mode: 'glitchJitter', shape: 'shard', count: 24, palette: ['#f43f5e', '#00f5d4', '#facc15', '#ffffff'], glow: 0.75 },
+  blackHolePullOut: { cat: 'out', mode: 'implodeDark', shape: 'ember', count: 32, palette: ['#9333ea', '#6366f1', '#c084fc', '#e879f9'], glow: 0.85 },
+  meteorDropOut: { cat: 'out', mode: 'meteorFall', shape: 'ember', count: 26, palette: ['#f97316', '#facc15', '#ef4444', '#ffffff'], glow: 0.95 },
+
+  particleOrbitLoop: { cat: 'combo', mode: 'orbit3d', shape: 'ember', count: 22, palette: ['#38bdf8', '#a3ff12', '#818cf8', '#ffffff'], glow: 0.9 },
+  sparkleAuraLoop: { cat: 'combo', mode: 'aura', shape: 'star', count: 24, palette: ['#fde047', '#ffffff', '#a3ff12', '#38bdf8'], glow: 0.9 },
+  confettiRainLoop: { cat: 'combo', mode: 'confetti', shape: 'confetti', count: 28, palette: ['#f472b6', '#facc15', '#38bdf8', '#a3ff12', '#c084fc'], glow: 0.25 },
+  levitateOrbit3DLoop: { cat: 'combo', mode: 'orbit3d', shape: 'star', count: 18, palette: ['#a3ff12', '#69f0ae', '#38bdf8', '#ffffff'], glow: 0.85 },
+  shockwavePulseLoop: { cat: 'combo', mode: 'ringPulse', shape: 'spark', count: 26, palette: ['#fb7185', '#facc15', '#ffffff', '#38bdf8'], glow: 0.9 },
+  neonStrobeLoop: { cat: 'combo', mode: 'strobeBurst', shape: 'spark', count: 20, palette: ['#00f5d4', '#a3ff12', '#f43f5e', '#ffffff'], glow: 0.95 },
+  fireflySwarmLoop: { cat: 'combo', mode: 'firefly', shape: 'ember', count: 20, palette: ['#fbbf24', '#a3ff12', '#fef08a', '#34d399'], glow: 0.95 }
+};
 
 export const KeyframeEngine = {
   ensurePropTrack(target, prop) {
@@ -1065,7 +1121,17 @@ export const KeyframeEngine = {
       swingIn: 'swingOut',
       popUp: 'zoomOut',
       seqDramaticStage: 'seqWhipBounceOut',
-      seqSlidePopLock: 'seqWhipBounceOut'
+      seqSlidePopLock: 'seqWhipBounceOut',
+      sparkBurstIn: 'shatterParticleOut',
+      stardustRiseIn: 'emberDissolveOut',
+      flipCardX3DIn: 'flipCardX3DOut',
+      doorSwing3DIn: 'doorSwing3DOut',
+      vortexSpiralIn: 'vortexSuckOut',
+      glitchFlickerIn: 'glitchVanishOut',
+      elasticDropIn: 'meteorDropOut',
+      depthZoom3DIn: 'depthFlyAway3DOut',
+      cometTrailIn: 'meteorDropOut',
+      rollTumble3DIn: 'rollTumble3DOut'
     };
     if (inPresetId && map[inPresetId]) {
       return map[inPresetId];
@@ -1371,6 +1437,7 @@ export const KeyframeEngine = {
     const baseRot = base.rotation ?? 0;
     const baseRotX = base.rotX ?? 0;
     const baseRotY = base.rotY ?? 0;
+    const baseZ = base.z ?? 0;
     const fullEnd = Math.round(layer.endFrame);
     const tagOpts = { presetTag: cat };
     const sk = (prop, f, val, easing = 'easeInOut') =>
@@ -2123,6 +2190,419 @@ export const KeyframeEngine = {
         sk('rotation', end, baseRot, 'linear');
         break;
       }
+
+      // 10 NEW IN ANIMATIONS (Particle + 3D + Dynamic)
+      case 'sparkBurstIn': {
+        const span = Math.max(4, end - start);
+        const m1 = start + Math.max(1, Math.round(span * 0.56));
+        sk('scaleX', start, Math.max(0.14, baseScaleX * 0.2), 'easeOutBack');
+        sk('scaleY', start, Math.max(0.14, baseScaleY * 0.2), 'easeOutBack');
+        sk('scaleX', m1, baseScaleX * 1.18, 'sineInOut');
+        sk('scaleY', m1, baseScaleY * 1.18, 'sineInOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('scaleY', end, baseScaleY, 'linear');
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
+        break;
+      }
+      case 'stardustRiseIn':
+        sk('y', start, baseY + Math.round(projectHeight * 0.16), 'expoOut');
+        sk('y', end, baseY, 'linear');
+        sk('scaleX', start, baseScaleX * 0.84, 'easeOut');
+        sk('scaleY', start, baseScaleY * 0.84, 'easeOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('scaleY', end, baseScaleY, 'linear');
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
+        break;
+      case 'flipCardX3DIn': {
+        const mid = start + Math.max(1, Math.round((end - start) * 0.65));
+        sk('rotX', start, baseRotX - 88, 'easeOutBack');
+        sk('rotX', end, baseRotX, 'linear');
+        sk('z', start, baseZ - 140, 'expoOut');
+        sk('z', mid, baseZ + 38, 'sineInOut');
+        sk('z', end, baseZ, 'linear');
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
+        break;
+      }
+      case 'doorSwing3DIn':
+        sk('rotY', start, baseRotY - 84, 'easeOutBack');
+        sk('rotY', end, baseRotY, 'linear');
+        sk('x', start, baseX - Math.round(projectWidth * 0.08), 'expoOut');
+        sk('x', end, baseX, 'linear');
+        sk('z', start, baseZ + 90, 'expoOut');
+        sk('z', end, baseZ, 'linear');
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
+        break;
+      case 'vortexSpiralIn':
+        sk('rotation', start, baseRot - 260, 'expoOut');
+        sk('rotation', end, baseRot, 'linear');
+        sk('rotY', start, baseRotY + 65, 'expoOut');
+        sk('rotY', end, baseRotY, 'linear');
+        sk('rotX', start, baseRotX - 24, 'expoOut');
+        sk('rotX', end, baseRotX, 'linear');
+        sk('scaleX', start, Math.max(0.12, baseScaleX * 0.18), 'easeOutBack');
+        sk('scaleY', start, Math.max(0.12, baseScaleY * 0.18), 'easeOutBack');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('scaleY', end, baseScaleY, 'linear');
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
+        break;
+      case 'glitchFlickerIn': {
+        const span = Math.max(5, end - start);
+        const s1 = start + Math.max(1, Math.round(span * 0.22));
+        const s2 = start + Math.max(2, Math.round(span * 0.44));
+        const s3 = start + Math.max(3, Math.round(span * 0.68));
+        sk('x', start, baseX - 28, 'hold');
+        sk('x', s1, baseX + 22, 'hold');
+        sk('x', s2, baseX - 12, 'easeOut');
+        sk('x', s3, baseX + 5, 'easeOut');
+        sk('x', end, baseX, 'linear');
+        sk('scaleX', start, baseScaleX * 1.18, 'easeOut');
+        sk('scaleX', s2, baseScaleX * 0.92, 'easeOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('opacity', start, 0, 'hold');
+        sk('opacity', s1, baseOp * 0.9, 'hold');
+        sk('opacity', s2, baseOp * 0.35, 'easeOut');
+        sk('opacity', s3, baseOp, 'linear');
+        break;
+      }
+      case 'elasticDropIn': {
+        const span = Math.max(5, end - start);
+        const s1 = start + Math.max(1, Math.round(span * 0.50));
+        const s2 = Math.min(end - 1, Math.max(s1 + 1, start + Math.round(span * 0.76)));
+        sk('y', start, baseY - Math.round(projectHeight * 0.26), 'expoOut');
+        sk('y', s1, baseY + 14, 'sineInOut');
+        sk('y', s2, baseY - 6, 'sineInOut');
+        sk('y', end, baseY, 'linear');
+        sk('scaleX', start, baseScaleX * 0.82, 'easeOut');
+        sk('scaleX', s1, baseScaleX * 1.22, 'sineInOut');
+        sk('scaleX', s2, baseScaleX * 0.94, 'sineInOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('scaleY', start, baseScaleY * 1.24, 'easeOut');
+        sk('scaleY', s1, baseScaleY * 0.80, 'sineInOut');
+        sk('scaleY', s2, baseScaleY * 1.07, 'sineInOut');
+        sk('scaleY', end, baseScaleY, 'linear');
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', Math.min(end, start + Math.max(3, Math.round(span * 0.35))), baseOp, 'linear');
+        break;
+      }
+      case 'depthZoom3DIn':
+        sk('z', start, baseZ - 760, 'expoOut');
+        sk('z', end, baseZ, 'linear');
+        sk('rotX', start, baseRotX + 26, 'expoOut');
+        sk('rotX', end, baseRotX, 'linear');
+        sk('scaleX', start, baseScaleX * 0.45, 'expoOut');
+        sk('scaleY', start, baseScaleY * 0.45, 'expoOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('scaleY', end, baseScaleY, 'linear');
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
+        break;
+      case 'cometTrailIn':
+        sk('x', start, baseX - Math.round(projectWidth * 0.48), 'expoOut');
+        sk('x', end, baseX, 'linear');
+        sk('y', start, baseY - Math.round(projectHeight * 0.28), 'expoOut');
+        sk('y', end, baseY, 'linear');
+        sk('rotation', start, baseRot - 18, 'expoOut');
+        sk('rotation', end, baseRot, 'linear');
+        sk('scaleX', start, baseScaleX * 0.62, 'expoOut');
+        sk('scaleY', start, baseScaleY * 0.62, 'expoOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('scaleY', end, baseScaleY, 'linear');
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
+        break;
+      case 'rollTumble3DIn':
+        sk('x', start, baseX - Math.round(projectWidth * 0.45), 'expoOut');
+        sk('x', end, baseX, 'linear');
+        sk('rotation', start, baseRot - 220, 'expoOut');
+        sk('rotation', end, baseRot, 'linear');
+        sk('rotY', start, baseRotY - 60, 'expoOut');
+        sk('rotY', end, baseRotY, 'linear');
+        sk('rotX', start, baseRotX + 22, 'expoOut');
+        sk('rotX', end, baseRotX, 'linear');
+        sk('opacity', start, 0, 'easeOut');
+        sk('opacity', inFadeEnd, baseOp, 'linear');
+        break;
+
+      // 10 NEW OUT ANIMATIONS (Particle + 3D + Dynamic)
+      case 'shatterParticleOut': {
+        const span = Math.max(4, outEnd - outStart);
+        const m1 = outStart + Math.max(1, Math.round(span * 0.30));
+        sk('scaleX', outStart, baseScaleX, 'easeOut');
+        sk('scaleX', m1, baseScaleX * 1.15, 'anticipate');
+        sk('scaleX', outEnd, Math.max(0.08, baseScaleX * 0.22), 'linear');
+        sk('scaleY', outStart, baseScaleY, 'easeOut');
+        sk('scaleY', m1, baseScaleY * 1.15, 'anticipate');
+        sk('scaleY', outEnd, Math.max(0.08, baseScaleY * 0.22), 'linear');
+        sk('rotation', outStart, baseRot, 'easeIn');
+        sk('rotation', outEnd, baseRot + 16, 'linear');
+        sk('opacity', outStart, baseOp, 'hold');
+        sk('opacity', m1, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+      }
+      case 'emberDissolveOut':
+        sk('y', outStart, baseY, 'easeIn');
+        sk('y', outEnd, baseY - Math.round(projectHeight * 0.16), 'linear');
+        sk('scaleX', outStart, baseScaleX, 'easeIn');
+        sk('scaleY', outStart, baseScaleY, 'easeIn');
+        sk('scaleX', outEnd, baseScaleX * 0.82, 'linear');
+        sk('scaleY', outEnd, baseScaleY * 0.82, 'linear');
+        sk('opacity', outStart, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+      case 'flipCardX3DOut':
+        sk('rotX', outStart, baseRotX, 'expoIn');
+        sk('rotX', outEnd, baseRotX + 88, 'linear');
+        sk('z', outStart, baseZ, 'expoIn');
+        sk('z', outEnd, baseZ - 140, 'linear');
+        sk('opacity', outFadeStart, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+      case 'doorSwing3DOut':
+        sk('rotY', outStart, baseRotY, 'expoIn');
+        sk('rotY', outEnd, baseRotY + 84, 'linear');
+        sk('x', outStart, baseX, 'expoIn');
+        sk('x', outEnd, baseX + Math.round(projectWidth * 0.08), 'linear');
+        sk('z', outStart, baseZ, 'expoIn');
+        sk('z', outEnd, baseZ + 90, 'linear');
+        sk('opacity', outFadeStart, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+      case 'vortexSuckOut':
+        sk('rotation', outStart, baseRot, 'expoIn');
+        sk('rotation', outEnd, baseRot + 260, 'linear');
+        sk('rotY', outStart, baseRotY, 'expoIn');
+        sk('rotY', outEnd, baseRotY - 65, 'linear');
+        sk('scaleX', outStart, baseScaleX, 'expoIn');
+        sk('scaleY', outStart, baseScaleY, 'expoIn');
+        sk('scaleX', outEnd, 0.06, 'linear');
+        sk('scaleY', outEnd, 0.06, 'linear');
+        sk('opacity', outFadeStart, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+      case 'glitchVanishOut': {
+        const span = Math.max(5, outEnd - outStart);
+        const s1 = outStart + Math.max(1, Math.round(span * 0.30));
+        const s2 = outStart + Math.max(2, Math.round(span * 0.58));
+        const s3 = Math.min(outEnd - 1, Math.max(s2 + 1, outStart + Math.round(span * 0.80)));
+        sk('x', outStart, baseX, 'hold');
+        sk('x', s1, baseX + 24, 'hold');
+        sk('x', s2, baseX - 28, 'easeIn');
+        sk('x', outEnd, baseX + 16, 'linear');
+        sk('scaleX', outStart, baseScaleX, 'easeIn');
+        sk('scaleX', s2, baseScaleX * 1.18, 'easeIn');
+        sk('scaleX', outEnd, Math.max(0.1, baseScaleX * 0.25), 'linear');
+        sk('scaleY', outStart, baseScaleY, 'easeIn');
+        sk('scaleY', outEnd, Math.max(0.08, baseScaleY * 0.22), 'linear');
+        sk('opacity', outStart, baseOp, 'hold');
+        sk('opacity', s1, baseOp * 0.8, 'hold');
+        sk('opacity', s3, baseOp * 0.45, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+      }
+      case 'blackHolePullOut':
+        sk('z', outStart, baseZ, 'expoIn');
+        sk('z', outEnd, baseZ - 480, 'linear');
+        sk('rotation', outStart, baseRot, 'expoIn');
+        sk('rotation', outEnd, baseRot - 280, 'linear');
+        sk('scaleX', outStart, baseScaleX, 'expoIn');
+        sk('scaleY', outStart, baseScaleY, 'expoIn');
+        sk('scaleX', outEnd, 0.05, 'linear');
+        sk('scaleY', outEnd, 0.05, 'linear');
+        sk('opacity', outFadeStart, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+      case 'depthFlyAway3DOut':
+        sk('z', outStart, baseZ, 'expoIn');
+        sk('z', outEnd, baseZ - 760, 'linear');
+        sk('rotX', outStart, baseRotX, 'expoIn');
+        sk('rotX', outEnd, baseRotX - 26, 'linear');
+        sk('scaleX', outStart, baseScaleX, 'expoIn');
+        sk('scaleY', outStart, baseScaleY, 'expoIn');
+        sk('scaleX', outEnd, baseScaleX * 0.42, 'linear');
+        sk('scaleY', outEnd, baseScaleY * 0.42, 'linear');
+        sk('opacity', outFadeStart, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+      case 'meteorDropOut':
+        sk('x', outStart, baseX, 'expoIn');
+        sk('x', outEnd, baseX + Math.round(projectWidth * 0.36), 'linear');
+        sk('y', outStart, baseY, 'expoIn');
+        sk('y', outEnd, baseY + Math.round(projectHeight * 0.42), 'linear');
+        sk('rotation', outStart, baseRot, 'expoIn');
+        sk('rotation', outEnd, baseRot + 18, 'linear');
+        sk('scaleX', outStart, baseScaleX, 'expoIn');
+        sk('scaleY', outStart, baseScaleY, 'expoIn');
+        sk('scaleX', outEnd, baseScaleX * 0.55, 'linear');
+        sk('scaleY', outEnd, baseScaleY * 0.55, 'linear');
+        sk('opacity', outFadeStart, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+      case 'rollTumble3DOut':
+        sk('x', outStart, baseX, 'expoIn');
+        sk('x', outEnd, baseX + Math.round(projectWidth * 0.45), 'linear');
+        sk('rotation', outStart, baseRot, 'expoIn');
+        sk('rotation', outEnd, baseRot + 220, 'linear');
+        sk('rotY', outStart, baseRotY, 'expoIn');
+        sk('rotY', outEnd, baseRotY + 60, 'linear');
+        sk('rotX', outStart, baseRotX, 'expoIn');
+        sk('rotX', outEnd, baseRotX - 22, 'linear');
+        sk('opacity', outFadeStart, baseOp, 'easeIn');
+        sk('opacity', outEnd, 0, 'linear');
+        break;
+
+      // 10 NEW LOOP (COMBO) ANIMATIONS (Particle + 3D + Dynamic)
+      case 'particleOrbitLoop': {
+        const span = Math.max(4, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.25));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.75)));
+        sk('y', start, baseY, 'sineInOut');
+        sk('y', t1, baseY - 9, 'sineInOut');
+        sk('y', t2, baseY + 9, 'sineInOut');
+        sk('y', end, baseY, 'linear');
+        sk('rotY', start, baseRotY, 'sineInOut');
+        sk('rotY', t1, baseRotY - 12, 'sineInOut');
+        sk('rotY', t2, baseRotY + 12, 'sineInOut');
+        sk('rotY', end, baseRotY, 'linear');
+        break;
+      }
+      case 'sparkleAuraLoop': {
+        const span = Math.max(4, end - start);
+        const mid = start + Math.max(1, Math.round(span * 0.5));
+        sk('scaleX', start, baseScaleX, 'sineInOut');
+        sk('scaleY', start, baseScaleY, 'sineInOut');
+        sk('scaleX', mid, baseScaleX * 1.07, 'sineInOut');
+        sk('scaleY', mid, baseScaleY * 1.07, 'sineInOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('scaleY', end, baseScaleY, 'linear');
+        break;
+      }
+      case 'confettiRainLoop': {
+        const span = Math.max(4, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.25));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.75)));
+        sk('rotation', start, baseRot, 'sineInOut');
+        sk('rotation', t1, baseRot - 4.5, 'sineInOut');
+        sk('rotation', t2, baseRot + 4.5, 'sineInOut');
+        sk('rotation', end, baseRot, 'linear');
+        sk('y', start, baseY, 'sineInOut');
+        sk('y', t1, baseY - 7, 'sineInOut');
+        sk('y', t2, baseY + 7, 'sineInOut');
+        sk('y', end, baseY, 'linear');
+        break;
+      }
+      case 'turntable3DLoop':
+        sk('rotY', start, baseRotY, 'linear');
+        sk('rotY', end, baseRotY + 360, 'linear');
+        break;
+      case 'gyroCube3DLoop': {
+        const span = Math.max(6, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.33));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.67)));
+        sk('rotX', start, baseRotX, 'sineInOut');
+        sk('rotX', t1, baseRotX + 20, 'sineInOut');
+        sk('rotX', t2, baseRotX - 18, 'sineInOut');
+        sk('rotX', end, baseRotX, 'linear');
+        sk('rotY', start, baseRotY, 'sineInOut');
+        sk('rotY', t1, baseRotY - 22, 'sineInOut');
+        sk('rotY', t2, baseRotY + 22, 'sineInOut');
+        sk('rotY', end, baseRotY, 'linear');
+        sk('z', start, baseZ, 'sineInOut');
+        sk('z', t1, baseZ + 38, 'sineInOut');
+        sk('z', t2, baseZ - 26, 'sineInOut');
+        sk('z', end, baseZ, 'linear');
+        break;
+      }
+      case 'levitateOrbit3DLoop': {
+        const span = Math.max(4, end - start);
+        const mid = start + Math.max(1, Math.round(span * 0.5));
+        sk('y', start, baseY, 'sineInOut');
+        sk('y', mid, baseY - 16, 'sineInOut');
+        sk('y', end, baseY, 'linear');
+        sk('z', start, baseZ, 'sineInOut');
+        sk('z', mid, baseZ + 55, 'sineInOut');
+        sk('z', end, baseZ, 'linear');
+        sk('rotX', start, baseRotX, 'sineInOut');
+        sk('rotX', mid, baseRotX + 8, 'sineInOut');
+        sk('rotX', end, baseRotX, 'linear');
+        sk('rotY', start, baseRotY, 'sineInOut');
+        sk('rotY', mid, baseRotY - 10, 'sineInOut');
+        sk('rotY', end, baseRotY, 'linear');
+        break;
+      }
+      case 'shockwavePulseLoop': {
+        const span = Math.max(5, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.24));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.58)));
+        sk('scaleX', start, baseScaleX, 'expoOut');
+        sk('scaleY', start, baseScaleY, 'expoOut');
+        sk('scaleX', t1, baseScaleX * 1.16, 'sineInOut');
+        sk('scaleY', t1, baseScaleY * 1.16, 'sineInOut');
+        sk('scaleX', t2, baseScaleX * 0.98, 'sineInOut');
+        sk('scaleY', t2, baseScaleY * 0.98, 'sineInOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('scaleY', end, baseScaleY, 'linear');
+        break;
+      }
+      case 'neonStrobeLoop': {
+        const span = Math.max(5, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.25));
+        const t2 = start + Math.max(2, Math.round(span * 0.50));
+        const t3 = Math.min(end - 1, Math.max(t2 + 1, start + Math.round(span * 0.75)));
+        sk('opacity', start, baseOp, 'sineInOut');
+        sk('opacity', t1, Math.max(0.2, baseOp * 0.72), 'sineInOut');
+        sk('opacity', t2, baseOp, 'sineInOut');
+        sk('opacity', t3, Math.max(0.2, baseOp * 0.76), 'sineInOut');
+        sk('opacity', end, baseOp, 'linear');
+        sk('scaleX', start, baseScaleX, 'sineInOut');
+        sk('scaleY', start, baseScaleY, 'sineInOut');
+        sk('scaleX', t1, baseScaleX * 1.07, 'sineInOut');
+        sk('scaleY', t1, baseScaleY * 1.07, 'sineInOut');
+        sk('scaleX', t2, baseScaleX, 'sineInOut');
+        sk('scaleY', t2, baseScaleY, 'sineInOut');
+        sk('scaleX', t3, baseScaleX * 1.05, 'sineInOut');
+        sk('scaleY', t3, baseScaleY * 1.05, 'sineInOut');
+        sk('scaleX', end, baseScaleX, 'linear');
+        sk('scaleY', end, baseScaleY, 'linear');
+        break;
+      }
+      case 'fireflySwarmLoop': {
+        const span = Math.max(4, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.35));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.7)));
+        sk('x', start, baseX, 'sineInOut');
+        sk('x', t1, baseX - 10, 'sineInOut');
+        sk('x', t2, baseX + 10, 'sineInOut');
+        sk('x', end, baseX, 'linear');
+        sk('y', start, baseY, 'sineInOut');
+        sk('y', t1, baseY - 8, 'sineInOut');
+        sk('y', t2, baseY + 6, 'sineInOut');
+        sk('y', end, baseY, 'linear');
+        break;
+      }
+      case 'pendulum3DLoop': {
+        const span = Math.max(4, end - start);
+        const t1 = start + Math.max(1, Math.round(span * 0.25));
+        const t2 = Math.min(end - 1, Math.max(t1 + 1, start + Math.round(span * 0.75)));
+        sk('rotY', start, baseRotY, 'sineInOut');
+        sk('rotY', t1, baseRotY - 24, 'sineInOut');
+        sk('rotY', t2, baseRotY + 24, 'sineInOut');
+        sk('rotY', end, baseRotY, 'linear');
+        sk('rotation', start, baseRot, 'sineInOut');
+        sk('rotation', t1, baseRot - 8, 'sineInOut');
+        sk('rotation', t2, baseRot + 8, 'sineInOut');
+        sk('rotation', end, baseRot, 'linear');
+        sk('z', start, baseZ, 'sineInOut');
+        sk('z', t1, baseZ + 28, 'sineInOut');
+        sk('z', t2, baseZ + 28, 'sineInOut');
+        sk('z', end, baseZ, 'linear');
+        break;
+      }
     }
     // Fit an integer number of Loop ('combo') cycles cleanly across [loopWin.start .. loopWin.end]
     // so every loop ends cleanly at rest pose right before Out (zero cutoff or seam jump).
@@ -2152,7 +2632,7 @@ export const KeyframeEngine = {
           }
         }
         for (const [prop, seed] of propSeeds.entries()) {
-          const isRotateCont = presetId === 'rotate360' && prop === 'rotation';
+          const isRotateCont = (presetId === 'rotate360' && prop === 'rotation') || (presetId === 'turntable3DLoop' && prop === 'rotY');
           let lastWrittenF = loopWin.start - 1;
           for (let c = 0; c < numCycles; c++) {
             const cStart = c === 0
@@ -2456,5 +2936,235 @@ export const KeyframeEngine = {
       }
     }
     return pastedRefs;
+  },
+
+  hasParticleAnimation(layer) {
+    if (!layer) return false;
+    return Boolean(
+      (layer.presetInId && PARTICLE_ANIMATION_SPECS[layer.presetInId]) ||
+      (layer.presetOutId && PARTICLE_ANIMATION_SPECS[layer.presetOutId]) ||
+      (layer.presetComboId && PARTICLE_ANIMATION_SPECS[layer.presetComboId])
+    );
+  },
+
+  /**
+   * Evaluates deterministic per-frame particles for particle-enabled In/Out/Loop animations.
+   * Coordinates returned are in local pixels relative to the layer center (X right, Y down, Z toward viewer).
+   */
+  evaluateAnimationParticles(layer, frame, projectWidth = 1280, projectHeight = 720, fps = 30, layerW = 320, layerH = 240) {
+    if (!layer || !this.hasParticleAnimation(layer)) return [];
+    const f = Number(frame);
+    const clipStart = Math.round(layer.startFrame ?? 0);
+    const clipEnd = Math.max(clipStart + 2, Math.round(layer.endFrame ?? (clipStart + 24)));
+    if (!Number.isFinite(f) || f < clipStart || f > clipEnd) return [];
+
+    const safeFps = Math.max(1, Number(fps) || 30);
+    const spanW = Math.max(80, Math.min(Math.max(projectWidth, 1280) * 1.15, Number(layerW) || 320));
+    const spanH = Math.max(60, Math.min(Math.max(projectHeight, 720) * 1.15, Number(layerH) || 240));
+    const radiusBase = Math.max(64, Math.hypot(spanW, spanH) * 0.48);
+
+    const hash01 = (seed) => {
+      let x = Math.imul((seed | 0) ^ 0x9e3779b9, 0x85ebca6b);
+      x ^= x >>> 13;
+      x = Math.imul(x, 0xc2b2ae35);
+      x ^= x >>> 16;
+      return (x >>> 0) / 4294967295;
+    };
+    const hexToRgb = (hex) => {
+      const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+      if (!m) return [1, 1, 1];
+      const n = parseInt(m[1], 16);
+      return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+    };
+
+    const emitForPreset = (presetId, cat, u, elapsedSec, outList) => {
+      const spec = PARTICLE_ANIMATION_SPECS[presetId];
+      if (!spec) return;
+      const count = spec.count || 24;
+      const pal = spec.palette || ['#ffffff'];
+      const mode = spec.mode;
+      const shape = spec.shape || 'spark';
+      const glow = spec.glow ?? 0.85;
+      const seedBase = String(layer.id || 'l').split('').reduce((acc, ch) => ((acc * 31 + ch.charCodeAt(0)) | 0), 17);
+
+      for (let i = 0; i < count; i++) {
+        const s0 = seedBase + i * 131 + (cat === 'in' ? 11 : (cat === 'out' ? 29 : 53));
+        const r1 = hash01(s0);
+        const r2 = hash01(s0 + 1);
+        const r3 = hash01(s0 + 2);
+        const r4 = hash01(s0 + 3);
+        const colorHex = pal[i % pal.length];
+        const colorRgb = hexToRgb(colorHex);
+
+        let x = 0;
+        let y = 0;
+        let z = 0;
+        let size = 10 + r3 * 16;
+        let alpha = 0;
+        let tilt = r4 * Math.PI * 2;
+
+        if (mode === 'burstOut' || mode === 'shatter') {
+          const ang = r1 * Math.PI * 2;
+          const speed = 0.55 + r2 * 0.95;
+          const easeU = mode === 'burstOut' ? (1 - Math.pow(1 - u, 2.2)) : Math.pow(u, 0.85);
+          const dist = (mode === 'burstOut' ? 0.12 : 0.08) * radiusBase + easeU * radiusBase * 1.15 * speed;
+          x = Math.cos(ang) * dist;
+          y = Math.sin(ang) * dist + (mode === 'shatter' ? easeU * easeU * radiusBase * 0.35 : 0);
+          z = (r3 - 0.5) * 140 * easeU;
+          size = (mode === 'shatter' ? 11 + r3 * 14 : 8 + r3 * 15) * (1.15 - easeU * 0.45);
+          alpha = Math.sin(Math.min(1, u) * Math.PI) * (0.72 + 0.28 * r4);
+          tilt += easeU * (r1 > 0.5 ? 4.2 : -4.2);
+        } else if (mode === 'riseUp' || mode === 'emberRise') {
+          const life = (u * 1.35 + r1 * 0.45) % 1;
+          const visFade = u < 0.15 ? (u / 0.15) : (u > 0.8 ? Math.max(0, (1 - u) / 0.2) : 1);
+          x = (r2 - 0.5) * spanW * 1.1 + Math.sin(elapsedSec * 3.1 + i) * 16;
+          y = spanH * 0.48 - life * spanH * 1.25;
+          z = (r3 - 0.5) * 120;
+          size = (7 + r4 * 12) * (1 - life * 0.35);
+          alpha = Math.sin(life * Math.PI) * visFade * (0.65 + 0.35 * r3);
+        } else if (mode === 'spiralIn') {
+          const prog = cat === 'out' ? u : (1 - u);
+          const baseAng = r1 * Math.PI * 2 + prog * 7.5;
+          const dist = Math.max(4, prog * radiusBase * (0.65 + r2 * 0.7));
+          x = Math.cos(baseAng) * dist;
+          y = Math.sin(baseAng) * dist;
+          z = (r3 - 0.5) * 160 * prog;
+          size = 8 + r4 * 14 * (0.4 + prog * 0.7);
+          alpha = Math.sin(Math.min(1, u) * Math.PI) * (0.75 + 0.25 * r2);
+          tilt = baseAng;
+        } else if (mode === 'glitchJitter') {
+          const step = Math.floor(u * 14 + i);
+          const jx = (hash01(s0 + step * 7) - 0.5) * spanW * 1.25;
+          const jy = (hash01(s0 + step * 11) - 0.5) * spanH * 1.1;
+          x = jx;
+          y = jy;
+          z = (r3 - 0.5) * 60;
+          size = 9 + r4 * 16;
+          const blink = hash01(s0 + step * 17) > 0.28 ? 1 : 0.2;
+          alpha = blink * Math.sin(Math.min(1, u) * Math.PI) * 0.9;
+          tilt = (i % 2 === 0) ? 0 : Math.PI * 0.5;
+        } else if (mode === 'trailDiagIn' || mode === 'meteorFall') {
+          const dirX = mode === 'trailDiagIn' ? -1 : 1;
+          const dirY = mode === 'trailDiagIn' ? -1 : 1;
+          const spread = (r1 - 0.5) * 0.65;
+          const lag = r2 * 0.55;
+          const tShift = Math.max(0, Math.min(1, u - lag * 0.35));
+          const progress = mode === 'trailDiagIn' ? (1 - tShift) : tShift;
+          x = dirX * progress * Math.max(spanW, projectWidth * 0.36) + spread * 75;
+          y = dirY * progress * Math.max(spanH, projectHeight * 0.28) - spread * 55;
+          z = (r3 - 0.5) * 90;
+          size = (9 + r4 * 14) * (1 - r2 * 0.45);
+          alpha = Math.sin(Math.min(1, u) * Math.PI) * (0.7 + 0.3 * r3);
+        } else if (mode === 'implodeDark') {
+          const inv = 1 - u;
+          const ang = r1 * Math.PI * 2 - u * 8.5;
+          const dist = Math.max(2, inv * radiusBase * (0.55 + r2 * 0.75));
+          x = Math.cos(ang) * dist;
+          y = Math.sin(ang) * dist;
+          z = -u * 380 + (r3 - 0.5) * 90;
+          size = (9 + r4 * 15) * (0.35 + inv * 0.75);
+          alpha = Math.sin(Math.min(1, u) * Math.PI) * 0.88;
+        } else if (mode === 'orbit3d') {
+          const speed = 1.6 + r2 * 1.4;
+          const ang = r1 * Math.PI * 2 + elapsedSec * speed;
+          const rx = radiusBase * (0.68 + r3 * 0.32);
+          const ry = spanH * (0.28 + r4 * 0.22);
+          x = Math.cos(ang) * rx;
+          y = Math.sin(ang * 0.9) * ry + Math.sin(elapsedSec * 2 + i) * 14;
+          z = Math.sin(ang) * rx * 0.55;
+          const depthRatio = Math.max(0.45, Math.min(1.25, 0.85 + z / Math.max(120, rx)));
+          size = (8 + r3 * 12) * depthRatio;
+          alpha = (0.45 + 0.55 * ((z / Math.max(120, rx)) * 0.5 + 0.5)) * (0.75 + 0.25 * Math.sin(elapsedSec * 4 + i));
+        } else if (mode === 'aura') {
+          const ang = r1 * Math.PI * 2 + elapsedSec * 0.45;
+          const rad = radiusBase * (0.58 + r2 * 0.46);
+          x = Math.cos(ang) * rad;
+          y = Math.sin(ang) * rad * 0.82;
+          z = (r3 - 0.5) * 90;
+          const twinkle = 0.5 + 0.5 * Math.sin(elapsedSec * (3.2 + r4 * 4.5) + r1 * 12);
+          size = (8 + r3 * 13) * (0.65 + twinkle * 0.55);
+          alpha = 0.25 + twinkle * 0.72;
+          tilt += elapsedSec * (r2 > 0.5 ? 1.4 : -1.4);
+        } else if (mode === 'confetti') {
+          const fall = ((elapsedSec * (0.42 + r2 * 0.45) + r1) % 1);
+          x = (r3 - 0.5) * spanW * 1.4 + Math.sin(elapsedSec * 3.2 + i * 1.7) * 24;
+          y = -spanH * 0.72 + fall * spanH * 1.44;
+          z = (r4 - 0.5) * 110;
+          size = 10 + r2 * 9;
+          alpha = Math.sin(fall * Math.PI) * 0.92;
+          tilt = elapsedSec * (3.5 + r1 * 4) * (i % 2 === 0 ? 1 : -1);
+        } else if (mode === 'ringPulse') {
+          const wave = (u + r1 * 0.12) % 1;
+          const ang = (i / count) * Math.PI * 2 + r2 * 0.22;
+          const dist = radiusBase * (0.28 + wave * 0.92);
+          x = Math.cos(ang) * dist;
+          y = Math.sin(ang) * dist;
+          z = (r3 - 0.5) * 40;
+          size = (8 + r4 * 10) * (1.15 - wave * 0.45);
+          alpha = (1 - wave) * 0.88;
+          tilt = ang;
+        } else if (mode === 'strobeBurst') {
+          const flash = Math.pow(0.5 + 0.5 * Math.sin(elapsedSec * 9.5 + i * 0.4), 2);
+          const ang = r1 * Math.PI * 2 + elapsedSec * 1.5;
+          const dist = radiusBase * (0.52 + r2 * 0.52);
+          x = Math.cos(ang) * dist;
+          y = Math.sin(ang) * dist;
+          z = (r3 - 0.5) * 80;
+          size = (9 + r4 * 12) * (0.7 + flash * 0.6);
+          alpha = 0.18 + flash * 0.8;
+        } else if (mode === 'firefly') {
+          x = (r1 - 0.5) * spanW * 1.3 + Math.sin(elapsedSec * (1.2 + r2) + i * 2.1) * spanW * 0.22;
+          y = (r3 - 0.5) * spanH * 1.2 + Math.cos(elapsedSec * (1.4 + r4) + i * 1.7) * spanH * 0.22;
+          z = Math.sin(elapsedSec * 1.1 + i) * 85;
+          const pulse = 0.5 + 0.5 * Math.sin(elapsedSec * (2.6 + r2 * 3) + r1 * 10);
+          size = (9 + r4 * 12) * (0.75 + pulse * 0.45);
+          alpha = 0.25 + pulse * 0.72;
+        }
+
+        if (alpha > 0.01 && size > 0.5) {
+          outList.push({
+            presetId,
+            shape,
+            glow,
+            additive: mode !== 'confetti',
+            x,
+            y,
+            z,
+            size,
+            alpha: Math.max(0, Math.min(1, alpha)),
+            tiltAngle: tilt,
+            colorHex,
+            colorRgb
+          });
+        }
+      }
+    };
+
+    const out = [];
+    if (layer.presetInId && PARTICLE_ANIMATION_SPECS[layer.presetInId]) {
+      const inDur = Math.max(3, Math.round(Number(layer.presetInDurFrames) || 24));
+      const inEnd = Math.min(clipEnd, clipStart + inDur);
+      if (f >= clipStart && f <= inEnd) {
+        const u = Math.max(0, Math.min(1, (f - clipStart) / Math.max(1, inEnd - clipStart)));
+        emitForPreset(layer.presetInId, 'in', u, (f - clipStart) / safeFps, out);
+      }
+    }
+    if (layer.presetOutId && PARTICLE_ANIMATION_SPECS[layer.presetOutId]) {
+      const outDur = Math.max(3, Math.round(Number(layer.presetOutDurFrames) || 24));
+      const outStart = Math.max(clipStart, clipEnd - outDur);
+      if (f >= outStart && f <= clipEnd) {
+        const u = Math.max(0, Math.min(1, (f - outStart) / Math.max(1, clipEnd - outStart)));
+        emitForPreset(layer.presetOutId, 'out', u, (f - outStart) / safeFps, out);
+      }
+    }
+    if (layer.presetComboId && PARTICLE_ANIMATION_SPECS[layer.presetComboId]) {
+      const win = this.getLoopWindow(layer);
+      if (f >= win.start && f <= win.end) {
+        const cycleF = Math.max(6, Math.round(Number(layer.presetComboDurFrames) || 24));
+        const u = ((f - win.start) % cycleF) / cycleF;
+        emitForPreset(layer.presetComboId, 'combo', u, (f - win.start) / safeFps, out);
+      }
+    }
+    return out;
   }
 };

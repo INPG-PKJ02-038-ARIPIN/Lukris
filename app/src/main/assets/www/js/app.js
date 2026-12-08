@@ -432,20 +432,7 @@ class MotionFlowApp {
 
   async init() {
     WasmBridge.tryInit();
-    this.mediaItems = (await ProjectStorage.listMediaItems()).map((m) => {
-      if (!m || typeof m !== 'object') return m;
-      const staleProxy = m.type === 'video' && (m.proxyStatus === 'queued' || m.proxyStatus === 'processing');
-      if (m.importing || staleProxy) {
-        return {
-          ...m,
-          importing: false,
-          progressPct: 100,
-          importStage: m.importStage === 'error' ? 'error' : 'ready',
-          proxyStatus: staleProxy ? 'skipped' : (m.proxyStatus || 'none')
-        };
-      }
-      return m;
-    });
+    this.mediaItems = [];
     this.rebuildMediaMap();
 
     this.customFonts = await ProjectStorage.listFontItems();
@@ -1045,6 +1032,147 @@ class MotionFlowApp {
       }
     }
     return null;
+  }
+
+  _canonicalPathForExactMatch(raw) {
+    const s = String(raw || '').trim();
+    if (!s || s.startsWith('data:') || s.startsWith('blob:')) return '';
+    return s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  }
+
+  isExactSameMediaFile(a, b) {
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    const typeA = String(a.type || '').trim().toLowerCase();
+    const typeB = String(b.type || '').trim().toLowerCase();
+    if (typeA && typeB && typeA !== typeB) return false;
+
+    const sizeA = Number(a.sizeBytes) || 0;
+    const sizeB = Number(b.sizeBytes) || 0;
+    if (sizeA <= 0 || sizeB <= 0 || sizeA !== sizeB) return false;
+
+    const nameA = this._normalizeMediaNameKey(a.name);
+    const nameB = this._normalizeMediaNameKey(b.name);
+    if (!nameA || !nameB || nameA !== nameB) return false;
+
+    const fpA = String(a.fileFingerprint || '').trim().toLowerCase();
+    const fpB = String(b.fileFingerprint || '').trim().toLowerCase();
+    if (fpA && fpB && fpA !== fpB) return false;
+
+    const lmA = Number(a.lastModified) || 0;
+    const lmB = Number(b.lastModified) || 0;
+    if (lmA > 0 && lmB > 0 && lmA !== lmB) return false;
+
+    const wA = Number(a.width) || 0;
+    const hA = Number(a.height) || 0;
+    const wB = Number(b.width) || 0;
+    const hB = Number(b.height) || 0;
+    if (wA > 0 && hA > 0 && wB > 0 && hB > 0 && (wA !== wB || hA !== hB)) return false;
+
+    const durA = Number(a.durationMs) || 0;
+    const durB = Number(b.durationMs) || 0;
+    if (durA > 0 && durB > 0 && Math.abs(durA - durB) > 250) return false;
+
+    const uriA = String(a.sourceUri || a.originalUri || '').trim();
+    const uriB = String(b.sourceUri || b.originalUri || '').trim();
+    const pathA = this._canonicalPathForExactMatch(a.sourcePath || a.filePath || a.originalPath || '');
+    const pathB = this._canonicalPathForExactMatch(b.sourcePath || b.filePath || b.originalPath || '');
+    const dispA = this._canonicalPathForExactMatch(a.displayPath || '');
+    const dispB = this._canonicalPathForExactMatch(b.displayPath || '');
+
+    if (uriA && uriB && uriA !== uriB) return false;
+    if (pathA && pathB && pathA !== pathB) return false;
+    if (dispA && dispB && dispA !== dispB) return false;
+
+    return Boolean(
+      (uriA && uriA === uriB) ||
+      (pathA && pathA === pathB) ||
+      (dispA && dispA === dispB) ||
+      (fpA && fpA === fpB)
+    );
+  }
+
+  findReusableCatalogMedia(candidate, catalogList = []) {
+    if (!candidate || !Array.isArray(catalogList) || catalogList.length === 0) return null;
+    for (const item of catalogList) {
+      if (!item || (candidate.id && item.id === candidate.id)) continue;
+      if (item.proxyStatus !== 'ready' || (!item.proxyFileName && !item.proxyUrl)) continue;
+      if (this.isExactSameMediaFile(candidate, item)) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  _applyReusableProxyFromCatalog(targetItem, reusable) {
+    if (!targetItem || !reusable) return false;
+    targetItem.proxyFileName = reusable.proxyFileName || targetItem.proxyFileName || '';
+    targetItem.proxyUrl = reusable.proxyUrl || targetItem.proxyUrl || '';
+    targetItem.proxyWidth = Number(reusable.proxyWidth) || targetItem.proxyWidth || 0;
+    targetItem.proxyHeight = Number(reusable.proxyHeight) || targetItem.proxyHeight || 0;
+    targetItem.proxySizeBytes = Number(reusable.proxySizeBytes) || targetItem.proxySizeBytes || 0;
+    targetItem.proxyHwAccelerated = Boolean(reusable.proxyHwAccelerated);
+    targetItem.proxyStatus = 'ready';
+    targetItem.importing = false;
+    targetItem.progressPct = 100;
+    targetItem.importStage = 'ready';
+    return true;
+  }
+
+  _buildMediaRefSnapshot(m) {
+    if (!m || !m.id) return null;
+    return {
+      id: m.id,
+      name: m.name || 'Media',
+      type: m.type || 'video',
+      mimeType: m.mimeType || '',
+      fileName: m.fileName || '',
+      url: m.url || '',
+      thumbUrl: m.thumbUrl || '',
+      proxyFileName: m.proxyFileName || '',
+      proxyUrl: m.proxyUrl || '',
+      proxyWidth: Number(m.proxyWidth) || 0,
+      proxyHeight: Number(m.proxyHeight) || 0,
+      proxySizeBytes: Number(m.proxySizeBytes) || 0,
+      proxyHwAccelerated: Boolean(m.proxyHwAccelerated),
+      proxyStatus: m.proxyStatus || (m.type === 'video' ? 'skipped' : 'none'),
+      sourceUri: m.sourceUri || '',
+      sourcePath: m.sourcePath || '',
+      displayPath: m.displayPath || '',
+      fileFingerprint: m.fileFingerprint || '',
+      sizeBytes: Number(m.sizeBytes) || 0,
+      lastModified: Number(m.lastModified) || 0,
+      width: Number(m.width) || 0,
+      height: Number(m.height) || 0,
+      durationMs: Number(m.durationMs) || 0,
+      fps: Number(m.fps) || 0,
+      hasAudio: Boolean(m.hasAudio),
+      isGif: Boolean(m.isGif),
+      origin: m.origin || '',
+      addedAt: Number(m.addedAt) || Date.now()
+    };
+  }
+
+  _syncProjectMediaRefsFromItems(proj = this.project) {
+    if (!proj || typeof proj !== 'object') return;
+    const refs = [];
+    const seen = new Set();
+    for (const m of (this.mediaItems || [])) {
+      if (!m || !m.id || seen.has(m.id)) continue;
+      seen.add(m.id);
+      const snap = this._buildMediaRefSnapshot(m);
+      if (snap) refs.push(snap);
+    }
+    proj.mediaRefs = refs;
+  }
+
+  _schedulePersistProjectMediaRefs() {
+    this._syncProjectMediaRefsFromItems(this.project);
+    if (!this.project?.id) return;
+    if (this._mediaRefsSaveTimer) clearTimeout(this._mediaRefsSaveTimer);
+    this._mediaRefsSaveTimer = setTimeout(() => {
+      this._mediaRefsSaveTimer = null;
+      try { ProjectStorage.saveProject(this.project).catch(() => {}); } catch {}
+    }, 120);
   }
 
   _logDuplicateMediaSkipped(candidate, dupInfo) {
@@ -3590,7 +3718,7 @@ class MotionFlowApp {
     });
   }
 
-  setLayerTransformProps(layer, propMap, pushHistory = true) {
+  setLayerTransformProps(layer, propMap, pushHistory = true, opts = {}) {
     if (!layer || !propMap || typeof propMap !== 'object') return;
     const entries = [];
     for (const [prop, value] of Object.entries(propMap)) {
@@ -3602,9 +3730,10 @@ class MotionFlowApp {
     const has3DProp = entries.some(([prop]) => prop === 'z' || prop === 'rotX' || prop === 'rotY');
     const in3D = Boolean(this.viewport3D?.enabled);
     const autoRec = Boolean(this.viewport3D?.autoRecord);
+    const allowDirect3D = Boolean(opts?.allowDirect3D);
 
     // Strict 3D mode: moving/tilting in 3D stages pose until user explicitly clicks Add Keyframe
-    if ((in3D || has3DProp) && !autoRec) {
+    if ((in3D || (has3DProp && !allowDirect3D)) && !autoRec) {
       if (!this._pending3DLayerPose || this._pending3DLayerPose.layerId !== layer.id || this._pending3DLayerPose.frame !== curFrame) {
         this._pending3DLayerPose = { layerId: layer.id, frame: curFrame, props: {} };
       }
@@ -3681,6 +3810,9 @@ class MotionFlowApp {
     const applyFn = () => {
       if (!layer.transform) layer.transform = {};
       if (!layer.textProps) layer.textProps = {};
+      layer.textProps._rev = (Number(layer.textProps._rev) || 0) + 1;
+      this.renderer?.rasterCache?.delete(layer.id);
+      this.renderer?._charMeasureCache?.delete(layer.id);
       if (isBool) {
         layer.textProps[prop] = nextVal;
         if (prop === 'outlineEnabled') {
@@ -3834,6 +3966,11 @@ class MotionFlowApp {
     const isColor = prop === 'color' || prop === 'strokeColor' || prop === 'gradientColor2' || prop === 'strokeGradientColor2' || prop === 'shadowColor' || prop === 'glowColor';
     let added = false;
     this.mutateProject(() => {
+      if (layer.textProps) {
+        layer.textProps._rev = (Number(layer.textProps._rev) || 0) + 1;
+      }
+      this.renderer?.rasterCache?.delete(layer.id);
+      this.renderer?._charMeasureCache?.delete(layer.id);
       const existing = KeyframeEngine.getKeyframeAtFrame(layer, prop, f);
       if (existing) {
         KeyframeEngine.removeKeyframe(layer, prop, f);
@@ -5388,6 +5525,7 @@ class MotionFlowApp {
       await ProjectStorage.saveMediaItem(frozenItem);
       this.mediaItems.unshift(frozenItem);
       this.rebuildMediaMap();
+      this._syncProjectMediaRefsFromItems();
       this.panels.renderMediaLibrary(this.mediaItems);
 
       let created = null;
@@ -5624,12 +5762,15 @@ class MotionFlowApp {
       const sel = this.getSelectedLayer();
       if (subTab) {
         this.panels.activeClipToolTab = subTab;
+        if (subTab === 'grading') {
+          this.panels.activeFxSubTab = 'adjust';
+        }
       } else if (sel?.type === 'audio') {
         this.panels.activeClipToolTab = this.panels.activeClipToolTab || 'volume';
       } else {
-        this.panels.activeClipToolTab = 'all';
+        this.panels.activeClipToolTab = 'clip';
       }
-      this.panels.activeClipToolTitle = effectiveTitle || 'Speed';
+      this.panels.activeClipToolTitle = effectiveTitle || (subTab === 'grading' ? 'Color Grading' : subTab === 'transform' ? 'Transform' : (sel?.type === 'image' ? 'Edit Image' : 'Speed'));
     }
 
     const targetEl = document.getElementById(resolvedSheetId);
@@ -5838,6 +5979,55 @@ class MotionFlowApp {
     this.showToast(axis === 'x' ? (layer.flipX ? 'Mirrored Horizontal' : 'Mirror Off') : (layer.flipY ? 'Flipped Vertical' : 'Flip V Off'));
   }
 
+  resetSelectedTransform(targetLayer = null) {
+    const layer = targetLayer || this.getSelectedLayer();
+    if (!layer) return;
+    const defaults = {
+      x: 0,
+      y: 0,
+      z: 0,
+      scaleX: 1,
+      scaleY: 1,
+      scaleZ: 1,
+      rotation: 0,
+      rotX: 0,
+      rotY: 0,
+      anchorX: 0,
+      anchorY: 0,
+      opacity: 1
+    };
+    this.mutateProject(() => {
+      if (!layer.transform) layer.transform = {};
+      Object.assign(layer.transform, defaults);
+      layer.flipX = false;
+      layer.flipY = false;
+      for (const prop of Object.keys(defaults)) {
+        if ((layer.keyframes?.[prop]?.length || 0) > 0) {
+          KeyframeEngine.setKeyframe(layer, prop, Math.max(0, Math.round(this.currentFrame || 0)), defaults[prop]);
+        }
+      }
+    });
+    this.showToast('Transform direset');
+  }
+
+  fitSelectedToCanvas(targetLayer = null) {
+    const layer = targetLayer || this.getSelectedLayer();
+    if (!layer) return;
+    const pw = Math.max(1, Number(this.project?.width) || 1080);
+    const ph = Math.max(1, Number(this.project?.height) || 1920);
+    const lw = Math.max(1, Number(layer.width) || pw);
+    const lh = Math.max(1, Number(layer.height) || ph);
+    const fitScale = Number(Math.min(pw / lw, ph / lh).toFixed(4));
+    this.setLayerTransformProps(layer, {
+      x: 0,
+      y: 0,
+      scaleX: fitScale,
+      scaleY: fitScale,
+      rotation: 0
+    }, true, { allowDirect3D: true });
+    this.showToast('Disesuaikan ke kanvas');
+  }
+
   insertTextTemplate(tpl) {
     const resolved = resolveTextTemplate(tpl);
     let created = null;
@@ -5881,6 +6071,7 @@ class MotionFlowApp {
       await ProjectStorage.saveMediaItem(mediaItem);
       this.mediaItems.unshift(mediaItem);
       this.rebuildMediaMap();
+      this._syncProjectMediaRefsFromItems();
     }
     try {
       this.renderer?.getImageElement?.(mediaItem);
@@ -5947,6 +6138,7 @@ class MotionFlowApp {
         await ProjectStorage.saveMediaItem(mediaItem);
       } catch {}
     }
+    this._syncProjectMediaRefsFromItems();
 
     // Pre-warm animated WebP/GIF frame decoding immediately
     try {
@@ -6003,6 +6195,7 @@ class MotionFlowApp {
       await ProjectStorage.saveMediaItem(mediaItem);
       this.mediaItems.unshift(mediaItem);
       this.rebuildMediaMap();
+      this._syncProjectMediaRefsFromItems();
     }
     this.audioEngine.loadBuffer(mediaItem).then(() => this.refreshTimelineOnly());
     this.mutateProject(() => {
@@ -6033,12 +6226,14 @@ class MotionFlowApp {
         } catch {}
         this.mediaItems.unshift(mediaItem);
         this.rebuildMediaMap();
+        this._syncProjectMediaRefsFromItems();
       }
     } else {
       Object.assign(mediaItem, rawMediaItem);
       try {
         await ProjectStorage.saveMediaItem(mediaItem);
       } catch {}
+      this._syncProjectMediaRefsFromItems();
     }
 
     Promise.resolve(this.audioEngine.loadBuffer(mediaItem))
@@ -7007,8 +7202,10 @@ class MotionFlowApp {
 
     if (layer.type === 'video') {
       ctxItems = [
-        ['bi-speedometer2 text-info', 'Speed', () => this.openSheet('sheetClipTools')],
-        ['bi-volume-up', 'Volume/FX', () => this.openSheet('sheetClipTools')],
+        ['bi-speedometer2 text-info', 'Speed', () => this.openSheet('sheetClipTools', null, 'clip', 'Speed & Clip')],
+        ['bi-palette-fill text-warning', 'Color Grading', () => this.openSheet('sheetClipTools', null, 'grading', 'Color Grading')],
+        ['bi-bounding-box text-info', 'Transform', () => this.openSheet('sheetClipTools', null, 'transform', 'Transform')],
+        ['bi-volume-up', 'Volume/FX', () => this.openSheet('sheetClipTools', null, 'clip', 'Volume & Clip')],
         ['bi-music-note-beamed text-warning', 'Pisah Audio', () => this.detachAudioFromSelected()],
         clipItemAnim,
         commonEaseCurve,
@@ -7039,6 +7236,9 @@ class MotionFlowApp {
       ];
     } else if (layer.type === 'image') {
       ctxItems = [
+        ['bi-palette-fill text-warning', 'Color Grading', () => this.openSheet('sheetClipTools', null, 'grading', 'Color Grading')],
+        ['bi-bounding-box text-info', 'Transform', () => this.openSheet('sheetClipTools', null, 'transform', 'Transform')],
+        ['bi-sliders2 text-success', 'Edit Image', () => this.openSheet('sheetClipTools', null, 'clip', 'Edit Image')],
         clipItemAnim,
         commonEaseCurve,
         ...(canTransitions ? [clipTransition] : []),
@@ -8885,13 +9085,15 @@ class MotionFlowApp {
       let orphanRes = { deletedCount: 0, freedBytes: 0 };
       if (window.AndroidBridge?.cleanupUnusedNativeFiles) {
         try {
-          const keepFiles = (this.mediaItems || [])
-            .map((m) => m?.fileName)
-            .filter(Boolean);
+          const keepScan = await ProjectStorage.collectKeepFileNames(this.project);
+          const keepFiles = keepScan?.keepFiles
+            ? keepScan.keepFiles
+            : (this.mediaItems || []).flatMap((m) => [m?.fileName, m?.proxyFileName].filter(Boolean));
           orphanRes = JSON.parse(window.AndroidBridge.cleanupUnusedNativeFiles(JSON.stringify(keepFiles)) || '{}');
         } catch {}
       }
 
+      this._syncProjectMediaRefsFromItems();
       this.panels.renderMediaLibrary(this.mediaItems, { force: true });
       await this.refreshMediaStorageStats();
       report(100, 'Pembersihan selesai');
@@ -8964,7 +9166,45 @@ class MotionFlowApp {
       this.showToast('Tidak dapat menghapus media yang sedang diproses');
       return;
     }
-    await ProjectStorage.deleteMediaItem(mediaItem.id);
+
+    this.mediaItems = (this.mediaItems || []).filter((m) => m && m.id !== mediaItem.id);
+    this.rebuildMediaMap();
+    this._syncProjectMediaRefsFromItems();
+    if (this.project?.id) {
+      try { await ProjectStorage.saveProject(this.project); } catch {}
+    }
+
+    let idUsedElsewhere = false;
+    let fileUsedElsewhere = false;
+    let proxyUsedElsewhere = false;
+    try {
+      const allProjects = await ProjectStorage.listProjects();
+      const targetProxy = String(mediaItem.proxyFileName || '').trim();
+      const targetFile = String(mediaItem.fileName || '').trim();
+      for (const p of (allProjects || [])) {
+        if (!p || p.id === this.project?.id) continue;
+        for (const l of (p.layers || [])) {
+          if (!l) continue;
+          if (l.mediaId === mediaItem.id) idUsedElsewhere = true;
+          if (targetFile && l.fileName === targetFile) fileUsedElsewhere = true;
+        }
+        for (const r of (p.mediaRefs || [])) {
+          const rid = typeof r === 'string' ? r : r?.id;
+          if (rid === mediaItem.id) idUsedElsewhere = true;
+          if (r && typeof r === 'object') {
+            if (targetFile && r.fileName === targetFile) fileUsedElsewhere = true;
+            if (targetProxy && r.proxyFileName === targetProxy) proxyUsedElsewhere = true;
+          }
+        }
+      }
+      if (!proxyUsedElsewhere && targetProxy) {
+        const cat = await ProjectStorage.listMediaItems();
+        proxyUsedElsewhere = (cat || []).some(
+          (c) => c && c.id !== mediaItem.id && c.proxyFileName === targetProxy
+        );
+      }
+    } catch {}
+
     this.audioEngine.purgeMediaCache(mediaItem.id);
     this.renderer.purgeMediaCache(mediaItem.id);
     this.colorMatchEngine?.purgeMediaCache(mediaItem.id);
@@ -8975,12 +9215,15 @@ class MotionFlowApp {
     if (typeof mediaItem.thumbUrl === 'string' && mediaItem.thumbUrl.startsWith('blob:') && mediaItem.thumbUrl !== mediaItem.url) {
       try { URL.revokeObjectURL(mediaItem.thumbUrl); } catch {}
     }
-    if (window.AndroidBridge?.deleteMediaFile && mediaItem.fileName) {
+
+    if (!idUsedElsewhere) {
+      await ProjectStorage.deleteMediaItem(mediaItem.id);
+    }
+    if (window.AndroidBridge?.deleteMediaFile && mediaItem.fileName && !fileUsedElsewhere && !proxyUsedElsewhere && !idUsedElsewhere) {
       window.AndroidBridge.deleteMediaFile(mediaItem.fileName);
     }
-    this.mediaItems = this.mediaItems.filter((m) => m.id !== mediaItem.id);
-    this.rebuildMediaMap();
-    this.panels.renderMediaLibrary(this.mediaItems);
+
+    this.panels.renderMediaLibrary(this.mediaItems, { force: true });
     this.updateAllUI();
   }
 
@@ -9016,42 +9259,48 @@ class MotionFlowApp {
 
   async _hydrateMediaItemsFromProject(proj) {
     if (!proj || typeof proj !== 'object') return;
-    const byId = new Map((this.mediaItems || []).filter(Boolean).map((m) => [m.id, m]));
+    let catalog = [];
+    try {
+      catalog = await ProjectStorage.listMediaItems();
+    } catch {}
+    const catalogById = new Map((catalog || []).filter((m) => m && m.id).map((m) => [m.id, m]));
+    const byId = new Map();
     const refs = Array.isArray(proj.mediaRefs) ? proj.mediaRefs : [];
     const changed = [];
 
+    const sanitizeOne = (rawObj, fallbackCat = null) => {
+      const cat = fallbackCat || {};
+      const base = { ...cat, ...rawObj };
+      const rawProxy = base.proxyStatus || (base.type === 'video' ? 'skipped' : 'none');
+      const sanitizedProxy = (base.type === 'video' && (rawProxy === 'queued' || rawProxy === 'processing'))
+        ? 'skipped'
+        : rawProxy;
+      const merged = {
+        ...base,
+        sourceUri: rawObj.sourceUri || cat.sourceUri || '',
+        sourcePath: rawObj.sourcePath || cat.sourcePath || '',
+        displayPath: rawObj.displayPath || cat.displayPath || rawObj.sourcePath || cat.sourcePath || '',
+        fileFingerprint: rawObj.fileFingerprint || cat.fileFingerprint || '',
+        sizeBytes: Number(rawObj.sizeBytes) || Number(cat.sizeBytes) || 0,
+        lastModified: Number(rawObj.lastModified) || Number(cat.lastModified) || 0,
+        width: Number(rawObj.width) || Number(cat.width) || 0,
+        height: Number(rawObj.height) || Number(cat.height) || 0,
+        durationMs: Number(rawObj.durationMs) || Number(cat.durationMs) || 0,
+        proxyStatus: sanitizedProxy,
+        importing: false,
+        progressPct: 100,
+        importStage: rawObj.importStage === 'error' ? 'error' : 'ready'
+      };
+      if (merged.type === 'video' && merged.proxyStatus !== 'ready') {
+        const reusable = this.findReusableCatalogMedia(merged, catalog);
+        if (reusable) this._applyReusableProxyFromCatalog(merged, reusable);
+      }
+      return merged;
+    };
+
     for (const r of refs) {
       if (!r || typeof r !== 'object' || !r.id) continue;
-      const existing = byId.get(r.id);
-      const mergedProxy = (existing?.proxyStatus || r.proxyStatus || (r.type === 'video' ? 'skipped' : 'none'));
-      const sanitizedProxy = (r.type === 'video' && (mergedProxy === 'queued' || mergedProxy === 'processing'))
-        ? 'skipped'
-        : mergedProxy;
-      const merged = existing
-        ? {
-            ...r,
-            ...existing,
-            sourceUri: existing.sourceUri || r.sourceUri || '',
-            sourcePath: existing.sourcePath || r.sourcePath || '',
-            displayPath: existing.displayPath || r.displayPath || r.sourcePath || '',
-            fileFingerprint: existing.fileFingerprint || r.fileFingerprint || '',
-            sizeBytes: Number(existing.sizeBytes) || Number(r.sizeBytes) || 0,
-            lastModified: Number(existing.lastModified) || Number(r.lastModified) || 0,
-            width: Number(existing.width) || Number(r.width) || 0,
-            height: Number(existing.height) || Number(r.height) || 0,
-            durationMs: Number(existing.durationMs) || Number(r.durationMs) || 0,
-            proxyStatus: sanitizedProxy,
-            importing: false,
-            progressPct: 100,
-            importStage: 'ready'
-          }
-        : {
-            ...r,
-            proxyStatus: sanitizedProxy,
-            importing: false,
-            progressPct: 100,
-            importStage: 'ready'
-          };
+      const merged = sanitizeOne(r, catalogById.get(r.id));
       byId.set(r.id, merged);
       changed.push(merged);
     }
@@ -9059,13 +9308,14 @@ class MotionFlowApp {
     for (const l of (proj.layers || [])) {
       if (!l || !l.mediaId) continue;
       if (!byId.has(l.mediaId) && (l.type === 'video' || l.type === 'image' || l.type === 'audio')) {
-        const synthesized = {
+        const cat = catalogById.get(l.mediaId);
+        const synthesized = sanitizeOne({
           id: l.mediaId,
-          name: l.name || l.fileName || 'Media',
+          name: l.name || l.fileName || cat?.name || 'Media',
           type: l.type,
-          fileName: l.fileName || '',
-          url: l.mediaUrl || '',
-          thumbUrl: '',
+          fileName: l.fileName || cat?.fileName || '',
+          url: l.mediaUrl || cat?.url || '',
+          thumbUrl: cat?.thumbUrl || '',
           sourceUri: l.sourceUri || '',
           sourcePath: l.sourcePath || '',
           displayPath: l.displayPath || l.sourcePath || '',
@@ -9075,22 +9325,18 @@ class MotionFlowApp {
           width: Number(l.width) || 0,
           height: Number(l.height) || 0,
           durationMs: Number(l.durationMs) || 0,
-          fps: Number(l.fps) || 0,
-          importing: false,
-          progressPct: 100,
-          importStage: 'ready'
-        };
+          fps: Number(l.fps) || 0
+        }, cat);
         byId.set(l.mediaId, synthesized);
         changed.push(synthesized);
       }
     }
 
-    if (changed.length > 0) {
-      this.mediaItems = [...byId.values()];
-      this.rebuildMediaMap();
-      for (const item of changed) {
-        try { await ProjectStorage.saveMediaItem(item); } catch {}
-      }
+    this.mediaItems = [...byId.values()];
+    this.rebuildMediaMap();
+    this._syncProjectMediaRefsFromItems(proj);
+    for (const item of changed) {
+      try { await ProjectStorage.saveMediaItem(item); } catch {}
     }
   }
 
@@ -9698,13 +9944,51 @@ class MotionFlowApp {
       }
 
       if (hit === 'cam_orbit') {
+        const pendingLayerPick = this.viewport3D.tool !== 'camera'
+          ? this.renderer.hitTestAnyLayer(px, py)
+          : null;
+        if (pendingLayerPick) {
+          if (this.multiSelectMode) {
+            this.toggleMultiSelectLayer(pendingLayerPick);
+            return;
+          }
+          const pickedLayerObj = this.project?.layers?.find((l) => l.id === pendingLayerPick);
+          if (pickedLayerObj && !pickedLayerObj.locked && pickedLayerObj.type !== 'environment') {
+            this.selectLayer(pendingLayerPick);
+            const activePicked = this.getSelectedLayer();
+            if (activePicked && !activePicked.locked && activePicked.type !== 'environment') {
+              const fallbackBox = {
+                cx: px,
+                cy: py,
+                bw: 120,
+                bh: 120,
+                sx: rect.width / Math.max(1, this.project?.width || 1280),
+                sy: rect.height / Math.max(1, this.project?.height || 720)
+              };
+              const pickedBox = this.renderer.lastOverlayBox || fallbackBox;
+              const origTf = this.getEffectiveLayerTransform(activePicked, this.currentFrame);
+              gesture = {
+                mode: 'move',
+                undoPushed: false,
+                staged3DOnly: Boolean(this.viewport3D?.enabled && !this.viewport3D?.autoRecord),
+                dragStarted: false,
+                startX: px,
+                startY: py,
+                origTf,
+                layer: activePicked,
+                box: pickedBox,
+                gizmo: this.renderer.lastGizmoHandles,
+                startAngle: 0,
+                startDist: 10
+              };
+              return;
+            }
+          }
+        }
         const isSceneView = this.viewport3D.viewMode === 'scene';
         const origCam = isSceneView
           ? { ...(this.viewport3D.sceneCam || (this.viewport3D.sceneCam = this._getDefaultSceneCam())) }
           : this.getEffectiveCamera(this.currentFrame);
-        const pendingLayerPick = this.viewport3D.tool !== 'camera'
-          ? this.renderer.hitTestAnyLayer(px, py)
-          : null;
         gesture = {
           mode: 'cam_orbit',
           isSceneView,
@@ -9733,8 +10017,16 @@ class MotionFlowApp {
           }
           this.selectLayer(picked);
           layer = this.getSelectedLayer();
-          if (layer && !layer.locked && layer.type !== 'environment' && this.renderer.lastOverlayBox) {
-            const pickedBox = this.renderer.lastOverlayBox;
+          if (layer && !layer.locked && layer.type !== 'environment') {
+            const fallbackBox = {
+              cx: px,
+              cy: py,
+              bw: 120,
+              bh: 120,
+              sx: rect.width / Math.max(1, this.project?.width || 1280),
+              sy: rect.height / Math.max(1, this.project?.height || 720)
+            };
+            const pickedBox = this.renderer.lastOverlayBox || fallbackBox;
             const origTf = this.getEffectiveLayerTransform(layer, this.currentFrame);
             gesture = {
               mode: 'move',
@@ -10196,8 +10488,8 @@ class MotionFlowApp {
       } else if (mode === 'scale') {
         const curDist = Math.max(10, Math.hypot(px - box.cx, py - box.cy));
         const ratio = curDist / startDist;
-        const sxVal = Math.max(0.01, Number((origTf.scaleX * ratio).toFixed(3)));
-        const syVal = Math.max(0.01, Number((origTf.scaleY * ratio).toFixed(3)));
+        const sxVal = Math.max(0.01, Number((origTf.scaleX * ratio).toFixed(4)));
+        const syVal = Math.max(0.01, Number((origTf.scaleY * ratio).toFixed(4)));
         this.setLayerTransformProps(layer, { scaleX: sxVal, scaleY: syVal }, false);
         if (this.viewport3D.enabled) this.set3DHudReadout(`${staged3DOnly ? 'Pending 3D · ' : ''}Scale ${sxVal.toFixed(2)}x`);
       }
@@ -10764,6 +11056,13 @@ class MotionFlowApp {
           importError: '',
           addedAt: existing?.addedAt || Date.now()
         };
+        if (readyItem.type === 'video' && readyItem.proxyStatus !== 'ready') {
+          try {
+            const cat = await ProjectStorage.listMediaItems();
+            const reusable = this.findReusableCatalogMedia(readyItem, cat);
+            if (reusable) this._applyReusableProxyFromCatalog(readyItem, reusable);
+          } catch {}
+        }
         delete readyItem._lastRenderedPct;
         delete readyItem._lastRenderedStage;
         if (idx >= 0) this.mediaItems[idx] = readyItem;
@@ -10772,9 +11071,10 @@ class MotionFlowApp {
           await ProjectStorage.saveMediaItem(readyItem);
         } catch {}
         this.rebuildMediaMap();
+        this._schedulePersistProjectMediaRefs();
         this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
         this._updateProxySettingsStatusLabel();
-        if (!awaitingProxy && (readyItem.type === 'audio' || readyItem.type === 'video')) {
+        if (!readyItem.importing && (readyItem.type === 'audio' || readyItem.type === 'video')) {
           setTimeout(() => {
             Promise.resolve(this.audioEngine.loadBuffer(readyItem)).then((buf) => {
               if (buf) this.refreshTimelineOnly();
@@ -10819,6 +11119,7 @@ class MotionFlowApp {
           await ProjectStorage.saveMediaItem(item);
         } catch {}
         this.rebuildMediaMap();
+        this._schedulePersistProjectMediaRefs();
         this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
         this._updateProxySettingsStatusLabel();
         pushMfRuntimeLog('import', 'warn', `Proxy gagal untuk ${item.name}: ${reason}`, 'VideoProxyWorker');
@@ -10872,6 +11173,7 @@ class MotionFlowApp {
           await ProjectStorage.saveMediaItem(item);
         } catch {}
         this.rebuildMediaMap();
+        this._schedulePersistProjectMediaRefs();
         this._lastNativeSceneJsonSent = '';
         this.panels?.renderMediaLibrary?.(this.mediaItems, { force: true });
         this._updateProxySettingsStatusLabel();
@@ -10986,6 +11288,13 @@ class MotionFlowApp {
                 continue;
               }
               const item = { ...raw, addedAt: Date.now() };
+              if (item.type === 'video' && item.proxyStatus !== 'ready') {
+                try {
+                  const cat = await ProjectStorage.listMediaItems();
+                  const reusable = this.findReusableCatalogMedia(item, cat);
+                  if (reusable) this._applyReusableProxyFromCatalog(item, reusable);
+                } catch {}
+              }
               try {
                 await ProjectStorage.saveMediaItem(item);
               } catch (saveErr) {
@@ -10995,6 +11304,7 @@ class MotionFlowApp {
               imported.push(item);
             }
             this.rebuildMediaMap();
+            this._schedulePersistProjectMediaRefs();
             if (imported.length === 0) {
               this.panels.renderMediaLibrary(this.mediaItems, { force: true });
               report(100, 'Duplikat dilewati');

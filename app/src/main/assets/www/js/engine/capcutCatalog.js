@@ -49,6 +49,17 @@ export const ANIMATION_CATALOG = [
   { id: 'popUp', cat: 'in', target: 'all', label: 'Pop Up', animClass: 'mf-anim-pop-up', color: '#ffd740' },
   { id: 'seqDramaticStage', cat: 'in', target: 'all', label: 'Masuk Beruntun', animClass: 'mf-anim-diag-in', color: '#38bdf8', multiStage: true },
   { id: 'seqSlidePopLock', cat: 'in', target: 'visual', label: 'Geser & Kunci', animClass: 'mf-anim-rubber-in', color: '#a3ff12', multiStage: true },
+  // 10 NEW IN Animations (Particle + 3D + Dynamic) for Text, Image, Video, Shape, Sticker
+  { id: 'sparkBurstIn', cat: 'in', target: 'all', label: 'Percikan Masuk', animClass: 'mf-anim-spark-burst-in', color: '#facc15' },
+  { id: 'stardustRiseIn', cat: 'in', target: 'all', label: 'Bintang Naik', animClass: 'mf-anim-stardust-rise-in', color: '#38bdf8' },
+  { id: 'flipCardX3DIn', cat: 'in', target: 'all', label: 'Kartu 3D X In', animClass: 'mf-anim-flip-card-x-in', color: '#818cf8' },
+  { id: 'doorSwing3DIn', cat: 'in', target: 'all', label: 'Pintu 3D In', animClass: 'mf-anim-door-swing-in', color: '#a78bfa' },
+  { id: 'vortexSpiralIn', cat: 'in', target: 'all', label: 'Pusaran 3D In', animClass: 'mf-anim-vortex-spiral-in', color: '#22d3ee' },
+  { id: 'glitchFlickerIn', cat: 'in', target: 'all', label: 'Glitch Kilat In', animClass: 'mf-anim-glitch-flicker-in', color: '#f43f5e' },
+  { id: 'elasticDropIn', cat: 'in', target: 'all', label: 'Jatuh Membal', animClass: 'mf-anim-elastic-drop-in', color: '#34d399' },
+  { id: 'depthZoom3DIn', cat: 'in', target: 'all', label: 'Terbang Maju 3D', animClass: 'mf-anim-depth-zoom-in', color: '#a3ff12' },
+  { id: 'cometTrailIn', cat: 'in', target: 'all', label: 'Jejak Komet In', animClass: 'mf-anim-comet-trail-in', color: '#fb923c' },
+  { id: 'rollTumble3DIn', cat: 'in', target: 'all', label: 'Guling 3D In', animClass: 'mf-anim-roll-tumble-in', color: '#c084fc' },
 
   // SHARED / VIDEO & IMAGE ITEM OUT Animations
   { id: 'fadeOut', cat: 'out', target: 'all', label: 'Fade Out', animClass: 'mf-anim-fade-out', color: '#a3ff12' },
@@ -63,6 +74,17 @@ export const ANIMATION_CATALOG = [
   { id: 'tilt3DOut', cat: 'out', target: 'visual', label: 'Flip 3D Out', animClass: 'mf-anim-flip-y-out', color: '#7c4dff' },
   { id: 'swingOut', cat: 'out', target: 'visual', label: 'Ayun Keluar', animClass: 'mf-anim-swing-out', color: '#d4ff7a' },
   { id: 'seqWhipBounceOut', cat: 'out', target: 'all', label: 'Keluar Beruntun', animClass: 'mf-anim-shrink-bounce-out', color: '#fb7185', multiStage: true },
+  // 10 NEW OUT Animations (Particle + 3D + Dynamic) for Text, Image, Video, Shape, Sticker
+  { id: 'shatterParticleOut', cat: 'out', target: 'all', label: 'Hancur Partikel', animClass: 'mf-anim-shatter-out', color: '#facc15' },
+  { id: 'emberDissolveOut', cat: 'out', target: 'all', label: 'Debu Bara Out', animClass: 'mf-anim-ember-dissolve-out', color: '#fb923c' },
+  { id: 'flipCardX3DOut', cat: 'out', target: 'all', label: 'Kartu 3D X Out', animClass: 'mf-anim-flip-card-x-out', color: '#818cf8' },
+  { id: 'doorSwing3DOut', cat: 'out', target: 'all', label: 'Pintu 3D Out', animClass: 'mf-anim-door-swing-out', color: '#a78bfa' },
+  { id: 'vortexSuckOut', cat: 'out', target: 'all', label: 'Hisap Pusaran', animClass: 'mf-anim-vortex-suck-out', color: '#22d3ee' },
+  { id: 'glitchVanishOut', cat: 'out', target: 'all', label: 'Glitch Hilang', animClass: 'mf-anim-glitch-vanish-out', color: '#f43f5e' },
+  { id: 'blackHolePullOut', cat: 'out', target: 'all', label: 'Lubang Hitam', animClass: 'mf-anim-blackhole-pull-out', color: '#9333ea' },
+  { id: 'depthFlyAway3DOut', cat: 'out', target: 'all', label: 'Terbang Jauh 3D', animClass: 'mf-anim-depth-flyaway-out', color: '#a3ff12' },
+  { id: 'meteorDropOut', cat: 'out', target: 'all', label: 'Meteor Jatuh', animClass: 'mf-anim-meteor-drop-out', color: '#f97316' },
+  { id: 'rollTumble3DOut', cat: 'out', target: 'all', label: 'Guling 3D Out', animClass: 'mf-anim-roll-tumble-out', color: '#c084fc' },
 
   // SHARED / VIDEO & IMAGE ITEM COMBO / LOOP Animations
   { id: 'bounce', cat: 'combo', target: 'all', label: 'Bounce Pop', animClass: 'mf-anim-bounce', color: '#ff4081' },
@@ -74,7 +96,18 @@ export const ANIMATION_CATALOG = [
   { id: 'bounceFallLoop', cat: 'combo', target: 'visual', label: 'Lompat Beat', animClass: 'mf-anim-bounce-loop', color: '#f59e0b' },
   { id: 'float3D', cat: 'combo', target: 'all', label: '3D Float', animClass: 'mf-anim-float3d', color: '#7c4dff' },
   { id: 'rotate360', cat: 'combo', target: 'all', label: 'Spin 360°', animClass: 'mf-anim-spin-360', color: '#69f0ae' },
-  { id: 'seqHeroShowcase', cat: 'combo', target: 'visual', label: 'Showcase Multi', animClass: 'mf-anim-float3d', color: '#38bdf8', multiStage: true }
+  { id: 'seqHeroShowcase', cat: 'combo', target: 'visual', label: 'Showcase Multi', animClass: 'mf-anim-float3d', color: '#38bdf8', multiStage: true },
+  // 10 NEW LOOP Animations (Particle + 3D + Dynamic) for Text, Image, Video, Shape, Sticker
+  { id: 'particleOrbitLoop', cat: 'combo', target: 'all', label: 'Orbit Partikel', animClass: 'mf-anim-particle-orbit', color: '#38bdf8' },
+  { id: 'sparkleAuraLoop', cat: 'combo', target: 'all', label: 'Aura Kilau', animClass: 'mf-anim-sparkle-aura', color: '#fde047' },
+  { id: 'confettiRainLoop', cat: 'combo', target: 'all', label: 'Hujan Konfeti', animClass: 'mf-anim-confetti-rain', color: '#f472b6' },
+  { id: 'turntable3DLoop', cat: 'combo', target: 'all', label: 'Putar 3D Y', animClass: 'mf-anim-turntable-3d', color: '#818cf8' },
+  { id: 'gyroCube3DLoop', cat: 'combo', target: 'all', label: 'Giroskop 3D', animClass: 'mf-anim-gyro-3d', color: '#22d3ee' },
+  { id: 'levitateOrbit3DLoop', cat: 'combo', target: 'all', label: 'Melayang 3D Pro', animClass: 'mf-anim-levitate-3d', color: '#a3ff12' },
+  { id: 'shockwavePulseLoop', cat: 'combo', target: 'all', label: 'Denyut Kejut', animClass: 'mf-anim-shockwave-pulse', color: '#fb7185' },
+  { id: 'neonStrobeLoop', cat: 'combo', target: 'all', label: 'Strobo Neon', animClass: 'mf-anim-neon-strobe', color: '#00f5d4' },
+  { id: 'fireflySwarmLoop', cat: 'combo', target: 'all', label: 'Kunang-Kunang', animClass: 'mf-anim-firefly-swarm', color: '#fbbf24' },
+  { id: 'pendulum3DLoop', cat: 'combo', target: 'all', label: 'Ayun 3D', animClass: 'mf-anim-pendulum-3d', color: '#c084fc' }
 ];
 
 export function getAnimationCatalogForLayerType(layerType, category = null) {

@@ -640,6 +640,7 @@ export const ProjectStorage = {
           if (typeof r === 'string') referencedMediaIds.add(r);
           else if (r?.id) referencedMediaIds.add(r.id);
           if (r?.fileName) keepFiles.add(String(r.fileName));
+          if (r?.proxyFileName) keepFiles.add(String(r.proxyFileName));
         }
       }
     };

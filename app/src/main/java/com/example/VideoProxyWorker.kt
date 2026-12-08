@@ -169,6 +169,26 @@ class VideoProxyWorker(
         return "queued"
     }
 
+    fun reuseExistingProxy(
+        mediaId: String,
+        existingProxyName: String,
+        rawWidth: Int,
+        rawHeight: Int
+    ): JSONObject? {
+        if (!running.get() || mediaId.isBlank() || existingProxyName.isBlank()) return null
+        val cleanName = File(existingProxyName).name
+        val existingProxy = File(mediaDir, cleanName)
+        if (!existingProxy.exists() || !existingProxy.isFile || existingProxy.length() <= 1024L) return null
+        states[mediaId] = "ready"
+        MediaStorageHelper.updateProxyFileForMedia(mediaId, cleanName)
+        val dims = probeVideoDisplaySize(existingProxy) ?: computeProxyDimensions(rawWidth, rawHeight)
+        val readyJson = buildReadyJson(mediaId, cleanName, dims.first, dims.second, existingProxy.length(), hwDecoded = true)
+        try { onProxyProgress(mediaId, 100) } catch (_: Exception) {}
+        try { onProxyReady(mediaId, readyJson) } catch (_: Exception) {}
+        emitStatus()
+        return readyJson
+    }
+
     fun setExporting(exporting: Boolean) {
         isExporting = exporting
         if (!exporting) {
@@ -346,6 +366,7 @@ class VideoProxyWorker(
                         states[job.mediaId] = "ready"
                         completedCount.incrementAndGet()
                         if (result.usedHardwareDecoder) hwTranscodeCount.incrementAndGet()
+                        MediaStorageHelper.updateProxyFileForMedia(job.mediaId, proxyName)
                         try { onProxyProgress(job.mediaId, 100) } catch (_: Exception) {}
                         onProxyReady(
                             job.mediaId,

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { KEYFRAME_LANE_GROUPS, CAMERA_LANE_GROUPS, LIGHT_LANE_GROUPS, CUBIC_BEZIER_PRESETS, KeyframeEngine, EASING_TYPES } from '../src/main/assets/www/js/engine/keyframeEngine.js';
+import { KEYFRAME_LANE_GROUPS, CAMERA_LANE_GROUPS, LIGHT_LANE_GROUPS, CUBIC_BEZIER_PRESETS, ANIMATION_PRESETS, PARTICLE_ANIMATION_SPECS, KeyframeEngine, EASING_TYPES } from '../src/main/assets/www/js/engine/keyframeEngine.js';
 import { GsapMotionEngine } from '../src/main/assets/www/js/engine/gsapEngine.js';
 import { SKYBOX_PRESETS, SharedThreeWorld, ThreeWorldEngine, extractContoursFromBinaryMask } from '../src/main/assets/www/js/engine/threeWorldEngine.js';
 import { buildThreeFromGltfJson, parseGlbBuffer } from '../src/main/assets/www/js/engine/gltfLoader3D.js';
@@ -8102,6 +8102,164 @@ test('Three.js 3D Expansion: PBR Text/Shapes, 3D Studio Lights, World Skybox/Fog
   assert.ok(mainActKt.includes('pickModel3DLauncher') && mainActKt.includes('fun pickModel3D()'));
   assert.ok(mediaHelperKt.includes('mediaCategory == "model3d"') && mediaHelperKt.includes('"glb"') && mediaHelperKt.includes('"gltf"'));
 });
+
+test('Canvas hitTestOverlay & hitTestAnyLayer make dragging overlapping items responsive and reliable', () => {
+  const makeMockCanvas = (w = 540, h = 960) => ({
+    width: w,
+    height: h,
+    style: {},
+    getBoundingClientRect: () => ({ width: w, height: h }),
+    getContext: () => null
+  });
+  const renderer = new RendererEngine(makeMockCanvas(), makeMockCanvas());
+  renderer.viewport3D = { enabled: false };
+
+  // Center drag zone takes priority over corner scale handles on compact boxes
+  renderer.lastOverlayBox = {
+    layerId: 'txt_1',
+    cx: 200,
+    cy: 300,
+    bw: 48,
+    bh: 36,
+    rad: 0,
+    corners: [
+      { x: 176, y: 282 },
+      { x: 224, y: 282 },
+      { x: 224, y: 318 },
+      { x: 176, y: 318 }
+    ]
+  };
+  assert.equal(renderer.hitTestOverlay(200, 300), 'move');
+  assert.equal(renderer.hitTestOverlay(176, 282), 'scale');
+  // Slightly outside edge within 14px padding still hits 'move'
+  assert.equal(renderer.hitTestOverlay(234, 300), 'move');
+
+  // Topmost quad wins in hitTestAnyLayer (front-to-back scan)
+  renderer.renderedLayerQuads = [
+    {
+      layerId: 'bg_layer',
+      corners: [{ x: 50, y: 50 }, { x: 400, y: 50 }, { x: 400, y: 400 }, { x: 50, y: 400 }]
+    },
+    {
+      layerId: 'fg_sticker',
+      corners: [{ x: 150, y: 150 }, { x: 260, y: 150 }, { x: 260, y: 260 }, { x: 150, y: 260 }]
+    }
+  ];
+  assert.equal(renderer.hitTestAnyLayer(200, 200), 'fg_sticker');
+  assert.equal(renderer.hitTestAnyLayer(80, 80), 'bg_layer');
+  assert.equal(renderer.hitTestAnyLayer(268, 200), 'fg_sticker', '14px tolerance catches edge grab on foreground item');
+});
+
+test('Edit Text Appearance tab, proportional text resize, and split-pass glow wiring behave cleanly', () => {
+  const appJs = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
+  const panelsJs = fs.readFileSync('app/src/main/assets/www/js/ui/panels.js', 'utf8');
+  const rendererJs = fs.readFileSync('app/src/main/assets/www/js/engine/rendererEngine.js', 'utf8');
+
+  // Corner scale preserves exact precision (.toFixed(4)) and Appearance tab color swatches are enabled
+  assert.ok(appJs.includes('origTf.scaleX * ratio).toFixed(4)'), 'Proportional corner drag keeps 4-decimal scale precision');
+  assert.ok(appJs.includes('origTf.scaleY * ratio).toFixed(4)'), 'Proportional corner drag keeps 4-decimal scaleY precision');
+  assert.ok(appJs.includes('layer.textProps._rev = (Number(layer.textProps._rev) || 0) + 1'), 'setTextInspectorProp bumps _rev for raster cache refresh');
+  assert.ok(!panelsJs.includes('data-txt-palette-swatch') || !/data-txt-palette-swatch[^>]*disabled/.test(panelsJs), 'Appearance palette swatches must not be disabled');
+  assert.ok(panelsJs.includes('this._isScrubbingTextKf = false;'), 'Tab switch clears text scrub lock');
+  assert.ok(rendererJs.includes('ts.glowEnabled && ts.glowIntensity') && rendererJs.includes('needsSplitPasses'), 'Split pass checks text glow/fill/stroke cleanly');
+});
+
+test('Per-project clean media list and exact cross-project shared proxy reuse wiring', () => {
+  const p1 = createEmptyProject('Project A');
+  const p2 = createEmptyProject('Project B');
+  assert.deepEqual(p1.mediaRefs, []);
+  assert.deepEqual(p2.mediaRefs, []);
+
+  const appJs = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
+  const mediaHelperKt = fs.readFileSync('app/src/main/java/com/example/MediaStorageHelper.kt', 'utf8');
+  const mainActKt = fs.readFileSync('app/src/main/java/com/example/MainActivity.kt', 'utf8');
+
+  assert.ok(appJs.includes('findReusableCatalogMedia('), 'JS catalog checks exact duplicate media reuse');
+  assert.ok(mainActKt.includes('videoProxyWorker.reuseExistingProxy('), 'Native MainActivity reuses exact existing proxy when metadata matches');
+  assert.ok(mediaHelperKt.includes('fun findExactReusableProxy('), 'Native MediaStorageHelper matches exact proxy across projects');
+});
+
+test('Image & Video Color Grading and Transform tabs are wired in PanelsUI and app toolbar', () => {
+  const appJs = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
+  const panelsJs = fs.readFileSync('app/src/main/assets/www/js/ui/panels.js', 'utf8');
+
+  assert.ok(panelsJs.includes('data-clip-tool-tab="grading"'));
+  assert.ok(panelsJs.includes('data-clip-tool-tab="transform"'));
+  assert.ok(panelsJs.includes('_getClipTransformSpecs(') && panelsJs.includes('_buildClipTransformTabHtml('));
+  assert.ok(appJs.includes('resetSelectedTransform(') && appJs.includes('fitSelectedToCanvas('));
+  assert.ok(appJs.includes('allowDirect3D'));
+});
+
+test('30 new In/Out/Loop particle & 3D animations work across Text, Image, Video, Shape, and Sticker layers', () => {
+  const newInIds = [
+    'sparkBurstIn', 'stardustRiseIn', 'flipCardX3DIn', 'doorSwing3DIn', 'vortexSpiralIn',
+    'glitchFlickerIn', 'elasticDropIn', 'depthZoom3DIn', 'cometTrailIn', 'rollTumble3DIn'
+  ];
+  const newOutIds = [
+    'shatterParticleOut', 'emberDissolveOut', 'flipCardX3DOut', 'doorSwing3DOut', 'vortexSuckOut',
+    'glitchVanishOut', 'blackHolePullOut', 'depthFlyAway3DOut', 'meteorDropOut', 'rollTumble3DOut'
+  ];
+  const newLoopIds = [
+    'particleOrbitLoop', 'sparkleAuraLoop', 'confettiRainLoop', 'turntable3DLoop', 'gyroCube3DLoop',
+    'levitateOrbit3DLoop', 'shockwavePulseLoop', 'neonStrobeLoop', 'fireflySwarmLoop', 'pendulum3DLoop'
+  ];
+  const allNew = [...newInIds, ...newOutIds, ...newLoopIds];
+  assert.equal(allNew.length, 30);
+
+  const cssText = fs.readFileSync('app/src/main/assets/www/css/studio.css', 'utf8');
+  const proj = createEmptyProject('New30AnimsProj', { fps: 30, width: 1080, height: 1920 });
+  const textLayer = TimelineEngine.createTextLayer(proj, 0);
+  textLayer.endFrame = 120;
+  const shapeLayer = TimelineEngine.createShapeLayer(proj, 'star', 0);
+  shapeLayer.endFrame = 120;
+  const videoLayer = TimelineEngine.createMediaLayer(proj, { id: 'v30', type: 'video', name: 'V.mp4', durationMs: 4000 }, 0);
+  videoLayer.endFrame = 120;
+
+  for (const id of allNew) {
+    const catItem = ANIMATION_CATALOG.find((x) => x.id === id);
+    const presetItem = ANIMATION_PRESETS.find((x) => x.id === id);
+    assert.ok(catItem, `ANIMATION_CATALOG contains ${id}`);
+    assert.equal(catItem.target, 'all', `${id} targets all item types (text/image/video/shape/sticker)`);
+    assert.ok(presetItem, `ANIMATION_PRESETS contains ${id}`);
+    assert.ok(cssText.includes(`.${catItem.animClass}`), `studio.css has preview rule .${catItem.animClass}`);
+
+    for (const layerType of ['text', 'video', 'image', 'shape', 'sticker']) {
+      const list = getAnimationCatalogForLayerType(layerType, catItem.cat).map((x) => x.id);
+      assert.ok(list.includes(id), `${id} should appear in ${layerType} ${catItem.cat} catalog`);
+    }
+
+    // Apply on both text and video/shape layers
+    for (const lyr of [textLayer, shapeLayer, videoLayer]) {
+      KeyframeEngine.clearPresetCategory(lyr, catItem.cat);
+      KeyframeEngine.applyPreset(lyr, id, proj.width, proj.height, 24);
+      const tagged = Object.values(lyr.keyframes || {}).flat().filter((k) => k.presetTag === catItem.cat);
+      assert.ok(tagged.length >= 2, `applyPreset(${id}) generates >=2 keyframes on ${lyr.type}`);
+    }
+  }
+
+  // Verify turntable3DLoop supports smooth multi-cycle rotY rotation across frames
+  KeyframeEngine.clearPresetCategory(shapeLayer, 'combo');
+  KeyframeEngine.applyPreset(shapeLayer, 'turntable3DLoop', proj.width, proj.height, 24);
+  const ry0 = KeyframeEngine.getValueAtFrame(shapeLayer, 'rotY', 0, 0);
+  const ryMid = KeyframeEngine.getValueAtFrame(shapeLayer, 'rotY', 45, 0);
+  assert.ok(ryMid > ry0 + 360, `turntable3DLoop continues smooth multi-cycle rotY rotation (ry0=${ry0}, ryMid=${ryMid})`);
+
+  // Verify particle animations emit finite, positioned particles during active window
+  for (const [id, spec] of Object.entries(PARTICLE_ANIMATION_SPECS)) {
+    const lyr = TimelineEngine.createShapeLayer(proj, 'rectangle', 0);
+    lyr.endFrame = 120;
+    KeyframeEngine.applyPreset(lyr, id, proj.width, proj.height, 24);
+    assert.equal(KeyframeEngine.hasParticleAnimation(lyr), true);
+    const evalFrame = spec.cat === 'out' ? 110 : spec.cat === 'in' ? 10 : 50;
+    const pts = KeyframeEngine.evaluateAnimationParticles(lyr, evalFrame, proj.width, proj.height, 30, 320, 180);
+    assert.ok(pts.length > 0, `Particle preset ${id} emits particles at frame ${evalFrame}`);
+    for (const p of pts) {
+      assert.ok(Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z) && Number.isFinite(p.size) && Number.isFinite(p.alpha));
+      assert.ok(p.alpha >= 0 && p.alpha <= 1);
+    }
+  }
+});
+
 
 
 

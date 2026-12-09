@@ -319,6 +319,8 @@ export class HomeDialogs {
     } else if (activeTab === 'storage') {
       const counts = this.app.projectManager.getCounts();
       const totalNative = nativeStats?.totalBytes ? formatBytesShort(nativeStats.totalBytes) : 'IndexedDB Local';
+      const syncStatus = this.app.state?.folderSyncStatus || {};
+      const folderConnected = !syncStatus.needsFolderGrant;
       paneHtml = `
         <h6 class="fw-semibold mb-3">Storage Overview</h6>
         <div class="row g-2 mb-3">
@@ -336,9 +338,26 @@ export class HomeDialogs {
           </div>
         </div>
         <div class="mb-3">
-          <label class="form-label lk-muted-xs">Project Directory (Otomatis)</label>
+          <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
+            <label class="form-label lk-muted-xs mb-0">Project Directory (Otomatis)</label>
+            <span class="badge ${folderConnected ? 'bg-success bg-opacity-25 text-success' : 'bg-warning bg-opacity-25 text-warning'}">
+              ${folderConnected ? 'Terhubung Otomatis' : 'Perlu Izin Akses Folder'}
+            </span>
+          </div>
           <input type="text" class="form-control form-control-sm lk-input" value="Internal/Documents/Lukris" readonly />
-          <div class="lk-muted-2xs mt-1">Project JSON disimpan &amp; dimuat otomatis dari folder <code>Documents/Lukris</code> tanpa menggandakan file media.</div>
+          <div class="lk-muted-2xs mt-1">Project JSON disimpan &amp; dimuat otomatis dari folder <code>Documents/Lukris</code> (termasuk project dari instalasi sebelumnya) tanpa menggandakan file media.</div>
+          <div class="d-flex flex-wrap gap-2 mt-2">
+            ${window.AndroidBridge?.requestLukrisFolderAccess ? `
+              <button type="button" id="btnSettingsConnectLukrisFolder" class="btn btn-sm ${folderConnected ? 'lk-btn-secondary' : 'lk-btn-primary'}">
+                <i class="bi bi-folder-check me-1"></i>${folderConnected ? 'Ubah / Verifikasi Folder' : 'Hubungkan Documents/Lukris'}
+              </button>
+            ` : ''}
+            ${window.AndroidBridge?.requestExternalProjectSync ? `
+              <button type="button" id="btnSettingsRescanLukrisFolder" class="btn btn-sm lk-btn-secondary">
+                <i class="bi bi-arrow-repeat me-1 text-info"></i>Pindai Ulang Project
+              </button>
+            ` : ''}
+          </div>
         </div>
         <button type="button" id="btnSettingsCleanupMedia" class="btn btn-sm lk-btn-secondary">
           <i class="bi bi-stars me-1 text-warning"></i>Cleanup Unused Native Files
@@ -514,6 +533,15 @@ export class HomeDialogs {
 
     body.querySelector('#btnGeneralClearCache')?.addEventListener('click', (e) => {
       handleSafeClearCache(e.currentTarget);
+    });
+
+    body.querySelector('#btnSettingsConnectLukrisFolder')?.addEventListener('click', () => {
+      window.AndroidBridge?.requestLukrisFolderAccess?.();
+    });
+
+    body.querySelector('#btnSettingsRescanLukrisFolder')?.addEventListener('click', () => {
+      this.app.syncExternalProjectsNow?.();
+      this.app.core.showToast('Memindai folder Documents/Lukris...', 'info');
     });
 
     body.querySelector('#btnSettingsCleanupMedia')?.addEventListener('click', async (e) => {

@@ -498,14 +498,19 @@ export class PanelsUI {
       const effItalic = entry.category !== 'System' ? Boolean(entry.italic) : Boolean(tp.italic);
       this.app.mutateProject(() => {
         tp.fontFamily = entry.family;
+        tp._rev = (Number(tp._rev) || 0) + 1;
         if (entry.category !== 'System') {
           tp.fontWeight = effWeight;
           tp.italic = effItalic;
+          if (Array.isArray(layer?.keyframes?.fontWeight) && layer.keyframes.fontWeight.length > 0) {
+            const numW = Math.max(100, Math.min(900, Number(effWeight) || 700));
+            KeyframeEngine.setKeyframe(layer, 'fontWeight', this.app.currentFrame, numW);
+          }
         }
+        this.app.renderer?.clearFontRasterCache?.();
       });
-      this.app.renderer?.clearFontRasterCache?.();
       this.app.ensureCanvasFontLoaded?.(entry.family, effWeight, effItalic, false);
-      this.app.renderPreview?.();
+      this.renderTextKeyframePanel({ force: true });
     };
 
     grid.onclick = (e) => {
@@ -554,12 +559,15 @@ export class PanelsUI {
             if (!this._isFontPreviewReady(family, weight, italic)) {
               try {
                 if (typeof document !== 'undefined' && document.fonts?.load) {
+                  const desc = `${italic ? 'italic ' : ''}${weight} 18px "${family}"`;
                   await Promise.race([
-                    document.fonts.load(`${italic ? 'italic ' : ''}${weight} 18px "${family}"`),
+                    document.fonts.load(desc),
                     new Promise((resolve) => setTimeout(resolve, 2500))
                   ]);
+                  if (typeof document.fonts.check !== 'function' || document.fonts.check(desc)) {
+                    this.app._loadedFontKeys?.add(`${family}|${weight}|${italic ? 'italic' : 'normal'}`);
+                  }
                 }
-                this.app._loadedFontKeys?.add(`${family}|${weight}|${italic ? 'italic' : 'normal'}`);
               } catch {}
             }
             if (token === this._fontHydrateToken && card.isConnected) {

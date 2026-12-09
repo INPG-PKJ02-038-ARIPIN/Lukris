@@ -11,12 +11,14 @@ export function renderProjectsPage(container, state) {
     favoritesOnly,
     searchQuery,
     lazyThumbnails,
-    mode // 'projects' | 'favorites' | 'trash'
+    mode, // 'projects' | 'favorites' | 'trash'
+    folderSyncStatus
   } = state;
 
   const isTrash = mode === 'trash';
   const isFavPage = mode === 'favorites';
   const title = isTrash ? 'Trash' : isFavPage ? 'Favorite Projects' : 'All Projects';
+  const needsFolderGrant = !isTrash && Boolean(folderSyncStatus?.needsFolderGrant);
 
   container.innerHTML = `
     <div class="lk-page-stack">
@@ -42,6 +44,23 @@ export function renderProjectsPage(container, state) {
           </div>
         ` : ''}
       </div>
+
+      ${needsFolderGrant ? `
+        <div class="lk-folder-recovery-banner" role="region" aria-label="Sinkronisasi Folder Lukris">
+          <div class="d-flex align-items-start gap-2 min-w-0">
+            <span class="lk-folder-recovery-icon"><i class="bi bi-folder2-open"></i></span>
+            <div class="min-w-0">
+              <div class="small fw-semibold">Pulihkan Project di <code>Documents/Lukris</code></div>
+              <div class="lk-muted-xs">Hubungkan folder agar semua project lama dari instalasi sebelumnya terbaca otomatis.</div>
+            </div>
+          </div>
+          <div class="d-flex align-items-center gap-2 flex-shrink-0">
+            <button type="button" id="btnProjectsConnectLukrisFolder" class="btn btn-sm lk-btn-primary" data-action="connect-lukris-folder">
+              <i class="bi bi-folder-check me-1"></i>Hubungkan Folder
+            </button>
+          </div>
+        </div>
+      ` : ''}
 
       <section class="lk-section">
         ${renderProjectControls({

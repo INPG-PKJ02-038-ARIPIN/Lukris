@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { KEYFRAME_LANE_GROUPS, CAMERA_LANE_GROUPS, LIGHT_LANE_GROUPS, CUBIC_BEZIER_PRESETS, ANIMATION_PRESETS, PARTICLE_ANIMATION_SPECS, KeyframeEngine, EASING_TYPES } from '../src/main/assets/www/js/engine/keyframeEngine.js';
+import { KEYFRAME_LANE_GROUPS, CAMERA_LANE_GROUPS, LIGHT_LANE_GROUPS, CUBIC_BEZIER_PRESETS, ANIMATION_PRESETS, PARTICLE_ANIMATION_SPECS, KeyframeEngine, EASING_TYPES, parseNumericFontWeight } from '../src/main/assets/www/js/engine/keyframeEngine.js';
+import { ProjectManager } from '../src/main/assets/www/js/home/projectManager.js';
 import { GsapMotionEngine } from '../src/main/assets/www/js/engine/gsapEngine.js';
 import { SKYBOX_PRESETS, SharedThreeWorld, ThreeWorldEngine, extractContoursFromBinaryMask } from '../src/main/assets/www/js/engine/threeWorldEngine.js';
 import { buildThreeFromGltfJson, parseGlbBuffer } from '../src/main/assets/www/js/engine/gltfLoader3D.js';
@@ -8259,6 +8260,113 @@ test('30 new In/Out/Loop particle & 3D animations work across Text, Image, Video
     }
   }
 });
+
+test('Text fontWeight, font spec cache normalization, and animation scale preserve formatting', () => {
+  assert.equal(parseNumericFontWeight('normal'), 400);
+  assert.equal(parseNumericFontWeight('bold'), 700);
+  assert.equal(parseNumericFontWeight('500'), 500);
+  assert.equal(parseNumericFontWeight(undefined, 700), 700);
+
+  const proj = createEmptyProject('TextConsistency', { fps: 30, width: 1080, height: 1920 });
+  const layer = TimelineEngine.createTextLayer(proj, 0);
+  layer.endFrame = 120;
+  layer.textProps.fontFamily = 'Poppins';
+  layer.textProps.fontWeight = 'normal';
+  layer.textProps.italic = true;
+  layer.textProps.fontSize = 84;
+  layer.transform.scaleX = 1.65;
+  layer.transform.scaleY = 1.65;
+
+  const styleNormal = KeyframeEngine.resolveTextStyleAtFrame(layer, 15);
+  assert.equal(styleNormal.fontWeight, 400, 'normal fontWeight must stay 400 instead of being coerced to 700');
+  assert.equal(styleNormal.fontSize, 84);
+
+  layer.textProps.fontWeight = 'bold';
+  const styleBold = KeyframeEngine.resolveTextStyleAtFrame(layer, 15);
+  assert.equal(styleBold.fontWeight, 700);
+
+  const renderer = new RendererEngine(
+    { width: 540, height: 960, style: {}, getBoundingClientRect: () => ({ width: 540, height: 960 }), getContext: () => null },
+    { width: 540, height: 960, style: {}, getBoundingClientRect: () => ({ width: 540, height: 960 }), getContext: () => null }
+  );
+  assert.equal(
+    renderer._buildCanvasFontString({ fontFamily: 'Poppins', fontSize: 84, fontWeight: 'normal', italic: true }),
+    renderer._buildCanvasFontString({ fontFamily: 'Poppins', fontSize: 84, fontWeight: 400, italic: true }),
+    'Static normal and keyframed 400 produce identical Canvas font specs'
+  );
+  assert.equal(
+    renderer._buildCanvasFontString({ fontFamily: 'Poppins', fontSize: 84, fontWeight: 'bold', italic: false }),
+    renderer._buildCanvasFontString({ fontFamily: 'Poppins', fontSize: 84, fontWeight: 700, italic: false })
+  );
+
+  // Presets that animate scale must respect the layer's baseScaleX/baseScaleY rather than snapping back to 1.0
+  layer.textProps.fontWeight = 'normal';
+  const scalePresets = [
+    { id: 'textPopBounce', probeOffset: 10 },
+    { id: 'spinOut', probeOffset: 96 },
+    { id: 'shrinkBounceOut', probeOffset: 96 },
+    { id: 'textShrinkSpinOut', probeOffset: 96 },
+    { id: 'vortexSuckOut', probeOffset: 96 },
+    { id: 'blackHolePullOut', probeOffset: 96 }
+  ];
+  for (const { id, probeOffset } of scalePresets) {
+    for (const cat of ['in', 'combo', 'out']) {
+      KeyframeEngine.clearPresetCategory(layer, cat);
+    }
+    layer.transform.scaleX = 1.65;
+    layer.transform.scaleY = 1.65;
+    KeyframeEngine.applyPreset(layer, id, proj.width, proj.height, 24);
+    const sx = KeyframeEngine.getValueAtFrame(layer, 'scaleX', probeOffset, 1.65);
+    const settleFrame = id === 'textPopBounce' ? 40 : 0;
+    const settleSx = KeyframeEngine.getValueAtFrame(layer, 'scaleX', settleFrame, 1.65);
+    assert.ok(Math.abs(settleSx - 1.65) < 0.05, `${id} preserves baseScaleX (got ${settleSx} at f=${settleFrame})`);
+    assert.ok(Number.isFinite(sx) && sx >= 0, `${id} scale stays valid at probeOffset`);
+  }
+});
+
+test('ProjectManager.reconcileExternalSync preserves mirror projects before SAF grant and restores Documents/Lukris projects', async () => {
+  const pm = new ProjectManager();
+  const baseProj = createEmptyProject('Reinstalled Doc Project', { fps: 60, width: 1080, height: 1920 });
+  baseProj.id = 'proj_reinstall_1';
+  baseProj.updatedAt = 2000;
+  baseProj.externalFolderUri = 'Documents/Lukris';
+  pm.projects = [pm._toMeta(baseProj)];
+
+  // 1) Scoped Storage before SAF grant: folderPresent=true, hasReadableListing=false, projects=[]
+  const preGrantRes = await pm.reconcileExternalSync({
+    folderPresent: true,
+    hasFolderAccess: false,
+    hasReadableListing: false,
+    needsFolderGrant: true,
+    folderLabel: 'Documents/Lukris',
+    source: 'documents_lukris_empty',
+    externalIds: [],
+    projects: []
+  });
+  assert.equal(preGrantRes.removedCount, 0, 'Must NOT prune existing projects before user grants SAF folder read access');
+  assert.equal(preGrantRes.needsFolderGrant, true);
+  assert.equal(pm.projects.length, 1);
+
+  // 2) After SAF grant returns projects from Documents/Lukris: restores new projects and keeps newest
+  const extProj2 = createEmptyProject('Month Later Doc', { fps: 60, width: 1080, height: 1920 });
+  extProj2.id = 'proj_reinstall_2';
+  extProj2.updatedAt = 5000;
+  const postGrantRes = await pm.reconcileExternalSync({
+    folderPresent: true,
+    hasFolderAccess: true,
+    hasReadableListing: true,
+    needsFolderGrant: false,
+    folderLabel: 'Documents/Lukris',
+    source: 'documents_lukris_saf',
+    externalIds: ['proj_reinstall_2'],
+    projects: [extProj2]
+  });
+  assert.equal(postGrantRes.restoredCount, 1);
+  assert.equal(postGrantRes.removedCount, 1, 'Once hasReadableListing=true, entries deleted from Documents/Lukris are pruned');
+  assert.equal(pm.projects.length, 1);
+  assert.equal(pm.projects[0].id, 'proj_reinstall_2');
+});
+
 
 
 

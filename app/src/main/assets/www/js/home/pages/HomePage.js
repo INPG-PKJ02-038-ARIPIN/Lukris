@@ -22,12 +22,32 @@ export function renderHomePage(container, state) {
     libraryPreviewItems,
     loadingLibraryCategory,
     templates,
-    aiTools
+    aiTools,
+    folderSyncStatus
   } = state;
+
+  const needsFolderGrant = Boolean(folderSyncStatus?.needsFolderGrant);
 
   container.innerHTML = `
     <div class="lk-page-stack">
       ${renderHeroSection()}
+
+      ${needsFolderGrant ? `
+        <div class="lk-folder-recovery-banner" role="region" aria-label="Sinkronisasi Folder Lukris">
+          <div class="d-flex align-items-start gap-2 min-w-0">
+            <span class="lk-folder-recovery-icon"><i class="bi bi-folder2-open"></i></span>
+            <div class="min-w-0">
+              <div class="small fw-semibold">Pulihkan Project di <code>Documents/Lukris</code></div>
+              <div class="lk-muted-xs">Setelah install ulang, hubungkan 1x agar project lama di folder Lukris tampil otomatis.</div>
+            </div>
+          </div>
+          <div class="d-flex align-items-center gap-2 flex-shrink-0">
+            <button type="button" id="btnHomeConnectLukrisFolder" class="btn btn-sm lk-btn-primary" data-action="connect-lukris-folder">
+              <i class="bi bi-folder-check me-1"></i>Hubungkan Folder
+            </button>
+          </div>
+        </div>
+      ` : ''}
 
       <section class="lk-section" aria-label="Pilih Project">
         ${renderProjectControls({

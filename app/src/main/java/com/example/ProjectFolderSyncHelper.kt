@@ -3,9 +3,11 @@ package com.example
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,9 +16,11 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Mengelola folder otomatis `Internal/Documents/Lukris`:
- * - Pada peluncuran / instalasi pertama, otomatis membuat folder `Documents/Lukris` jika belum ada.
- * - Jika sudah ada file project (`.mfproj.json` / `.json`) di `Documents/Lukris`, otomatis memindai dan menampilkannya.
- * - Menyimpan data JSON timeline & lokasi media referensinya tanpa menggandakan file media pengguna.
+ * - Memastikan folder `Documents/Lukris` tersedia tanpa membuat file penanda ganda.
+ * - Mendukung akses SAF `OpenDocumentTree` persisten (Android 10-15) agar project lama di
+ *   `Documents/Lukris` tetap terbaca otomatis setelah uninstall lalu install ulang.
+ * - Menjaga cerminan JSON ringan di `filesDir/lukris_projects_mirror` (ikut Auto Backup)
+ *   dan menggabungkan kandidat project berdasarkan `updatedAt` terbaru tanpa menduplikasi file media.
  */
 class ProjectFolderSyncHelper(
     private val context: Context,
@@ -28,9 +32,136 @@ class ProjectFolderSyncHelper(
     companion object {
         const val FOLDER_NAME = "Lukris"
         const val DISPLAY_FOLDER_PATH = "Documents/Lukris"
+        const val PREFS_NAME = "lukris_project_folder_prefs"
+        const val PREF_SAF_TREE_URI = "saf_tree_uri"
+        const val MIRROR_DIR_NAME = "lukris_projects_mirror"
         private const val PROJ_EXT = ".mfproj.json"
         private const val WORKSPACE_MARKER_NAME = "lukris_workspace.txt"
         private const val MAX_JSON_BYTES = 16L * 1024L * 1024L
+        private const val MAX_SAF_SCAN_DEPTH = 2
+
+        internal data class ProjectCandidate(
+            val id: String,
+            val updatedAt: Long,
+            val jsonObj: JSONObject,
+            val sourceUri: Uri? = null,
+            val sourceFileName: String? = null,
+            val fromExternalFolder: Boolean = false
+        )
+
+        internal fun buildTargetProjectFileName(title: String, projectId: String): String {
+            val safeTitle = sanitizeFileSegment(title)
+            return "${safeTitle}__${projectId}${PROJ_EXT}"
+        }
+
+        internal fun sanitizeFileSegment(raw: String): String {
+            val clean = raw.trim().replace(Regex("[^a-zA-Z0-9._ -]"), "_").replace(Regex("\\s+"), "_").trim('_', '.')
+            return clean.take(40).ifEmpty { "Project" }
+        }
+
+        internal fun isProjectJsonFileName(name: String): Boolean {
+            val lower = name.lowercase()
+            return lower.endsWith(PROJ_EXT) || lower.endsWith(".json")
+        }
+
+        internal fun isProjectFileForId(fileName: String, projectId: String): Boolean {
+            val lower = fileName.lowercase()
+            val idLower = projectId.lowercase()
+            return lower == "${idLower}${PROJ_EXT}" ||
+                lower.endsWith("__${idLower}${PROJ_EXT}") ||
+                lower == "${idLower}.json" ||
+                lower.endsWith("__${idLower}.json")
+        }
+
+        internal fun mergeCandidateIntoMap(
+            candidates: MutableMap<String, ProjectCandidate>,
+            rawJsonText: String,
+            sourceUri: Uri? = null,
+            sourceFileName: String? = null,
+            fromExternalFolder: Boolean = true
+        ): String? {
+            val projObj = try { JSONObject(rawJsonText) } catch (_: Exception) { return null }
+            val projId = projObj.optString("id", "").trim()
+            val layers = projObj.optJSONArray("layers") ?: return null
+            if (projId.isEmpty() || layers.length() < 0) return null
+
+            val updatedAt = projObj.optLong("updatedAt", projObj.optLong("createdAt", 0L))
+            val prev = candidates[projId]
+            val shouldReplace = prev == null ||
+                updatedAt > prev.updatedAt ||
+                (updatedAt == prev.updatedAt && fromExternalFolder && !prev.fromExternalFolder) ||
+                (updatedAt == prev.updatedAt && sourceUri != null && prev.sourceUri == null)
+
+            if (shouldReplace) {
+                candidates[projId] = ProjectCandidate(
+                    id = projId,
+                    updatedAt = updatedAt,
+                    jsonObj = projObj,
+                    sourceUri = sourceUri ?: prev?.sourceUri,
+                    sourceFileName = sourceFileName ?: prev?.sourceFileName,
+                    fromExternalFolder = fromExternalFolder || (prev?.fromExternalFolder == true)
+                )
+            }
+            return projId
+        }
+
+        internal fun scanProjectDirectoryFiles(
+            dir: File,
+            candidates: MutableMap<String, ProjectCandidate>,
+            fromExternalFolder: Boolean
+        ): Boolean {
+            if (!dir.exists() || !dir.isDirectory) return false
+            val files = dir.listFiles() ?: return false
+            var foundAny = false
+            for (f in files) {
+                if (!f.isFile || !isProjectJsonFileName(f.name) || f.length() > MAX_JSON_BYTES) continue
+                val text = try { f.readText(Charsets.UTF_8) } catch (_: Exception) { null } ?: continue
+                if (mergeCandidateIntoMap(candidates, text, null, f.name, fromExternalFolder) != null) {
+                    foundAny = true
+                }
+            }
+            return foundAny
+        }
+
+        internal fun writeProjectFileToDir(
+            dir: File,
+            projId: String,
+            targetFileName: String,
+            jsonText: String
+        ): Boolean {
+            return try {
+                if (!dir.exists()) dir.mkdirs()
+                if (!dir.isDirectory || !dir.canWrite()) return false
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && isProjectFileForId(f.name, projId) && f.name != targetFileName) {
+                        try { f.delete() } catch (_: Exception) {}
+                    }
+                }
+                File(dir, targetFileName).writeText(jsonText, Charsets.UTF_8)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        internal fun deleteProjectFilesFromDir(dir: File, cleanId: String) {
+            try {
+                if (!dir.exists() || !dir.isDirectory) return
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && isProjectFileForId(f.name, cleanId)) {
+                        try { f.delete() } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun getPrefs() = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun getInternalMirrorDir(): File {
+        return File(context.filesDir, MIRROR_DIR_NAME).apply {
+            if (!exists()) mkdirs()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -39,16 +170,112 @@ class ProjectFolderSyncHelper(
         return File(docs, FOLDER_NAME)
     }
 
+    fun buildInitialLukrisDocumentsUri(): Uri? {
+        return try {
+            DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:Documents/$FOLDER_NAME"
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun getPersistedSafTreeUri(): Uri? {
+        val raw = try {
+            getPrefs().getString(PREF_SAF_TREE_URI, null)?.trim()
+        } catch (_: Exception) {
+            null
+        }
+        if (raw.isNullOrEmpty()) return null
+        val uri = try { Uri.parse(raw) } catch (_: Exception) { return null }
+        val perms = try {
+            context.contentResolver.persistedUriPermissions
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val hasRead = perms.any { it.uri == uri && it.isReadPermission }
+        if (!hasRead) {
+            clearSafTreeUri()
+            return null
+        }
+        return uri
+    }
+
+    fun persistSafTreeUri(uri: Uri?): Boolean {
+        if (uri == null) return false
+        return try {
+            try {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(uri, flags)
+            } catch (_: SecurityException) {
+                try {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: Exception) {}
+            }
+            getPrefs().edit().putString(PREF_SAF_TREE_URI, uri.toString()).apply()
+            true
+        } catch (e: Exception) {
+            NativeRuntimeLogStore.log("storage", "warn", "Simpan izin folder SAF gagal: ${e.message}", "ProjectFolderSync")
+            false
+        }
+    }
+
+    fun clearSafTreeUri() {
+        try {
+            getPrefs().edit().remove(PREF_SAF_TREE_URI).apply()
+        } catch (_: Exception) {}
+    }
+
+    fun hasPersistedSafTreeAccess(): Boolean {
+        val treeUri = getPersistedSafTreeUri() ?: return false
+        return try {
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            context.contentResolver.query(
+                rootDocUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                cursor.moveToFirst()
+            } ?: false
+        } catch (_: Exception) {
+            clearSafTreeUri()
+            false
+        }
+    }
+
+    fun hasReadableExternalAccess(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+        if (hasPersistedSafTreeAccess()) return true
+        val dir = getDirectLukrisDir()
+        return dir.exists() && dir.isDirectory && dir.canRead()
+    }
+
     fun getStatusJson(): JSONObject {
-        val exists = isLukrisFolderPresent()
+        val safUri = getPersistedSafTreeUri()
+        val hasSaf = safUri != null && hasPersistedSafTreeAccess()
+        val hasAccess = hasSaf || hasReadableExternalAccess()
+        val exists = hasSaf || isLukrisFolderPresent()
+        val needsGrant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasAccess
         return JSONObject().apply {
             put("folderPresent", exists)
+            put("hasFolderAccess", hasAccess)
+            put("hasReadableListing", hasAccess)
+            put("needsFolderGrant", needsGrant)
+            put("safTreeUri", safUri?.toString() ?: "")
             put("folderLabel", DISPLAY_FOLDER_PATH)
             put("defaultMirrorPath", DISPLAY_FOLDER_PATH)
         }
     }
 
     fun isLukrisFolderPresent(): Boolean {
+        if (hasPersistedSafTreeAccess()) return true
         val dir = getDirectLukrisDir()
         if (dir.exists() && dir.isDirectory) return true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -58,11 +285,11 @@ class ProjectFolderSyncHelper(
     }
 
     /**
-     * Memastikan folder `Internal/Documents/Lukris` tersedia.
-     * Jika belum ada, otomatis dibuat lewat File.mkdirs() dan/atau MediaStore.Files (Android 10+).
+     * Memastikan folder `Internal/Documents/Lukris` tersedia tanpa menduplikasi file penanda.
      */
     fun ensureLukrisFolderExists(): Boolean {
         synchronized(syncLock) {
+            if (hasPersistedSafTreeAccess()) return true
             val dir = getDirectLukrisDir()
             if (dir.exists() && dir.isDirectory) return true
 
@@ -113,17 +340,23 @@ class ProjectFolderSyncHelper(
         if (projId.isEmpty()) return
 
         ensureLukrisFolderExists()
-        val safeTitle = sanitizeFileSegment(projObj.optString("name", "Untitled_Project"))
-        val targetFileName = "${safeTitle}__${projId}${PROJ_EXT}"
+        val targetFileName = buildTargetProjectFileName(projObj.optString("name", "Untitled_Project"), projId)
         val cleanPayloadText = projObj.toString()
 
         synchronized(syncLock) {
+            writeProjectFileToDir(getInternalMirrorDir(), projId, targetFileName, cleanPayloadText)
+
+            val safTreeUri = getPersistedSafTreeUri()
+            if (safTreeUri != null && writeProjectViaSafTree(safTreeUri, projId, targetFileName, cleanPayloadText)) {
+                return
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 if (writeProjectViaMediaStore(projId, targetFileName, cleanPayloadText)) {
                     return
                 }
             }
-            writeProjectDirect(projId, targetFileName, cleanPayloadText)
+            writeProjectFileToDir(getDirectLukrisDir(), projId, targetFileName, cleanPayloadText)
         }
     }
 
@@ -132,6 +365,13 @@ class ProjectFolderSyncHelper(
         if (cleanId.isEmpty()) return
         cachedExternalUrisByProjId.remove(cleanId)
         synchronized(syncLock) {
+            deleteProjectFilesFromDir(getInternalMirrorDir(), cleanId)
+
+            val safTreeUri = getPersistedSafTreeUri()
+            if (safTreeUri != null) {
+                deleteProjectFromSafTree(safTreeUri, cleanId)
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
                     val rows = queryMediaStoreDocumentsLukris()
@@ -142,36 +382,61 @@ class ProjectFolderSyncHelper(
                     }
                 } catch (_: Exception) {}
             }
-            try {
-                val dir = getDirectLukrisDir()
-                dir.listFiles()?.forEach { f ->
-                    if (f.isFile && isProjectFileForId(f.name, cleanId)) {
-                        try { f.delete() } catch (_: Exception) {}
-                    }
-                }
-            } catch (_: Exception) {}
+            deleteProjectFilesFromDir(getDirectLukrisDir(), cleanId)
         }
     }
 
     fun scanAndRestoreExternalProjects(): JSONObject {
         synchronized(syncLock) {
-            val folderPresent = ensureLukrisFolderExists()
-            val projectsArr = JSONArray()
-            val externalIdsArr = JSONArray()
-            val seenIds = HashSet<String>()
-            val restoredMediaMap = LinkedHashMap<String, JSONObject>()
+            val safTreeUri = getPersistedSafTreeUri()?.takeIf { hasPersistedSafTreeAccess() }
+            val hasSaf = safTreeUri != null
+            val folderPresent = hasSaf || ensureLukrisFolderExists()
+            val candidates = LinkedHashMap<String, ProjectCandidate>()
 
-            val foundDirect = scanFromDirectLukrisDir(seenIds, externalIdsArr, projectsArr, restoredMediaMap)
-            val foundMediaStore = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                scanFromMediaStoreLukris(seenIds, externalIdsArr, projectsArr, restoredMediaMap)
+            val foundSaf = if (safTreeUri != null) {
+                scanFromSafTree(safTreeUri, candidates)
             } else {
                 false
             }
+            val foundDirect = scanProjectDirectoryFiles(getDirectLukrisDir(), candidates, fromExternalFolder = true)
+            val foundMediaStore = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                scanFromMediaStoreLukris(candidates)
+            } else {
+                false
+            }
+            val foundMirror = scanProjectDirectoryFiles(getInternalMirrorDir(), candidates, fromExternalFolder = false)
+
+            val projectsArr = JSONArray()
+            val externalIdsArr = JSONArray()
+            val restoredMediaMap = LinkedHashMap<String, JSONObject>()
+
+            for (candidate in candidates.values) {
+                if (candidate.sourceUri != null && !candidate.sourceFileName.isNullOrEmpty()) {
+                    cachedExternalUrisByProjId[candidate.id] = candidate.sourceFileName to candidate.sourceUri
+                }
+                val layers = candidate.jsonObj.optJSONArray("layers") ?: continue
+                externalIdsArr.put(candidate.id)
+                extractMediaRefsWithoutCopying(candidate.jsonObj, layers, restoredMediaMap)
+                projectsArr.put(candidate.jsonObj)
+
+                // Pastikan file hasil scan eksternal juga dicerminkan di mirror internal agar ikut Auto Backup
+                val targetName = buildTargetProjectFileName(candidate.jsonObj.optString("name", "Project"), candidate.id)
+                val mirrorFile = File(getInternalMirrorDir(), targetName)
+                if (!mirrorFile.exists() || candidate.fromExternalFolder) {
+                    writeProjectFileToDir(getInternalMirrorDir(), candidate.id, targetName, candidate.jsonObj.toString())
+                }
+            }
+
+            val hasReadableAccess = hasSaf || foundSaf || foundDirect || (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
+            val hasReadableListing = hasReadableAccess || candidates.values.any { it.fromExternalFolder }
+            val needsGrant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasReadableAccess
 
             val source = when {
+                foundSaf -> "documents_lukris_saf"
                 foundDirect && foundMediaStore -> "documents_lukris"
                 foundDirect -> "documents_lukris_direct"
                 foundMediaStore -> "documents_lukris_mediastore"
+                foundMirror -> "internal_backup_mirror"
                 folderPresent -> "documents_lukris_empty"
                 else -> "none"
             }
@@ -181,6 +446,10 @@ class ProjectFolderSyncHelper(
 
             return JSONObject().apply {
                 put("folderPresent", folderPresent)
+                put("hasFolderAccess", hasReadableAccess)
+                put("hasReadableListing", hasReadableListing)
+                put("needsFolderGrant", needsGrant)
+                put("safTreeUri", if (hasSaf) safTreeUri.toString() else "")
                 put("folderLabel", DISPLAY_FOLDER_PATH)
                 put("defaultMirrorPath", DISPLAY_FOLDER_PATH)
                 put("source", source)
@@ -190,6 +459,156 @@ class ProjectFolderSyncHelper(
                 put("restoredFonts", JSONArray())
             }
         }
+    }
+
+    private fun resolveSafWriteTargetFolderDocId(treeUri: Uri): String {
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        if (rootDocId.endsWith("/$FOLDER_NAME", ignoreCase = true) || rootDocId.equals(FOLDER_NAME, ignoreCase = true)) {
+            return rootDocId
+        }
+        val resolver = context.contentResolver
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        try {
+            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (cursor.moveToNext()) {
+                    val mime = if (mimeIdx >= 0) (cursor.getString(mimeIdx) ?: "") else ""
+                    val name = if (nameIdx >= 0) (cursor.getString(nameIdx) ?: "") else ""
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR && name.equals(FOLDER_NAME, ignoreCase = true)) {
+                        val subId = if (idIdx >= 0) cursor.getString(idIdx) else null
+                        if (!subId.isNullOrBlank()) return subId
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return rootDocId
+    }
+
+    private fun collectSafProjectDocs(
+        treeUri: Uri,
+        docId: String,
+        depth: Int,
+        out: MutableList<Triple<Uri, String, Long>>
+    ) {
+        if (depth > MAX_SAF_SCAN_DEPTH) return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE
+        )
+        try {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                while (cursor.moveToNext()) {
+                    val childId = if (idIdx >= 0) (cursor.getString(idIdx) ?: "") else ""
+                    if (childId.isEmpty()) continue
+                    val name = if (nameIdx >= 0) (cursor.getString(nameIdx) ?: "") else ""
+                    val mime = if (mimeIdx >= 0) (cursor.getString(mimeIdx) ?: "") else ""
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        collectSafProjectDocs(treeUri, childId, depth + 1, out)
+                    } else if (isProjectJsonFileName(name)) {
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                        out.add(Triple(docUri, name, size))
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun scanFromSafTree(
+        treeUri: Uri,
+        candidates: MutableMap<String, ProjectCandidate>
+    ): Boolean {
+        val rootDocId = try {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        } catch (_: Exception) {
+            return false
+        }
+        val docs = ArrayList<Triple<Uri, String, Long>>()
+        collectSafProjectDocs(treeUri, rootDocId, 0, docs)
+        var foundAny = false
+        for ((docUri, name, size) in docs) {
+            if (size > MAX_JSON_BYTES) continue
+            val text = try {
+                context.contentResolver.openInputStream(docUri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (mergeCandidateIntoMap(candidates, text, docUri, name, fromExternalFolder = true) != null) {
+                foundAny = true
+            }
+        }
+        return foundAny
+    }
+
+    private fun writeProjectViaSafTree(
+        treeUri: Uri,
+        projId: String,
+        targetFileName: String,
+        jsonText: String
+    ): Boolean {
+        return try {
+            val resolver = context.contentResolver
+            val targetFolderDocId = resolveSafWriteTargetFolderDocId(treeUri)
+            val existingDocs = ArrayList<Triple<Uri, String, Long>>()
+            collectSafProjectDocs(treeUri, targetFolderDocId, 0, existingDocs)
+
+            var targetDocUri: Uri? = null
+            for ((docUri, name, _) in existingDocs) {
+                if (isProjectFileForId(name, projId)) {
+                    if (name == targetFileName && targetDocUri == null) {
+                        targetDocUri = docUri
+                    } else {
+                        try { DocumentsContract.deleteDocument(resolver, docUri) } catch (_: Exception) {}
+                    }
+                }
+            }
+
+            if (targetDocUri == null) {
+                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, targetFolderDocId)
+                targetDocUri = DocumentsContract.createDocument(resolver, parentUri, "application/json", targetFileName)
+            }
+            if (targetDocUri == null) return false
+
+            val wrote = resolver.openOutputStream(targetDocUri, "wt")?.use { out ->
+                out.write(jsonText.toByteArray(Charsets.UTF_8))
+                out.flush()
+                true
+            } ?: false
+            if (wrote) {
+                cachedExternalUrisByProjId[projId] = targetFileName to targetDocUri
+            }
+            wrote
+        } catch (e: Exception) {
+            NativeRuntimeLogStore.log("storage", "warn", "Simpan SAF Documents/Lukris gagal: ${e.message}", "ProjectFolderSync")
+            false
+        }
+    }
+
+    private fun deleteProjectFromSafTree(treeUri: Uri, cleanId: String) {
+        try {
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val existingDocs = ArrayList<Triple<Uri, String, Long>>()
+            collectSafProjectDocs(treeUri, rootDocId, 0, existingDocs)
+            for ((docUri, name, _) in existingDocs) {
+                if (isProjectFileForId(name, cleanId)) {
+                    try { DocumentsContract.deleteDocument(context.contentResolver, docUri) } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
     }
 
     private fun writeProjectViaMediaStore(
@@ -266,44 +685,8 @@ class ProjectFolderSyncHelper(
         }
     }
 
-    private fun writeProjectDirect(projId: String, targetFileName: String, jsonText: String) {
-        try {
-            val dir = getDirectLukrisDir().apply { mkdirs() }
-            if (!dir.canWrite()) return
-            dir.listFiles()?.forEach { f ->
-                if (f.isFile && isProjectFileForId(f.name, projId) && f.name != targetFileName) {
-                    try { f.delete() } catch (_: Exception) {}
-                }
-            }
-            File(dir, targetFileName).writeText(jsonText, Charsets.UTF_8)
-        } catch (_: Exception) {}
-    }
-
-    private fun scanFromDirectLukrisDir(
-        seenIds: MutableSet<String>,
-        externalIdsArr: JSONArray,
-        projectsArr: JSONArray,
-        restoredMediaMap: MutableMap<String, JSONObject>
-    ): Boolean {
-        val dir = getDirectLukrisDir()
-        if (!dir.exists() || !dir.isDirectory) return false
-        val files = dir.listFiles() ?: return false
-        var foundAny = false
-        for (f in files) {
-            if (!f.isFile || !isProjectJsonFileName(f.name) || f.length() > MAX_JSON_BYTES) continue
-            val text = try { f.readText(Charsets.UTF_8) } catch (_: Exception) { null } ?: continue
-            if (ingestProjectJsonText(text, seenIds, externalIdsArr, projectsArr, restoredMediaMap)) {
-                foundAny = true
-            }
-        }
-        return foundAny
-    }
-
     private fun scanFromMediaStoreLukris(
-        seenIds: MutableSet<String>,
-        externalIdsArr: JSONArray,
-        projectsArr: JSONArray,
-        restoredMediaMap: MutableMap<String, JSONObject>
+        candidates: MutableMap<String, ProjectCandidate>
     ): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         val rows = queryMediaStoreDocumentsLukris().filter { isProjectJsonFileName(it.second) }
@@ -314,34 +697,11 @@ class ProjectFolderSyncHelper(
             val text = try {
                 context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
             } catch (_: Exception) { null } ?: continue
-            if (ingestProjectJsonText(text, seenIds, externalIdsArr, projectsArr, restoredMediaMap, uri, name)) {
+            if (mergeCandidateIntoMap(candidates, text, uri, name, fromExternalFolder = true) != null) {
                 foundAny = true
             }
         }
         return foundAny
-    }
-
-    private fun ingestProjectJsonText(
-        text: String,
-        seenIds: MutableSet<String>,
-        externalIdsArr: JSONArray,
-        projectsArr: JSONArray,
-        restoredMediaMap: MutableMap<String, JSONObject>,
-        sourceUri: Uri? = null,
-        sourceFileName: String? = null
-    ): Boolean {
-        val projObj = try { JSONObject(text) } catch (_: Exception) { return false }
-        val projId = projObj.optString("id", "").trim()
-        val layers = projObj.optJSONArray("layers") ?: return false
-        if (projId.isEmpty() || seenIds.contains(projId)) return false
-        if (sourceUri != null && !sourceFileName.isNullOrEmpty()) {
-            cachedExternalUrisByProjId[projId] = sourceFileName to sourceUri
-        }
-        seenIds.add(projId)
-        externalIdsArr.put(projId)
-        extractMediaRefsWithoutCopying(projObj, layers, restoredMediaMap)
-        projectsArr.put(projObj)
-        return true
     }
 
     /**
@@ -422,25 +782,6 @@ class ProjectFolderSyncHelper(
             }
         } catch (_: Exception) {}
         return out
-    }
-
-    private fun sanitizeFileSegment(raw: String): String {
-        val clean = raw.trim().replace(Regex("[^a-zA-Z0-9._ -]"), "_").replace(Regex("\\s+"), "_").trim('_', '.')
-        return clean.take(40).ifEmpty { "Project" }
-    }
-
-    private fun isProjectJsonFileName(name: String): Boolean {
-        val lower = name.lowercase()
-        return lower.endsWith(PROJ_EXT) || lower.endsWith(".json")
-    }
-
-    private fun isProjectFileForId(fileName: String, projectId: String): Boolean {
-        val lower = fileName.lowercase()
-        val idLower = projectId.lowercase()
-        return lower == "${idLower}${PROJ_EXT}" ||
-            lower.endsWith("__${idLower}${PROJ_EXT}") ||
-            lower == "${idLower}.json" ||
-            lower.endsWith("__${idLower}.json")
     }
 
     private fun extractFileNameFromAppUrl(url: String): String {

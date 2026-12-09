@@ -15,6 +15,21 @@ export function isColorKeyframeProp(prop) {
   return COLOR_KEYFRAME_PROPS.has(prop);
 }
 
+export function parseNumericFontWeight(raw, fallback = 700) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.max(100, Math.min(900, Math.round(raw)));
+  }
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (!s) return fallback;
+  if (s === 'normal') return 400;
+  if (s === 'bold') return 700;
+  const n = Number(s);
+  if (Number.isFinite(n) && n > 0) {
+    return Math.max(100, Math.min(900, Math.round(n)));
+  }
+  return fallback;
+}
+
 export const ANIMATABLE_PROPS = [
   { key: 'x', label: 'Position X', step: 1 },
   { key: 'y', label: 'Position Y', step: 1 },
@@ -423,7 +438,7 @@ export const KeyframeEngine = {
     if (prop === 'textBlur') return tp.textBlur ?? 0;
     if (prop === 'strokeBlur') return tp.strokeBlur ?? 0;
     if (prop === 'fontSize') return tp.fontSize ?? 72;
-    if (prop === 'fontWeight') return Number(tp.fontWeight) || 700;
+    if (prop === 'fontWeight') return parseNumericFontWeight(tp.fontWeight, 700);
     if (prop === 'letterSpacing') return tp.letterSpacing ?? 0;
     if (prop === 'wordSpacing') return tp.wordSpacing ?? 0;
     if (prop === 'lineHeight') return tp.lineHeight ?? 1.18;
@@ -1059,7 +1074,7 @@ export const KeyframeEngine = {
       strokeBlur: Math.max(0, (hasKf('strokeBlur') || (tp.strokeBlur || 0) > 0) ? Math.max(baseBlur, val('strokeBlur', tp.strokeBlur ?? 0)) : baseBlur),
       // Typography
       fontSize: Math.max(8, val('fontSize', tp.fontSize ?? 72)),
-      fontWeight: Math.max(100, Math.min(900, Math.round(val('fontWeight', Number(tp.fontWeight) || 700)))),
+      fontWeight: Math.max(100, Math.min(900, Math.round(val('fontWeight', parseNumericFontWeight(tp.fontWeight, 700))))),
       letterSpacing: val('letterSpacing', tp.letterSpacing ?? 0),
       wordSpacing: val('wordSpacing', tp.wordSpacing ?? 0),
       lineHeight: Math.max(0.5, val('lineHeight', tp.lineHeight ?? 1.18)),
@@ -1563,8 +1578,8 @@ export const KeyframeEngine = {
         sk('rotation', outEnd, baseRot + 180, 'linear');
         sk('scaleX', outStart, baseScaleX, 'expoIn');
         sk('scaleY', outStart, baseScaleY, 'expoIn');
-        sk('scaleX', outEnd, 0.05, 'linear');
-        sk('scaleY', outEnd, 0.05, 'linear');
+        sk('scaleX', outEnd, Math.max(0.03, baseScaleX * 0.05), 'linear');
+        sk('scaleY', outEnd, Math.max(0.03, baseScaleY * 0.05), 'linear');
         sk('opacity', outStart, baseOp, 'hold');
         sk('opacity', outFadeStart, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
@@ -1631,8 +1646,8 @@ export const KeyframeEngine = {
         sk('scaleY', outStart, baseScaleY, 'sineInOut');
         sk('scaleX', m1, baseScaleX * 1.12, 'expoIn');
         sk('scaleY', m1, baseScaleY * 1.12, 'expoIn');
-        sk('scaleX', outEnd, 0.08, 'linear');
-        sk('scaleY', outEnd, 0.08, 'linear');
+        sk('scaleX', outEnd, Math.max(0.04, baseScaleX * 0.08), 'linear');
+        sk('scaleY', outEnd, Math.max(0.04, baseScaleY * 0.08), 'linear');
         sk('opacity', outStart, baseOp, 'hold');
         sk('opacity', m1, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
@@ -1805,8 +1820,8 @@ export const KeyframeEngine = {
         const mid2 = start + Math.round((end - start) * 0.8);
         sk('opacity', start, 0, 'easeOut');
         sk('opacity', Math.min(end, start + Math.max(4, Math.round((end - start) * 0.35))), baseOp, 'linear');
-        sk('scaleX', start, 0.25, 'easeOut');
-        sk('scaleY', start, 0.25, 'easeOut');
+        sk('scaleX', start, Math.max(0.05, baseScaleX * 0.25), 'easeOut');
+        sk('scaleY', start, Math.max(0.05, baseScaleY * 0.25), 'easeOut');
         sk('scaleX', mid1, baseScaleX * 1.18, 'easeInOut');
         sk('scaleY', mid1, baseScaleY * 1.18, 'easeInOut');
         sk('scaleX', mid2, baseScaleX * 0.95, 'easeInOut');
@@ -1929,8 +1944,8 @@ export const KeyframeEngine = {
         sk('rotation', outEnd, baseRot - 160, 'linear');
         sk('scaleX', outStart, baseScaleX, 'easeIn');
         sk('scaleY', outStart, baseScaleY, 'easeIn');
-        sk('scaleX', outEnd, 0.1, 'linear');
-        sk('scaleY', outEnd, 0.1, 'linear');
+        sk('scaleX', outEnd, Math.max(0.05, baseScaleX * 0.1), 'linear');
+        sk('scaleY', outEnd, Math.max(0.05, baseScaleY * 0.1), 'linear');
         sk('opacity', outFadeStart, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
         break;
@@ -2380,8 +2395,8 @@ export const KeyframeEngine = {
         sk('rotY', outEnd, baseRotY - 65, 'linear');
         sk('scaleX', outStart, baseScaleX, 'expoIn');
         sk('scaleY', outStart, baseScaleY, 'expoIn');
-        sk('scaleX', outEnd, 0.06, 'linear');
-        sk('scaleY', outEnd, 0.06, 'linear');
+        sk('scaleX', outEnd, Math.max(0.03, baseScaleX * 0.06), 'linear');
+        sk('scaleY', outEnd, Math.max(0.03, baseScaleY * 0.06), 'linear');
         sk('opacity', outFadeStart, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
         break;
@@ -2412,8 +2427,8 @@ export const KeyframeEngine = {
         sk('rotation', outEnd, baseRot - 280, 'linear');
         sk('scaleX', outStart, baseScaleX, 'expoIn');
         sk('scaleY', outStart, baseScaleY, 'expoIn');
-        sk('scaleX', outEnd, 0.05, 'linear');
-        sk('scaleY', outEnd, 0.05, 'linear');
+        sk('scaleX', outEnd, Math.max(0.03, baseScaleX * 0.05), 'linear');
+        sk('scaleY', outEnd, Math.max(0.03, baseScaleY * 0.05), 'linear');
         sk('opacity', outFadeStart, baseOp, 'easeIn');
         sk('opacity', outEnd, 0, 'linear');
         break;

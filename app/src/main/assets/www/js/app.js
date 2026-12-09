@@ -2946,6 +2946,9 @@ class MotionFlowApp {
     const cloneLayer = (l) => ({
       ...l,
       transform: { ...(l.transform || {}) },
+      textProps: l.textProps ? cloneObj(l.textProps) : l.textProps,
+      shapeProps: l.shapeProps ? cloneObj(l.shapeProps) : l.shapeProps,
+      fx: l.fx ? cloneObj(l.fx) : l.fx,
       keyframes: cloneObj(l.keyframes || {}),
       transitions: { inType: 'none', inFrames: 15, outType: 'none', outFrames: 15, ...(l.transitions || {}) }
     });
@@ -3888,13 +3891,18 @@ class MotionFlowApp {
           }
         }
         if (prop === 'fontFamily' || prop === 'fontFallback') {
-          this.ensureCanvasFontLoaded?.(layer.textProps.fontFamily, layer.textProps.fontWeight, layer.textProps.italic, true);
+          layer.textProps._rev = (Number(layer.textProps._rev) || 0) + 1;
           this.renderer?.clearFontRasterCache?.();
+          this.ensureCanvasFontLoaded?.(layer.textProps.fontFamily, layer.textProps.fontWeight, layer.textProps.italic, false);
         }
         return;
       }
 
-      const keyframeVal = prop === 'fontWeight' ? Number(nextVal) || 700 : nextVal;
+      const keyframeVal = prop === 'fontWeight'
+        ? (String(nextVal).trim().toLowerCase() === 'normal'
+            ? 400
+            : (String(nextVal).trim().toLowerCase() === 'bold' ? 700 : (Number(nextVal) || 700)))
+        : nextVal;
       const kfOpts = KeyframeEngine.getTimelineKeyframeFilterOpts(layer);
       const hasTrack = (layer.keyframes?.[prop]?.length || 0) > 0 && (layer.keyframes?.[prop] || []).some((k) => !kfOpts?.excludePresetTags?.includes(k.presetTag));
       const baseVal = TRANSFORM_PROPS.has(prop)
@@ -3912,8 +3920,9 @@ class MotionFlowApp {
         layer.textProps[prop] = nextVal;
       }
       if (prop === 'fontWeight' || prop === 'italic') {
-        this.ensureCanvasFontLoaded?.(layer.textProps.fontFamily, layer.textProps.fontWeight, layer.textProps.italic, true);
+        layer.textProps._rev = (Number(layer.textProps._rev) || 0) + 1;
         this.renderer?.clearFontRasterCache?.();
+        this.ensureCanvasFontLoaded?.(layer.textProps.fontFamily, layer.textProps.fontWeight, layer.textProps.italic, false);
       }
       if (prop === 'fontSize' && (layer.keyframes?.fontSize?.length || 0) === 0) {
         layer.textProps.fontSize = nextVal;
@@ -8411,7 +8420,8 @@ class MotionFlowApp {
   async ensureCanvasFontLoaded(family, weight = '400', italic = false, deferRender = false) {
     if (!family || /^(sans-serif|serif|monospace|cursive|system-ui)$/i.test(String(family))) return;
     if (typeof document === 'undefined' || !document.fonts?.load) return;
-    const w = String(weight || '400');
+    const rawW = String(weight || '400').trim().toLowerCase();
+    const w = rawW === 'normal' ? '400' : (rawW === 'bold' ? '700' : (rawW || '400'));
     const st = italic ? 'italic' : 'normal';
     const prefix = italic ? 'italic ' : '';
     const descriptor = `${prefix}${w} 32px "${family}"`;
@@ -8435,7 +8445,11 @@ class MotionFlowApp {
       ]).finally(() => {
         if (timer) clearTimeout(timer);
       });
-      this._loadedFontKeys.add(key);
+      const checkFn = typeof document.fonts.check === 'function' ? document.fonts.check.bind(document.fonts) : null;
+      const isNowLoaded = !checkFn || checkFn(descriptor) || (fallbackDesc ? checkFn(fallbackDesc) : false);
+      if (isNowLoaded) {
+        this._loadedFontKeys.add(key);
+      }
       if (!deferRender) {
         this._invalidateAfterFontReady(true);
       }
@@ -11512,8 +11526,11 @@ class MotionFlowApp {
           this._loadedFontKeys.add(`${fontObj.name}|400|normal`);
           const layer = this.getSelectedLayer();
           if (layer?.type === 'text' && layer.textProps) {
-            this.mutateProject(() => { layer.textProps.fontFamily = fontObj.name; });
-            this.ensureCanvasFontLoaded?.(fontObj.name, layer.textProps.fontWeight, layer.textProps.italic, true);
+            this.mutateProject(() => {
+              layer.textProps.fontFamily = fontObj.name;
+              layer.textProps._rev = (Number(layer.textProps._rev) || 0) + 1;
+            });
+            this.ensureCanvasFontLoaded?.(fontObj.name, layer.textProps.fontWeight, layer.textProps.italic, false);
             this._invalidateAfterFontReady(true);
           } else {
             this.panels.renderTextKeyframePanel({ force: true });

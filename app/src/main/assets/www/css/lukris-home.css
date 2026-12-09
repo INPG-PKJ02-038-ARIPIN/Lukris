@@ -1881,5 +1881,31 @@ html.lk-theme-light[data-lk-accent="sunlit_iron"] .input-group-text {
   color: var(--lk-text) !important;
 }
 
+.lk-folder-recovery-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 0.95rem;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--lk-accent, #a3ff12) 38%, transparent);
+  background: color-mix(in srgb, var(--lk-accent, #a3ff12) 9%, var(--lk-surface-2, #141923));
+}
+
+.lk-folder-recovery-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--lk-accent, #a3ff12) 18%, transparent);
+  color: var(--lk-accent, #a3ff12);
+  font-size: 1rem;
+}
+
+
 
 

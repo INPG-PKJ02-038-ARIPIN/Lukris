@@ -106,6 +106,63 @@ class ExampleRobolectricTest {
     assertEquals("https://api.openverse.org/v1/images/def-456/thumb/", second.getString("thumbnail"))
   }
 
+  @Test
+  fun `projectFolderSyncHelper merges candidates and recovers via internal mirror`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val storageHelper = MediaStorageHelper(context)
+    val helper = ProjectFolderSyncHelper(context, storageHelper)
+
+    assertEquals(
+      "My_Vlog__p123.mfproj.json",
+      ProjectFolderSyncHelper.buildTargetProjectFileName("My Vlog", "p123")
+    )
+    assertTrue(ProjectFolderSyncHelper.isProjectFileForId("My_Vlog__p123.mfproj.json", "p123"))
+    assertTrue(ProjectFolderSyncHelper.isProjectFileForId("p123.json", "p123"))
+
+    val tempDir = File(context.cacheDir, "lukris_test_proj_scan").apply {
+      deleteRecursively()
+      mkdirs()
+    }
+    val olderJson = """{"id":"p_merge","name":"Old Name","updatedAt":1000,"layers":[]}"""
+    val newerJson = """{"id":"p_merge","name":"Newest Name","updatedAt":5000,"layers":[]}"""
+    assertTrue(ProjectFolderSyncHelper.writeProjectFileToDir(tempDir, "p_merge", "Old_Name__p_merge.mfproj.json", olderJson))
+
+    val candidates = LinkedHashMap<String, ProjectFolderSyncHelper.Companion.ProjectCandidate>()
+    assertTrue(ProjectFolderSyncHelper.scanProjectDirectoryFiles(tempDir, candidates, fromExternalFolder = false))
+    ProjectFolderSyncHelper.mergeCandidateIntoMap(candidates, newerJson, null, "Newest__p_merge.mfproj.json", fromExternalFolder = true)
+    assertEquals(1, candidates.size)
+    assertEquals("Newest Name", candidates["p_merge"]?.jsonObj?.getString("name"))
+    assertTrue(candidates["p_merge"]?.fromExternalFolder == true)
+    tempDir.deleteRecursively()
+
+    val projJson = """{"id":"proj_mirror_recover","name":"Recovered Month Later","updatedAt":9000,"layers":[],"fps":60,"width":1080,"height":1920}"""
+    helper.syncProjectToExternal(projJson)
+    val syncResult = helper.scanAndRestoreExternalProjects()
+    val projects = syncResult.getJSONArray("projects")
+    var found = false
+    for (i in 0 until projects.length()) {
+      if (projects.getJSONObject(i).optString("id") == "proj_mirror_recover") {
+        found = true
+      }
+    }
+    assertTrue("Project must be recoverable from internal mirror / external scan", found)
+    assertTrue(syncResult.has("needsFolderGrant"))
+    assertTrue(syncResult.has("hasReadableListing"))
+
+    val status = helper.getStatusJson()
+    assertEquals("Documents/Lukris", status.getString("folderLabel"))
+
+    helper.deleteExternalProject("proj_mirror_recover")
+    val afterDelete = helper.scanAndRestoreExternalProjects().getJSONArray("projects")
+    var stillPresent = false
+    for (i in 0 until afterDelete.length()) {
+      if (afterDelete.getJSONObject(i).optString("id") == "proj_mirror_recover") {
+        stillPresent = true
+      }
+    }
+    assertTrue("Deleted project should be removed from mirror and external stores", !stillPresent)
+  }
+
   private fun fakeRequest(urlStr: String, headers: Map<String, String> = emptyMap()): WebResourceRequest {
     val parsed = Uri.parse(urlStr)
     return object : WebResourceRequest {

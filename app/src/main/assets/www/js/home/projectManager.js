@@ -468,7 +468,10 @@ export class ProjectManager {
     }
 
     const pendingUploadIds = [];
-    if (syncPayload.folderPresent) {
+    const hasReadableListing = syncPayload.hasReadableListing !== undefined
+      ? Boolean(syncPayload.hasReadableListing)
+      : Boolean(syncPayload.hasFolderAccess || extIds.size > 0);
+    if (syncPayload.folderPresent && hasReadableListing) {
       for (const [id, meta] of Array.from(metaMap.entries())) {
         if (!extIds.has(id)) {
           if (meta.externalFolderUri === folderTag || meta.externalFolderUri === 'Documents/Lukris') {
@@ -484,7 +487,15 @@ export class ProjectManager {
 
     this.projects = [...metaMap.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     this._writeLocalMeta(this.projects);
-    return { restoredCount, updatedCount, removedCount, pendingUploadIds };
+    return {
+      restoredCount,
+      updatedCount,
+      removedCount,
+      pendingUploadIds,
+      hasFolderAccess: Boolean(syncPayload.hasFolderAccess),
+      needsFolderGrant: Boolean(syncPayload.needsFolderGrant),
+      hasReadableListing
+    };
   }
 
   async pushProjectsToExternal(projectIds = [], folderUri = null) {

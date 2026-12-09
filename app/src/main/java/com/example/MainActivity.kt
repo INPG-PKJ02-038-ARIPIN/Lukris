@@ -285,6 +285,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickLukrisFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            ioScope.launch {
+                val granted = withContext(Dispatchers.IO) {
+                    projectFolderSync.persistSafTreeUri(uri)
+                }
+                val payload = withContext(Dispatchers.IO) {
+                    projectFolderSync.scanAndRestoreExternalProjects()
+                }
+                val literal = payload.toString()
+                evalJs("window.__mfNative && window.__mfNative.onLukrisFolderAccessChanged && window.__mfNative.onLukrisFolderAccessChanged($granted);")
+                evalJs("window.__mfNative && window.__mfNative.onExternalProjectsSynced && window.__mfNative.onExternalProjectsSynced($literal);")
+            }
+        } else {
+            val hasAccess = projectFolderSync.hasReadableExternalAccess()
+            evalJs("window.__mfNative && window.__mfNative.onLukrisFolderAccessChanged && window.__mfNative.onLukrisFolderAccessChanged($hasAccess);")
+        }
+    }
+
     private val relocateMissingMediaLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -1374,7 +1395,29 @@ class MainActivity : ComponentActivity() {
             return try {
                 projectFolderSync.getStatusJson().toString()
             } catch (_: Exception) {
-                "{\"folderPresent\":false,\"folderLabel\":\"Documents/Lukris\",\"defaultMirrorPath\":\"Documents/Lukris\"}"
+                "{\"folderPresent\":false,\"hasFolderAccess\":false,\"hasReadableListing\":false,\"needsFolderGrant\":true,\"folderLabel\":\"Documents/Lukris\",\"defaultMirrorPath\":\"Documents/Lukris\"}"
+            }
+        }
+
+        @JavascriptInterface
+        fun hasLukrisFolderAccess(): Boolean {
+            return try {
+                projectFolderSync.hasReadableExternalAccess()
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun requestLukrisFolderAccess() {
+            runOnUiThread {
+                try {
+                    pickLukrisFolderLauncher.launch(projectFolderSync.buildInitialLukrisDocumentsUri())
+                } catch (_: Exception) {
+                    try {
+                        pickLukrisFolderLauncher.launch(null)
+                    } catch (_: Exception) {}
+                }
             }
         }
 

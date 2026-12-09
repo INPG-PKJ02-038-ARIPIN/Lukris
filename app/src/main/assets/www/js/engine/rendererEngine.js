@@ -5498,7 +5498,8 @@ export class RendererEngine {
   _buildCanvasFontString(tp) {
     const fontSize = tp.fontSize || 64;
     const fontStyle = tp.italic ? 'italic ' : '';
-    const weight = tp.fontWeight || '700';
+    const rawWeight = String(tp.fontWeight ?? '700').trim().toLowerCase();
+    const weight = rawWeight === 'normal' ? '400' : (rawWeight === 'bold' ? '700' : (rawWeight || '700'));
     const primary = String(tp.fontFamily || 'sans-serif').trim();
     const fallback = String(tp.fontFallback || 'sans-serif').trim();
     const quotedPrimary = /^(sans-serif|serif|monospace|cursive|system-ui)$/i.test(primary) ? primary : `"${primary}"`;

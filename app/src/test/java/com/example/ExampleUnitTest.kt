@@ -776,6 +776,49 @@ class ExampleUnitTest {
     assertTrue(NativePlaybackHelpers.shouldDecodeUploadedTextureAsync(isPlaying = false, payloadLength = 600_000))
     assertTrue(NativePlaybackHelpers.shouldDecodeUploadedTextureAsync(isPlaying = true, payloadLength = 12_000))
   }
+
+  @Test
+  fun projectFolderSyncHelper_fileNamingAndCleanup() {
+    assertEquals(
+      "My_Vlog__p123.mfproj.json",
+      ProjectFolderSyncHelper.buildTargetProjectFileName("My Vlog", "p123")
+    )
+    assertEquals("Project", ProjectFolderSyncHelper.sanitizeFileSegment("   ///   "))
+    assertTrue(ProjectFolderSyncHelper.isProjectJsonFileName("Demo__p1.mfproj.json"))
+    assertTrue(ProjectFolderSyncHelper.isProjectJsonFileName("legacy.JSON"))
+    assertFalse(ProjectFolderSyncHelper.isProjectJsonFileName("notes.txt"))
+    assertTrue(ProjectFolderSyncHelper.isProjectFileForId("Old_Name__p123.mfproj.json", "p123"))
+    assertTrue(ProjectFolderSyncHelper.isProjectFileForId("p123.json", "p123"))
+    assertFalse(ProjectFolderSyncHelper.isProjectFileForId("Other__p999.mfproj.json", "p123"))
+
+    val tempDir = java.nio.file.Files.createTempDirectory("lukris_unit_sync").toFile()
+    try {
+      assertTrue(
+        ProjectFolderSyncHelper.writeProjectFileToDir(
+          tempDir,
+          "p123",
+          "Old_Title__p123.mfproj.json",
+          """{"id":"p123","name":"Old Title","layers":[]}"""
+        )
+      )
+      assertTrue(
+        ProjectFolderSyncHelper.writeProjectFileToDir(
+          tempDir,
+          "p123",
+          "New_Title__p123.mfproj.json",
+          """{"id":"p123","name":"New Title","layers":[]}"""
+        )
+      )
+      val remaining = tempDir.listFiles()?.map { it.name } ?: emptyList()
+      assertEquals(listOf("New_Title__p123.mfproj.json"), remaining)
+
+      ProjectFolderSyncHelper.deleteProjectFilesFromDir(tempDir, "p123")
+      val afterDelete = tempDir.listFiles()?.map { it.name } ?: emptyList()
+      assertTrue(afterDelete.isEmpty())
+    } finally {
+      tempDir.deleteRecursively()
+    }
+  }
 }
 
 

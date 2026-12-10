@@ -23,7 +23,7 @@ export class LukrisHomeApp {
     this.dialogs = new HomeDialogs(this);
 
     this.state = {
-      activeRoute: 'home', // 'home' | 'projects' | 'templates' | 'library' | 'ai-tools' | 'favorites' | 'trash'
+      activeRoute: 'home', // 'home' | 'projects' | 'templates' | 'library' | 'ai-tools' | 'ui-new' | 'favorites' | 'trash' | 'credits'
       searchQuery: '',
       viewMode: this._loadPref('lukris_view_mode', 'grid'),
       sortBy: this._loadPref('lukris_sort_by', 'updatedAt'),
@@ -38,11 +38,14 @@ export class LukrisHomeApp {
         hasFolderAccess: true,
         hasReadableListing: true,
         needsFolderGrant: false,
+        isReinstallDetected: false,
+        shouldAutoPromptFolderGrant: false,
         folderLabel: 'Documents/Lukris'
       }
     };
 
     this._pageRenderSeq = 0;
+    this._activePageCleanup = null;
     this._loadingCounter = 0;
     this._homeMediaIntent = 'import_project';
     this._coverTargetProjectId = null;
@@ -82,7 +85,7 @@ export class LukrisHomeApp {
     this.projectManager.loadCachedSync();
     try {
       const reqPage = new URLSearchParams(window.location.search || '').get('page');
-      if (reqPage === 'credits') this.state.activeRoute = 'credits';
+      if (reqPage === 'credits' || reqPage === 'ui-new') this.state.activeRoute = reqPage;
     } catch {}
     try {
       const rawStatus = window.AndroidBridge?.getProjectFolderStatus?.();
@@ -114,6 +117,7 @@ export class LukrisHomeApp {
     }
 
     this.syncExternalProjectsNow();
+    this._maybeShowAutoFolderRecoveryPrompt();
 
     window.addEventListener('pageshow', async (evt) => {
       if (evt.persisted) {
@@ -127,6 +131,10 @@ export class LukrisHomeApp {
         } catch {}
       }
       this.syncExternalProjectsNow();
+    });
+
+    window.addEventListener('pagehide', () => {
+      this._teardownActivePage();
     });
   }
 
@@ -236,8 +244,19 @@ export class LukrisHomeApp {
     });
   }
 
+  _teardownActivePage() {
+    if (typeof this._activePageCleanup === 'function') {
+      try {
+        this._activePageCleanup();
+      } catch (err) {
+        console.warn('Page cleanup warning:', err);
+      }
+      this._activePageCleanup = null;
+    }
+  }
+
   async navigateTo(route) {
-    const valid = ['home', 'projects', 'templates', 'library', 'ai-tools', 'favorites', 'trash', 'credits'];
+    const valid = ['home', 'projects', 'templates', 'library', 'ai-tools', 'ui-new', 'favorites', 'trash', 'credits'];
     const target = valid.includes(route) ? route : 'home';
     if (this.state.activeRoute === target) {
       this._hideMobileDrawer();
@@ -263,10 +282,13 @@ export class LukrisHomeApp {
     const seq = ++this._pageRenderSeq;
     const mountEl = document.getElementById('lkMainContent');
     if (!mountEl) return;
+    this._teardownActivePage();
+    const scrollHost = document.getElementById('lkMainScroll');
+    const route = this.state.activeRoute;
+    scrollHost?.classList.toggle('is-ui-new-active', route === 'ui-new');
     const scrollSnap = captureHorizontalScrollState(mountEl);
 
     const lazyThumbnails = Boolean(this.core.settings.performance.lazyThumbnails);
-    const route = this.state.activeRoute;
 
     if (route === 'home') {
       const allActive = this.projectManager.queryProjects({
@@ -355,6 +377,20 @@ export class LukrisHomeApp {
         aiTools: this.assetManager.getAiToolsSummary()
       });
       restoreHorizontalScrollState(mountEl, scrollSnap);
+      return;
+    }
+
+    if (route === 'ui-new') {
+      const { renderPhysicalUiPage } = await import('./pages/PhysicalUiPage.js');
+      if (seq !== this._pageRenderSeq) return;
+      const cleanup = await renderPhysicalUiPage(mountEl, {
+        isStale: () => seq !== this._pageRenderSeq
+      });
+      if (seq !== this._pageRenderSeq) {
+        try { cleanup?.(); } catch {}
+        return;
+      }
+      this._activePageCleanup = cleanup;
       return;
     }
 
@@ -820,6 +856,7 @@ export class LukrisHomeApp {
 
   openProjectInEditor(projectId) {
     if (!projectId) return;
+    this._teardownActivePage();
     const pill = document.getElementById('lkHomeLoadingPill');
     const txt = document.getElementById('lkHomeLoadingText');
     if (txt) txt.textContent = 'Membuka Studio Editor...';
@@ -1062,11 +1099,14 @@ export class LukrisHomeApp {
       },
       onLukrisFolderAccessChanged: async (granted) => {
         const hasAccess = Boolean(granted);
+        const isReinstall = hasAccess ? false : Boolean(this.state.folderSyncStatus?.isReinstallDetected);
         this.state.folderSyncStatus = {
           ...(this.state.folderSyncStatus || {}),
           hasFolderAccess: hasAccess,
           hasReadableListing: hasAccess || Boolean(this.state.folderSyncStatus?.hasReadableListing),
-          needsFolderGrant: !hasAccess
+          isReinstallDetected: isReinstall,
+          shouldAutoPromptFolderGrant: false,
+          needsFolderGrant: !hasAccess && isReinstall
         };
         await this.refreshCurrentPage();
         if (this.dialogs?._activeSettingsTab === 'storage') {
@@ -1085,6 +1125,8 @@ export class LukrisHomeApp {
           hasFolderAccess: Boolean(payload.hasFolderAccess),
           hasReadableListing: Boolean(payload.hasReadableListing),
           needsFolderGrant: Boolean(payload.needsFolderGrant),
+          isReinstallDetected: Boolean(payload.isReinstallDetected),
+          shouldAutoPromptFolderGrant: Boolean(payload.shouldAutoPromptFolderGrant),
           folderLabel: payload.folderLabel || 'Documents/Lukris'
         };
         const res = await this.projectManager.reconcileExternalSync(payload);
@@ -1102,6 +1144,7 @@ export class LukrisHomeApp {
         if (res.restoredCount > 0) {
           this.core.showToast(`${res.restoredCount} project dimuat dari Documents/Lukris`, 'success');
         }
+        this._maybeShowAutoFolderRecoveryPrompt();
       },
       onAppResumed: () => {
         this.syncExternalProjectsNow();
@@ -1111,6 +1154,55 @@ export class LukrisHomeApp {
         else if (state === 'error') this.core.showToast(msg || 'TTS error', 'danger');
       }
     };
+  }
+
+  _maybeShowAutoFolderRecoveryPrompt() {
+    const st = this.state?.folderSyncStatus;
+    if (!st?.needsFolderGrant || !st?.shouldAutoPromptFolderGrant) return;
+    if (this._autoFolderPromptShown) return;
+    if (!window.AndroidBridge?.requestLukrisFolderAccess) return;
+    this._autoFolderPromptShown = true;
+    this.state.folderSyncStatus.shouldAutoPromptFolderGrant = false;
+    try { window.AndroidBridge?.markLukrisFolderPromptShown?.(); } catch {}
+
+    const existing = document.getElementById('lkAutoFolderRecoveryModal');
+    if (existing) existing.remove();
+    const wrap = document.createElement('div');
+    wrap.id = 'lkAutoFolderRecoveryModal';
+    wrap.setAttribute('role', 'dialog');
+    wrap.setAttribute('aria-modal', 'true');
+    wrap.setAttribute('aria-label', 'Pulihkan Project Lukris');
+    wrap.style.cssText = 'position:fixed;inset:0;z-index:2050;background:rgba(4,8,18,0.72);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px;';
+    wrap.innerHTML = `
+      <div class="rounded-4 border border-secondary-subtle p-3 shadow-lg" style="width:100%;max-width:360px;background:#0f172a;color:#f1f5f9;">
+        <div class="d-flex align-items-center gap-2 mb-2">
+          <span class="d-inline-flex align-items-center justify-content-center rounded-3 bg-warning bg-opacity-15 text-warning" style="width:38px;height:38px;">
+            <i class="bi bi-folder2-open fs-5"></i>
+          </span>
+          <div>
+            <div class="fw-bold small">Pulihkan Project Lama</div>
+            <div class="text-secondary" style="font-size:0.72rem;">Folder <code>Documents/Lukris</code> terdeteksi</div>
+          </div>
+        </div>
+        <p class="small text-secondary mb-3" style="font-size:0.78rem;line-height:1.45;">
+          Kami mendeteksi folder <strong>Documents/Lukris</strong> dari instalasi sebelumnya. Berikan izin akses folder ini <strong>1 kali</strong> agar semua project lama otomatis muncul kembali.
+        </p>
+        <div class="d-flex justify-content-end gap-2">
+          <button type="button" class="btn btn-sm btn-outline-secondary px-3" id="btnAutoFolderLater" style="min-height:38px;">Nanti</button>
+          <button type="button" class="btn btn-sm btn-warning text-dark fw-semibold px-3" id="btnAutoFolderGrant" style="min-height:38px;">
+            <i class="bi bi-folder-check me-1"></i>Beri Izin Folder
+          </button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(wrap);
+    const close = () => { try { wrap.remove(); } catch {} };
+    wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
+    wrap.querySelector('#btnAutoFolderLater')?.addEventListener('click', close);
+    wrap.querySelector('#btnAutoFolderGrant')?.addEventListener('click', () => {
+      close();
+      try { window.AndroidBridge?.requestLukrisFolderAccess?.(); } catch {}
+    });
   }
 
   _bindKeyboardShortcuts() {

@@ -2,10 +2,12 @@ import { deepClone, uid } from '../utils/math.js';
 import { DEFAULT_THEME_PALETTE, normalizeThemePalette } from '../utils/themePalettes.js';
 
 const DB_NAME = 'MotionFlowDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_PROJECTS = 'projects';
 const STORE_MEDIA = 'media';
 const STORE_FONTS = 'fonts';
+const STORE_PRESETS = 'user_presets';
+const USER_PRESETS_LS_KEY = 'mf_user_presets_v1';
 
 let _dbPromise = null;
 
@@ -43,6 +45,9 @@ function openDB() {
         }
         if (!db.objectStoreNames.contains(STORE_FONTS)) {
           db.createObjectStore(STORE_FONTS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_PRESETS)) {
+          db.createObjectStore(STORE_PRESETS, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => {
@@ -344,8 +349,29 @@ function syncMetaToLocalStorage(project, deletedId = null) {
 const _memProjects = new Map();
 const _memMedia = new Map();
 const _memFonts = new Map();
+const _memPresets = new Map();
 let _mediaCacheLoaded = false;
 let _fontsCacheLoaded = false;
+let _presetsCacheLoaded = false;
+
+function _readFallbackPresets() {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(USER_PRESETS_LS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((p) => p && typeof p === 'object' && p.id) : [];
+  } catch {
+    return [];
+  }
+}
+
+function _writeFallbackPresets(list) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(USER_PRESETS_LS_KEY, JSON.stringify(list));
+  } catch {}
+}
 
 function logStorageEvent(level, message) {
   try {
@@ -621,6 +647,106 @@ export const ProjectStorage = {
     }
   },
 
+  async listUserPresets() {
+    const sortDesc = (arr) => arr
+      .filter((p) => p && typeof p === 'object' && p.id)
+      .sort((a, b) => (Number(b.updatedAt || b.createdAt) || 0) - (Number(a.updatedAt || a.createdAt) || 0));
+
+    if (_presetsCacheLoaded) {
+      return sortDesc(Array.from(_memPresets.values()).map((p) => deepClone(p)));
+    }
+    if (typeof indexedDB === 'undefined') {
+      for (const p of _readFallbackPresets()) _memPresets.set(p.id, p);
+      _presetsCacheLoaded = true;
+      return sortDesc(Array.from(_memPresets.values()).map((p) => deepClone(p)));
+    }
+    try {
+      const db = await openDB();
+      const rows = await runIdbTxWithTimeout(db, STORE_PRESETS, 'readonly', (tx, done, fail) => {
+        const req = tx.objectStore(STORE_PRESETS).getAll();
+        req.onsuccess = () => done(req.result || []);
+        req.onerror = () => fail(req.error || new Error('listUserPresets failed'));
+      }, 4000);
+      for (const p of rows) {
+        if (p?.id) _memPresets.set(p.id, p);
+      }
+      // Merge any localStorage-only presets saved during temporary IDB fallback
+      for (const fp of _readFallbackPresets()) {
+        if (fp?.id && !_memPresets.has(fp.id)) _memPresets.set(fp.id, fp);
+      }
+      _presetsCacheLoaded = true;
+      return sortDesc(Array.from(_memPresets.values()).map((p) => deepClone(p)));
+    } catch (err) {
+      logStorageEvent('warn', `listUserPresets fallback: ${err?.message || err}`);
+      for (const p of _readFallbackPresets()) {
+        if (p?.id && !_memPresets.has(p.id)) _memPresets.set(p.id, p);
+      }
+      return sortDesc(Array.from(_memPresets.values()).map((p) => deepClone(p)));
+    }
+  },
+
+  async saveUserPreset(preset) {
+    if (!preset || typeof preset !== 'object') return null;
+    const now = Date.now();
+    const record = deepClone({
+      ...preset,
+      id: preset.id || uid('preset'),
+      name: String(preset.name || 'Preset').trim() || 'Preset',
+      createdAt: Number(preset.createdAt) || now,
+      updatedAt: now
+    });
+    _memPresets.set(record.id, record);
+    _presetsCacheLoaded = true;
+    if (typeof indexedDB === 'undefined') {
+      _writeFallbackPresets(Array.from(_memPresets.values()));
+      return deepClone(record);
+    }
+    try {
+      const db = await openDB();
+      await runIdbTxWithTimeout(db, STORE_PRESETS, 'readwrite', (tx, done, fail) => {
+        tx.objectStore(STORE_PRESETS).put(record);
+        tx.oncomplete = () => done(record);
+        tx.onerror = () => fail(tx.error || new Error('saveUserPreset failed'));
+      }, 5000);
+    } catch (err) {
+      logStorageEvent('warn', `saveUserPreset fallback ls: ${err?.message || err}`);
+      _writeFallbackPresets(Array.from(_memPresets.values()));
+    }
+    return deepClone(record);
+  },
+
+  async renameUserPreset(id, newName) {
+    if (!id) return null;
+    const trimmed = String(newName || '').trim();
+    if (!trimmed) return null;
+    if (!_presetsCacheLoaded) await this.listUserPresets();
+    const existing = _memPresets.get(id);
+    if (!existing) return null;
+    return this.saveUserPreset({ ...existing, name: trimmed, updatedAt: Date.now() });
+  },
+
+  async deleteUserPreset(id) {
+    if (!id) return false;
+    _memPresets.delete(id);
+    try {
+      const lsList = _readFallbackPresets().filter((p) => p?.id !== id);
+      _writeFallbackPresets(lsList);
+    } catch {}
+    if (typeof indexedDB === 'undefined') return true;
+    try {
+      const db = await openDB();
+      await runIdbTxWithTimeout(db, STORE_PRESETS, 'readwrite', (tx, done, fail) => {
+        tx.objectStore(STORE_PRESETS).delete(id);
+        tx.oncomplete = () => done(true);
+        tx.onerror = () => fail(tx.error || new Error('deleteUserPreset failed'));
+      }, 4000);
+      return true;
+    } catch (err) {
+      logStorageEvent('warn', `deleteUserPreset fallback: ${err?.message || err}`);
+      return true;
+    }
+  },
+
   async collectKeepFileNames(extraProject = null) {
     if (typeof indexedDB === 'undefined') {
       return null;
@@ -652,6 +778,25 @@ export const ProjectStorage = {
       return null;
     }
     if (extraProject) scanProject(extraProject);
+
+    try {
+      const presets = await this.listUserPresets();
+      for (const preset of presets) {
+        if (Array.isArray(preset?.layers)) {
+          for (const l of preset.layers) {
+            if (l?.mediaId) referencedMediaIds.add(l.mediaId);
+            if (l?.fileName) keepFiles.add(String(l.fileName));
+          }
+        }
+        if (Array.isArray(preset?.mediaItems)) {
+          for (const m of preset.mediaItems) {
+            if (m?.id) referencedMediaIds.add(m.id);
+            if (m?.fileName) keepFiles.add(String(m.fileName));
+            if (m?.proxyFileName) keepFiles.add(String(m.proxyFileName));
+          }
+        }
+      }
+    } catch {}
 
     let mediaItems = [];
     try {

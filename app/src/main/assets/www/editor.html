@@ -43,7 +43,7 @@
       <button id="btnGoHome" class="btn btn-sm btn-dark mf-icon-btn flex-shrink-0" title="Kembali ke Home" aria-label="Back to LUKRIS Home">
         <i class="bi bi-arrow-left"></i>
       </button>
-      <span id="badgeSaveState" class="mf-save-dot is-saved flex-shrink-0 ms-1" role="status" title="Saved" aria-label="Saved"></span>
+      <span id="badgeSaveState" class="mf-save-dot is-saved flex-shrink-0" role="button" tabindex="0" aria-expanded="false" aria-controls="mfHealthStatusTooltip" title="Semua aman · Autosave berjalan" aria-label="Status aman, autosave berjalan"></span>
       <button id="btnRenameQuick" class="btn btn-sm btn-dark mf-project-pill min-w-0" title="Project Name">
         <span id="lblProjectName" class="mf-project-name-viewport">
           <span class="mf-project-name-track"><span class="mf-project-name-text">Untitled Project</span></span>
@@ -512,9 +512,14 @@
           <span id="lblMediaCount" class="small text-secondary"></span>
         </div>
         <div class="d-flex flex-column align-items-end gap-1 flex-shrink-0 ms-auto mf-media-actions-stack">
-          <button id="btnImportMedia" type="button" class="btn btn-xs mf-btn-accent px-2 py-1 mf-media-top-btn">
-            <i class="bi bi-plus-circle-fill me-1"></i>Import
-          </button>
+          <div class="d-flex align-items-center gap-1">
+            <button id="btnOpenStockMediaFromSheet" type="button" class="btn btn-xs btn-outline-info px-2 py-1 mf-media-top-btn" title="Buka Stok Gambar & Video Pixabay">
+              <i class="bi bi-images me-1"></i>Stok
+            </button>
+            <button id="btnImportMedia" type="button" class="btn btn-xs mf-btn-accent px-2 py-1 mf-media-top-btn">
+              <i class="bi bi-plus-circle-fill me-1"></i>Import
+            </button>
+          </div>
           <button id="btnCleanupStorage" type="button" class="btn btn-xs btn-outline-warning px-2 py-1 mf-media-top-btn" title="Hapus media yang tidak terpakai dan bersihkan cache RAM">
             <i class="bi bi-stars me-1"></i>Bersihkan
           </button>
@@ -694,6 +699,26 @@
       <button type="button" class="btn-close flex-shrink-0" data-bs-dismiss="offcanvas" aria-label="Close"></button>
     </div>
     <div class="offcanvas-body py-2" id="textTemplatesBody"></div>
+  </div>
+
+  <!-- 6A-1B. USER PRESETS SHEET (Simpan & Pakai Ulang Preset) -->
+  <div class="offcanvas offcanvas-bottom mf-sheet" tabindex="-1" id="sheetPresets">
+    <div class="offcanvas-header py-2 border-bottom border-secondary-subtle gap-2">
+      <h6 class="offcanvas-title mb-0 text-truncate d-flex align-items-center gap-1">
+        <i class="bi bi-bookmark-star-fill me-1 text-warning"></i><span>Preset Saya</span>
+        <span class="badge rounded-pill text-bg-secondary ms-1" id="badgeUserPresetCount" style="font-size:0.65rem;">0</span>
+      </h6>
+      <div class="mf-sheet-hist-group d-flex align-items-center gap-1 ms-auto flex-shrink-0">
+        <button type="button" class="btn btn-sm mf-icon-btn mf-sheet-hist-btn" data-sheet-undo title="Undo" aria-label="Undo" disabled>
+          <i class="bi bi-arrow-counterclockwise"></i>
+        </button>
+        <button type="button" class="btn btn-sm mf-icon-btn mf-sheet-hist-btn" data-sheet-redo title="Redo" aria-label="Redo" disabled>
+          <i class="bi bi-arrow-clockwise"></i>
+        </button>
+      </div>
+      <button type="button" class="btn-close flex-shrink-0" data-bs-dismiss="offcanvas" aria-label="Close"></button>
+    </div>
+    <div class="offcanvas-body py-2" id="presetsBody"></div>
   </div>
 
   <!-- 6A-2. TEXT BUBBLE & MARGIN SHEET -->
@@ -966,6 +991,24 @@
       <button type="button" class="btn-close flex-shrink-0" data-bs-dismiss="offcanvas" aria-label="Close"></button>
     </div>
     <div class="offcanvas-body py-2" id="audioToolsBody"></div>
+  </div>
+
+  <!-- 9B. STOCK MEDIA PIXABAY SHEET (GAMBAR & VIDEO) -->
+  <div class="offcanvas offcanvas-bottom mf-sheet" tabindex="-1" id="sheetStockMedia">
+    <div class="offcanvas-header py-2 border-bottom border-secondary-subtle gap-2">
+      <h6 class="offcanvas-title mb-0 text-truncate"><i class="bi bi-images me-2 text-info"></i>Stok Media</h6>
+      <span class="badge bg-info-subtle text-info flex-shrink-0" style="font-size:0.65rem;">Gambar &amp; Video</span>
+      <div class="mf-sheet-hist-group d-flex align-items-center gap-1 ms-auto flex-shrink-0">
+        <button type="button" class="btn btn-sm mf-icon-btn mf-sheet-hist-btn" data-sheet-undo title="Undo" aria-label="Undo" disabled>
+          <i class="bi bi-arrow-counterclockwise"></i>
+        </button>
+        <button type="button" class="btn btn-sm mf-icon-btn mf-sheet-hist-btn" data-sheet-redo title="Redo" aria-label="Redo" disabled>
+          <i class="bi bi-arrow-clockwise"></i>
+        </button>
+      </div>
+      <button type="button" class="btn-close flex-shrink-0" data-bs-dismiss="offcanvas" aria-label="Close"></button>
+    </div>
+    <div class="offcanvas-body py-2" id="stockMediaBody"></div>
   </div>
 
   <!-- 10. AUTO-EDIT TEMPLATES SHEET -->
@@ -1904,6 +1947,45 @@
           <button type="button" id="btnApplyCopyStyle" class="btn btn-sm mf-btn-accent fw-bold ms-auto">
             <i class="bi bi-check2-circle me-1"></i>Terapkan Style
           </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PIXABAY MEDIA PREVIEW POPUP (~80% MOBILE SCREEN) -->
+  <div class="modal fade mf-px-preview-modal" id="modalPixabayPreview" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered mf-px-preview-dialog">
+      <div class="modal-content mf-px-preview-content border-secondary-subtle">
+        <div class="modal-header py-2 px-3 border-bottom border-secondary-subtle gap-2">
+          <div class="d-flex align-items-center gap-2 min-w-0 flex-grow-1">
+            <span id="badgePxPreviewType" class="badge bg-warning-subtle text-warning flex-shrink-0">GAMBAR</span>
+            <span id="badgePxPreviewOrient" class="badge bg-secondary-subtle text-light flex-shrink-0">Portrait</span>
+            <h6 id="lblPxPreviewTitle" class="modal-title mb-0 fw-bold text-truncate small">Preview Media</h6>
+          </div>
+          <button id="btnPxPreviewCloseTop" type="button" class="btn btn-sm btn-outline-light d-inline-flex align-items-center gap-1 flex-shrink-0 px-2 py-1" aria-label="Close">
+            <i class="bi bi-x-lg"></i><span class="small fw-semibold">Close</span>
+          </button>
+        </div>
+        <div class="modal-body p-2 mf-px-preview-body position-relative d-flex align-items-center justify-content-center">
+          <div id="pxPreviewSpinner" class="mf-px-preview-spinner d-none">
+            <span class="spinner-border text-info" role="status" aria-hidden="true"></span>
+          </div>
+          <img id="imgPxPreviewStage" class="mf-px-preview-media d-none" alt="Preview Pixabay" />
+          <video id="vidPxPreviewStage" class="mf-px-preview-media d-none" controls autoplay loop playsinline preload="metadata"></video>
+        </div>
+        <div class="modal-footer py-2 px-3 border-top border-secondary-subtle d-flex flex-wrap align-items-center justify-content-between gap-2">
+          <div id="lblPxPreviewMeta" class="small text-secondary text-truncate flex-grow-1" style="min-width:120px;">Pixabay Stock</div>
+          <div class="d-flex align-items-center gap-2 flex-shrink-0">
+            <button id="btnPxPreviewCloseBottom" type="button" class="btn btn-sm btn-outline-secondary">
+              <i class="bi bi-x-circle me-1"></i>Close
+            </button>
+            <button id="btnPxPreviewDownload" type="button" class="btn btn-sm btn-outline-info fw-semibold">
+              <i class="bi bi-download me-1"></i>Unduh
+            </button>
+            <button id="btnPxPreviewUse" type="button" class="btn btn-sm mf-btn-accent fw-bold">
+              <i class="bi bi-plus-circle-fill me-1"></i>Tambah
+            </button>
+          </div>
         </div>
       </div>
     </div>

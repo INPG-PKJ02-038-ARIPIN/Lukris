@@ -48,6 +48,11 @@ import {
 import { captureHorizontalScrollState, restoreHorizontalScrollState } from '../utils/scrollPreserver.js';
 import { formatAudioDurationClock } from '../engine/openverseAudio.js';
 import { formatNotoCategoryLabel } from '../engine/stickerLibrary.js';
+import {
+  formatPixabayDuration,
+  matchesPixabayOrientation,
+  normalizePixabayOrientation
+} from '../engine/pixabayLibrary.js';
 
 const TEXT_COLOR_PALETTE_50 = [
   // Row 1: Whites, Silvers, Slate & Blacks (10)
@@ -109,6 +114,9 @@ export class PanelsUI {
     this.activeDownloadedCat = 'musik';
     this.activeEffectSubTab = 'online';
     this.activeEffectCat = 'all';
+    this.activeStockMediaTab = 'image';
+    this.activeStockOrientation = 'all';
+    this.activeStockDownloadedTab = 'image';
     this.stickerModeTab = 'noto';
     this.activeStaticStickerCat = 'all';
     this.staticStickerQuery = '';
@@ -480,13 +488,14 @@ export class PanelsUI {
     }
   }
 
-  _mountAndHydrateFontGrid(body, filteredFonts, tp) {
+  _mountAndHydrateFontGrid(body, filteredFonts, tp, layerArg = null) {
     this._cancelFontListHydration();
     const grid = body?.querySelector('#fontPickerGrid');
     const bar = body?.querySelector('#fontPickerLoadingBar');
     const lbl = body?.querySelector('#lblFontLoadingProgress');
     if (!grid) return;
 
+    const layer = layerArg || this.app?.getSelectedLayer?.() || null;
     const token = this._fontHydrateToken;
     const allCatalog = this._getUnifiedFontCatalog();
     const pickFontByBtn = (btn) => {
@@ -496,6 +505,8 @@ export class PanelsUI {
       this._fontGridScrollTop = grid.scrollTop || 0;
       const effWeight = entry.category !== 'System' ? (entry.weight || '700') : (tp.fontWeight || '700');
       const effItalic = entry.category !== 'System' ? Boolean(entry.italic) : Boolean(tp.italic);
+      // Kick off high-priority local font load BEFORE re-rendering picker queue
+      const fontLoadTask = this.app.ensureCanvasFontLoaded?.(entry.family, effWeight, effItalic, false);
       this.app.mutateProject(() => {
         tp.fontFamily = entry.family;
         tp._rev = (Number(tp._rev) || 0) + 1;
@@ -507,9 +518,20 @@ export class PanelsUI {
             KeyframeEngine.setKeyframe(layer, 'fontWeight', this.app.currentFrame, numW);
           }
         }
+        if (layer?.id) {
+          this.app._nativeTexTokens?.delete?.(layer.id);
+          this.app._nativeTexTokens?.delete?.(`${layer.id}__charatlas`);
+        }
+        this.app._lastNativeSceneJsonSent = '';
         this.app.renderer?.clearFontRasterCache?.();
       });
-      this.app.ensureCanvasFontLoaded?.(entry.family, effWeight, effItalic, false);
+      if (fontLoadTask && typeof fontLoadTask.then === 'function') {
+        fontLoadTask.then(() => {
+          if (layer?.textProps?.fontFamily === entry.family) {
+            this.app.renderer?.clearFontRasterCache?.();
+          }
+        }).catch(() => {});
+      }
       this.renderTextKeyframePanel({ force: true });
     };
 
@@ -553,6 +575,10 @@ export class PanelsUI {
       try {
         while (loadQueue.length > 0 && token === this._fontHydrateToken) {
           if (!this.isSheetOpen('sheetTextKeyframe')) break;
+          if ((this.app._priorityFontLoading || 0) > 0) {
+            await new Promise((r) => setTimeout(r, 40));
+            continue;
+          }
           const batch = loadQueue.splice(0, 2);
           await Promise.all(batch.map(async (item) => {
             const { card, family, weight, italic } = item;
@@ -824,7 +850,7 @@ export class PanelsUI {
       glowIntensity: 'Mengatur kuat pendar cahaya bercahaya (glow) di sekitar teks.',
       glowRadius: 'Mengatur luas sebaran pendar cahaya di sekeliling huruf.',
       blur: 'Memberikan efek kabur (blur) pada teks atau garis tepinya.',
-      fontSize: 'Mengatur ukuran besar-kecil huruf secara keseluruhan.',
+      fontSize: 'Mengatur ukuran besar-kecil huruf secara keseluruhan (hingga 4000 px agar bisa diperbesar melewati render cam).',
       fontWeight: 'Mengatur ketebalan huruf dari tipis hingga ekstra tebal.',
       letterSpacing: 'Mengatur jarak kerenggangan antar setiap huruf.',
       wordSpacing: 'Mengatur jarak spasi antar setiap kata.',
@@ -1204,6 +1230,7 @@ export class PanelsUI {
     if (opts.force || this.isSheetOpen('sheetEaseCurve')) this.renderEaseCurvePanel(opts);
     if (opts.force || this.isSheetOpen('sheetTextKeyframe')) this.renderTextKeyframePanel(opts);
     if (opts.force || this.isSheetOpen('sheetTextTemplates')) this.renderTextTemplatesPanel(opts);
+    if (opts.force || this.isSheetOpen('sheetPresets')) this.renderPresetsPanel(opts);
     if (opts.force || this.isSheetOpen('sheetBubble')) this.renderBubblePanel(opts);
     if (opts.force || this.isSheetOpen('sheetTtsCaps')) this.renderTtsCapsPanel(opts);
     if (opts.force || this.isSheetOpen('sheetClipTools')) this.renderClipToolsPanel(opts);
@@ -1608,15 +1635,9 @@ export class PanelsUI {
     const minTabDur = Math.min(3, maxTabDur);
     const curSecText = (effectiveDur / fps).toFixed(2);
     const getPresetLabel = (id) => (id ? (ANIMATION_CATALOG.find((x) => x.id === id)?.label || id) : 'Kosong');
-    const slotList = [
-      { cat: 'in', title: 'In', id: layer?.presetInId || null, dur: layer?.presetInDurFrames },
-      { cat: 'combo', title: 'Loop', id: layer?.presetComboId || null, dur: layer?.presetComboDurFrames },
-      { cat: 'out', title: 'Out', id: layer?.presetOutId || null, dur: layer?.presetOutDurFrames }
-    ];
     const matchingBatchLayers = canApplyToLayer && (isTextLayer || isMediaLayer)
       ? (this.app.project?.layers || []).filter((l) => !l.locked && (isTextLayer ? l.type === 'text' : (l.type === 'video' || l.type === 'image')))
       : [];
-    const quickSecOptions = [0.7, 0.9, 1.2, 1.6];
     const flashDurCls = this._flashAnimDurCard ? 'is-highlight' : '';
     this._flashAnimDurCard = false;
 
@@ -1639,12 +1660,7 @@ export class PanelsUI {
     const normalizeTextUnit = (u) => (TEXT_UNIT_OPTIONS.some((o) => o.id === u) ? u : 'sentence');
     const getUnitMeta = (u) => TEXT_UNIT_OPTIONS.find((o) => o.id === u) || TEXT_UNIT_OPTIONS[0];
     const currentLayerTextUnit = normalizeTextUnit(layer?.textAnimUnit);
-    if (!this.textAnimUnitByPreset) this.textAnimUnitByPreset = {};
-    const getTileTextUnit = (presetId) => {
-      if (!isTextLayer) return 'sentence';
-      if (this.textAnimUnitByPreset[presetId]) return normalizeTextUnit(this.textAnimUnitByPreset[presetId]);
-      return currentLayerTextUnit;
-    };
+    const getTileTextUnit = () => (isTextLayer ? currentLayerTextUnit : 'sentence');
     const renderTextChipInnerHtml = (animItem, unit) => {
       if (unit === 'char') {
         return `<div class="mf-anim-text-chip is-char-mode" style="color:#ffffff;">${['T', 'e', 'k', 's'].map((ch, idx) => `<span class="mf-anim-char ${animItem.animClass}" style="animation-delay:${(idx * 0.09).toFixed(2)}s;">${ch}</span>`).join('')}</div>`;
@@ -1675,10 +1691,17 @@ export class PanelsUI {
     this.setBodyHtmlPreservingScroll(body, `
       <div class="mf-anim-browser-wrap mb-2">
         <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
-          <div class="btn-group btn-group-sm mf-hscroll-tabs" role="group" data-scroll-key="kf_anim_tabs">
-            <button type="button" class="btn ${this.activeAnimTab === 'in' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="in">In (${getAnimationCatalogForLayerType(layer?.type, 'in').length})</button>
-            <button type="button" class="btn ${this.activeAnimTab === 'combo' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="combo">Loop (${getAnimationCatalogForLayerType(layer?.type, 'combo').length})</button>
-            <button type="button" class="btn ${this.activeAnimTab === 'out' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="out">Out (${getAnimationCatalogForLayerType(layer?.type, 'out').length})</button>
+          <div class="d-flex align-items-center gap-1 flex-wrap">
+            <div class="btn-group btn-group-sm mf-hscroll-tabs" role="group" data-scroll-key="kf_anim_tabs">
+              <button type="button" class="btn ${this.activeAnimTab === 'in' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="in">In (${getAnimationCatalogForLayerType(layer?.type, 'in').length})</button>
+              <button type="button" class="btn ${this.activeAnimTab === 'combo' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="combo">Loop (${getAnimationCatalogForLayerType(layer?.type, 'combo').length})</button>
+              <button type="button" class="btn ${this.activeAnimTab === 'out' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="out">Out (${getAnimationCatalogForLayerType(layer?.type, 'out').length})</button>
+            </div>
+            ${isTextLayer ? `
+              <select id="selTextAnimUnit" class="form-select form-select-sm bg-dark text-light border-secondary-subtle" style="width:auto;min-width:96px;font-size:0.72rem;padding-top:0.2rem;padding-bottom:0.2rem;" aria-label="Unit Teks" title="Unit Teks">
+                ${TEXT_UNIT_OPTIONS.map((uo) => `<option value="${uo.id}" ${currentLayerTextUnit === uo.id ? 'selected' : ''}>${uo.label}</option>`).join('')}
+              </select>
+            ` : ''}
           </div>
           <div class="d-flex align-items-center gap-1">
             ${isMediaLayer && this.app?.canUseTransitions?.() ? `
@@ -1693,31 +1716,6 @@ export class PanelsUI {
             ` : ''}
           </div>
         </div>
-
-        ${canApplyToLayer ? `
-          <div class="mf-anim-slot-bar mb-2" data-scroll-key="kf_slot_bar">
-            ${slotList.map((s) => `
-              <div role="button" tabindex="0" class="mf-anim-slot-pill ${this.activeAnimTab === s.cat ? 'is-tab' : ''} ${s.id ? 'has-val' : ''}" data-anim-slot="${s.cat}" title="Buka tab ${s.title}">
-                <div class="text-truncate">
-                  <span class="fw-semibold text-info">${s.title}:</span>
-                  <span>${this.esc(getPresetLabel(s.id))}${s.id && s.dur ? ` (${(s.dur / fps).toFixed(1)}s)` : ''}</span>
-                </div>
-                ${s.id ? `<button type="button" class="btn-close btn-close-white flex-shrink-0" style="font-size:0.45rem;" data-clear-preset-cat="${s.cat}" aria-label="Hapus ${s.title}"></button>` : ''}
-              </div>
-            `).join('')}
-          </div>
-        ` : ''}
-
-        ${isTextLayer ? `
-          <div class="d-flex flex-wrap align-items-center gap-1 mb-2 px-2 py-1 rounded-2 bg-dark border border-secondary-subtle" data-text-unit-bar="1">
-            <span class="small text-secondary me-1" style="font-size:0.66rem;">Unit Teks:</span>
-            ${TEXT_UNIT_OPTIONS.map((uo) => `
-              <button type="button" class="btn btn-xs ${currentLayerTextUnit === uo.id ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'} py-0 px-2" data-set-text-unit="${uo.id}" title="${uo.label}">
-                <i class="bi ${uo.icon} me-1"></i>${uo.label}
-              </button>
-            `).join('')}
-          </div>
-        ` : ''}
 
         <div class="small text-secondary mb-2" style="font-size:0.7rem;">
           <i class="bi ${isTextLayer ? 'bi-type text-primary' : 'bi-play-circle text-info'} me-1"></i>${
@@ -1741,10 +1739,8 @@ export class PanelsUI {
             </div>
           ` : ''}
           ${animItems.map((a) => {
-            const tileUnit = getTileTextUnit(a.id);
-            const unitMeta = getUnitMeta(tileUnit);
+            const tileUnit = getTileTextUnit();
             const animCatLabel = a.multiStage ? 'Multi' : (a.target === 'text' ? (a.cat === 'combo' ? 'Loop' : 'Teks') : (a.cat === 'in' ? 'In' : a.cat === 'out' ? 'Out' : 'Loop'));
-            const multiBadge = a.multiStage ? '<span class="badge bg-info text-dark position-absolute top-0 start-0 m-1" style="font-size:0.46rem;z-index:6;">Multi</span>' : '';
             return `
             <div role="button" tabindex="0" class="mf-preview-tile ${isPresetActive(a.id) ? 'active' : ''} ${previewActivePresetId === a.id ? 'is-previewing' : ''}" data-anim-preview="${a.id}" aria-label="Terapkan ${a.label}">
               <div class="mf-tile-stage ${isTextLayer ? 'mf-anim-text-stage' : ''}">
@@ -1752,12 +1748,7 @@ export class PanelsUI {
                   ? renderTextChipInnerHtml(a, tileUnit)
                   : `<div class="mf-anim-clip-chip ${a.animClass}" style="background:linear-gradient(135deg, ${a.color}, #2563eb);"><i class="bi bi-image-fill"></i></div>`
                 }
-                ${this._renderTileOverlaysHtml('animation', a.id, { isPro: false, bottomBadgeHtml: multiBadge })}
-                ${isTextLayer ? `
-                  <button type="button" class="mf-anim-unit-toggle ${tileUnit !== 'sentence' ? 'is-char' : ''}" data-anim-unit-toggle="${a.id}" title="Mode teks: ${unitMeta.label}" aria-label="Ganti mode unit teks untuk ${a.label}">
-                    ${unitMeta.short}
-                  </button>
-                ` : ''}
+                ${this._renderTileOverlaysHtml('animation', a.id, { isPro: false })}
               </div>
               ${this._renderCardMetaHtml(animCatLabel, a.label)}
             </div>
@@ -1765,7 +1756,7 @@ export class PanelsUI {
           }).join('')}
         </div>
 
-        <div id="animDurCard" class="mf-anim-dur-card is-sticky ${flashDurCls}">
+        <div id="animDurCard" class="mf-anim-dur-card is-sticky py-1 px-2 ${flashDurCls} ${activeTabPresetId ? '' : 'd-none'}">
           <div class="mf-slider-head mb-1">
             <span class="small fw-semibold text-info text-truncate" style="font-size:0.72rem;">
               <i class="bi bi-stopwatch me-1"></i>Durasi ${this.activeAnimTab === 'combo' ? 'LOOP' : this.activeAnimTab.toUpperCase()}${activeTabPresetId ? ` • ${this.esc(getPresetLabel(activeTabPresetId))}` : ''}
@@ -1777,21 +1768,10 @@ export class PanelsUI {
               ${this._sliderInfoBtnHtml('Durasi Animasi', 'Mengatur berapa lama animasi masuk (In), loop di tengah, atau keluar (Out) berjalan pada klip.')}
             </div>
           </div>
-          <div class="d-flex align-items-center gap-1 mb-1">
+          <div class="d-flex align-items-center gap-1">
             <button type="button" id="btnAnimDurMinus" class="btn btn-xs btn-outline-secondary px-2" title="Kurangi 0.1 detik">-0.1s</button>
             <input id="presetDurRange" type="range" class="form-range flex-grow-1 mx-1" min="${minTabDur}" max="${maxTabDur}" step="1" value="${effectiveDur}" />
             <button type="button" id="btnAnimDurPlus" class="btn btn-xs btn-outline-secondary px-2" title="Tambah 0.1 detik">+0.1s</button>
-          </div>
-          <div class="d-flex flex-wrap align-items-center justify-content-between gap-1">
-            <div class="btn-group btn-group-xs">
-              ${quickSecOptions.map((sec) => {
-                const qf = Math.max(minTabDur, Math.min(maxTabDur, Math.round(sec * fps)));
-                const isCur = Math.abs(effectiveDur - qf) <= 1;
-                return `<button type="button" class="btn btn-xs ${isCur ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'}" data-dur-sec="${sec}">${sec}s</button>`;
-              }).join('')}
-              <button type="button" id="btnAnimDurFull" class="btn btn-xs ${Math.abs(effectiveDur - maxTabDur) <= 1 ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'}" data-dur-full="1" title="Pakai durasi penuh yang tersedia">Penuh</button>
-            </div>
-            <span class="small text-secondary" style="font-size:0.62rem;">Maks ${(maxTabDur / fps).toFixed(1)}s</span>
           </div>
         </div>
 
@@ -2013,30 +1993,13 @@ export class PanelsUI {
       btn.onclick = () => switchAnimTab(btn.dataset.animTab);
     });
 
-    body.querySelectorAll('[data-anim-slot]').forEach((slotEl) => {
-      slotEl.onclick = (e) => {
-        if (e.target.closest('[data-clear-preset-cat]')) return;
-        switchAnimTab(slotEl.dataset.animSlot);
-      };
-    });
-
     const durRangeEl = body.querySelector('#presetDurRange');
     const durNumEl = body.querySelector('#presetDurFrames');
     const durSecLbl = body.querySelector('#lblPresetDurSec');
-    const durFullBtn = body.querySelector('#btnAnimDurFull');
     const syncDurationControlsUI = (framesVal) => {
       if (durRangeEl) durRangeEl.value = String(framesVal);
       if (durNumEl) durNumEl.value = String(framesVal);
       if (durSecLbl) durSecLbl.textContent = `${(framesVal / fps).toFixed(2)}s`;
-      body.querySelectorAll('[data-dur-sec]').forEach((chip) => {
-        const qf = Math.max(minTabDur, Math.min(maxTabDur, Math.round(Number(chip.dataset.durSec) * fps)));
-        const active = Math.abs(framesVal - qf) <= 1;
-        chip.className = `btn btn-xs ${active ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'}`;
-      });
-      if (durFullBtn) {
-        const fullActive = Math.abs(framesVal - maxTabDur) <= 1;
-        durFullBtn.className = `btn btn-xs ${fullActive ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'}`;
-      }
     };
 
     const applyTabDuration = (rawVal, { live = false } = {}) => {
@@ -2132,21 +2095,6 @@ export class PanelsUI {
         this.app.showToast(`Durasi ${this.activeAnimTab.toUpperCase()}: ${(clamped / fps).toFixed(2)}s`);
       }
     });
-    durFullBtn?.addEventListener('click', () => {
-      const clamped = applyTabDuration(maxTabDur, { live: false });
-      if (canApplyToLayer && activeTabPresetId) {
-        this.app.showToast(`Durasi ${this.activeAnimTab.toUpperCase()}: ${(clamped / fps).toFixed(2)}s (Penuh)`);
-      }
-    });
-    body.querySelectorAll('[data-dur-sec]').forEach((chip) => {
-      chip.onclick = () => {
-        const targetFrames = Math.round(Number(chip.dataset.durSec) * fps);
-        const clamped = applyTabDuration(targetFrames, { live: false });
-        if (canApplyToLayer && activeTabPresetId) {
-          this.app.showToast(`Durasi ${this.activeAnimTab.toUpperCase()}: ${(clamped / fps).toFixed(2)}s`);
-        }
-      };
-    });
 
     body.querySelector('#btnApplyAnimAll')?.addEventListener('click', () => {
       if (!canApplyToLayer || !activeTabPresetId || matchingBatchLayers.length < 2) return;
@@ -2172,6 +2120,7 @@ export class PanelsUI {
         this.app.stopTemplateLivePreview({ skipRender: true });
         const cat = tile.dataset.clearTile;
         if (cat === 'out') layer._userClearedOut = true;
+        body.querySelector('#animDurCard')?.classList.add('d-none');
         this.app.mutateProject(() => {
           KeyframeEngine.clearPresetCategory(layer, cat);
         });
@@ -2417,17 +2366,15 @@ export class PanelsUI {
       this._activeCurveCommitFn = null;
     }
 
-    body.querySelectorAll('[data-set-text-unit]').forEach((unitBtn) => {
-      unitBtn.onclick = () => {
+    const unitSelectEl = body.querySelector('#selTextAnimUnit');
+    if (unitSelectEl) {
+      unitSelectEl.onchange = (e) => {
         if (!isTextLayer) return;
-        GsapMotionEngine.pulseUiControl(unitBtn);
-        const nextUnit = normalizeTextUnit(unitBtn.dataset.setTextUnit);
+        const nextUnit = normalizeTextUnit(e.target.value);
         const unitMeta = getUnitMeta(nextUnit);
-        for (const a of animItems) {
-          this.textAnimUnitByPreset[a.id] = nextUnit;
-        }
         this.app.mutateProject(() => {
           layer.textAnimUnit = nextUnit;
+          this.app.renderer?.invalidateTextLayerCaches?.(layer.id);
         }, { preserveTemplatePreview: true });
         const curCat = KeyframeEngine.hasAnyPresetKeyframes(layer)
           ? (layer.presetInId ? 'in' : (layer.presetOutId ? 'out' : 'combo'))
@@ -2443,7 +2390,7 @@ export class PanelsUI {
         this.renderKeyframesPanel();
         this.app.showToast(`Mode teks: ${unitMeta.label}`);
       };
-    });
+    }
 
     if (canApplyToLayer) {
       const ensureBeatSyncObj = () => {
@@ -2527,69 +2474,9 @@ export class PanelsUI {
       bindBeatSlider('#rngBeatSyncDecay', '#lblBeatSyncDecay', 'decayFrames', (v) => `${Math.round(v)}f`);
     }
 
-    body.querySelectorAll('[data-anim-unit-toggle]').forEach((toggleBtn) => {
-      toggleBtn.onclick = (e) => {
-        e.stopPropagation();
-        if (!isTextLayer) return;
-        GsapMotionEngine.pulseUiControl(toggleBtn);
-        const pid = toggleBtn.dataset.animUnitToggle;
-        const unitOrder = ['sentence', 'char', 'word', 'line', 'wave'];
-        const prevUnit = getTileTextUnit(pid);
-        const nextUnit = unitOrder[(unitOrder.indexOf(prevUnit) + 1) % unitOrder.length];
-        const nextMeta = getUnitMeta(nextUnit);
-        this.textAnimUnitByPreset[pid] = nextUnit;
-
-        const isLayerUsingPreset = Boolean(
-          layer && (layer.presetInId === pid || layer.presetOutId === pid || layer.presetComboId === pid)
-        );
-        const durF = Number(body.querySelector('#presetDurFrames')?.value) || effectiveDur || 24;
-
-        if (isLayerUsingPreset || nextUnit === 'wave') {
-          this.app.mutateProject(() => {
-            layer.textAnimUnit = nextUnit;
-          }, { preserveTemplatePreview: true });
-          const cat = KeyframeEngine.getPresetCategory(pid);
-          this.app.startTemplateLivePreview({
-            kind: 'layerAnimation',
-            category: cat !== 'none' ? cat : this.activeAnimTab,
-            layerId: layer.id,
-            durationFrames: nextUnit === 'wave' ? Math.max(45, durF) : durF
-          });
-          this.renderKeyframesPanel();
-        } else {
-          toggleBtn.classList.toggle('is-char', nextUnit !== 'sentence');
-          toggleBtn.textContent = nextMeta.short;
-          toggleBtn.title = `Mode teks: ${nextMeta.label}`;
-          const tile = toggleBtn.closest('[data-anim-preview]');
-          const animItem = animItems.find((x) => x.id === pid);
-          const stage = tile?.querySelector('.mf-tile-stage');
-          const oldChip = stage?.querySelector('.mf-anim-text-chip');
-          if (oldChip && animItem) {
-            oldChip.outerHTML = renderTextChipInnerHtml(animItem, nextUnit);
-          }
-          body.querySelectorAll('[data-anim-preview]').forEach((other) => {
-            if (other !== tile) other.classList.remove('is-previewing');
-          });
-          if (tile) {
-            tile.classList.remove('is-previewing');
-            void tile.offsetWidth;
-            tile.classList.add('is-previewing');
-          }
-          this.app.startTemplateLivePreview({
-            kind: 'animation',
-            presetId: pid,
-            durationFrames: durF,
-            layerId: canApplyToLayer ? layer.id : null,
-            textAnimUnit: nextUnit
-          });
-        }
-        this.app.showToast(`Mode teks: ${nextMeta.label}`);
-      };
-    });
-
     body.querySelectorAll('[data-anim-preview]').forEach((tile) => {
       tile.onclick = (e) => {
-        if (e.target.closest('.mf-anim-unit-toggle') || e.target.closest('.mf-tile-fav-btn')) return;
+        if (e.target.closest('.mf-tile-fav-btn')) return;
         const pid = tile.dataset.animPreview;
         if (!pid) return;
         const pCat = KeyframeEngine.getPresetCategory(pid);
@@ -2622,12 +2509,29 @@ export class PanelsUI {
         const selectedUnit = isTextLayer ? getTileTextUnit(pid) : null;
         this._flashAnimDurCard = true;
         const tileLabel = tile.querySelector('.mf-tile-label')?.textContent || pid;
+        if (isTextLayer && layer.textProps?.fontFamily) {
+          this.app.ensureCanvasFontLoaded?.(layer.textProps.fontFamily, layer.textProps.fontWeight, layer.textProps.italic, false);
+        }
         this.app.mutateProject(() => {
           layer.activePresetId = pid;
           if (isTextLayer && selectedUnit) {
             layer.textAnimUnit = selectedUnit;
           }
           KeyframeEngine.applyPreset(layer, pid, this.app.project.width, this.app.project.height, durF);
+          const sf = Math.round(layer.startFrame || 0);
+          const ef = Math.round(layer.endFrame || sf);
+          const cf = Math.round(this.app.currentFrame || 0);
+          if (pCat === 'in') {
+            const restF = Math.min(ef, sf + Math.max(0, Math.round(layer.presetInDurFrames || durF)));
+            if (cf >= sf && cf < restF) {
+              this.app.currentFrame = restF;
+            }
+          } else if (pCat === 'out') {
+            const restF = Math.max(sf, ef - Math.max(0, Math.round(layer.presetOutDurFrames || durF)));
+            if (cf > restF && cf <= ef) {
+              this.app.currentFrame = restF;
+            }
+          }
           if (pCat !== 'none') {
             const curPropHasTag = Array.isArray(layer.keyframes?.[this.selectedKfProp]) &&
               layer.keyframes[this.selectedKfProp].some((k) => k.presetTag === pCat);
@@ -2637,6 +2541,7 @@ export class PanelsUI {
             }
           }
         }, { preserveTemplatePreview: true });
+        document.getElementById('animDurCard')?.classList.remove('d-none');
         this.app.startTemplateLivePreview({
           kind: 'layerAnimation',
           category: pCat !== 'none' ? pCat : this.activeAnimTab,
@@ -8929,6 +8834,455 @@ export class PanelsUI {
     });
   }
 
+  ensureInitialStockMediaLoaded() {
+    const px = this.app?.pixabayLibrary;
+    if (!px) return;
+    if (this.activeStockMediaTab === 'image' || this.activeStockMediaTab === 'video') {
+      const catState = px.catalog[this.activeStockMediaTab];
+      if (catState && catState.items.length === 0 && !catState.loading && !catState.error) {
+        px.search(this.activeStockMediaTab, catState.query || '', {
+          orientation: this.activeStockOrientation,
+          subType: catState.subType || 'all',
+          page: 1
+        });
+      }
+    }
+  }
+
+  _renderPixabayMediaGridHtml(px, mediaType, orientation, items, { isDownloadedView = false } = {}) {
+    const normOrient = normalizePixabayOrientation(orientation);
+    const filtered = (Array.isArray(items) ? items : []).filter((it) => {
+      if (!it) return false;
+      if (it.width > 0 && it.height > 0) {
+        return matchesPixabayOrientation(it.width, it.height, normOrient);
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      const orientText = normOrient === 'landscape'
+        ? ' Landscape'
+        : (normOrient === 'portrait' ? ' Portrait' : '');
+      const emptyLabel = isDownloadedView
+        ? `Belum ada ${mediaType === 'video' ? 'video' : 'gambar'}${orientText} yang diunduh.`
+        : `Tidak ada ${mediaType === 'video' ? 'video' : 'gambar'}${orientText} ditemukan.`;
+      return `<div class="text-center text-secondary small py-4 px-2 rounded border border-secondary-subtle mf-ov-empty-box">${this.esc(emptyLabel)}</div>`;
+    }
+
+    const isVideo = mediaType === 'video';
+    return `
+      <div class="mf-px-grid" data-px-grid-orient="${normOrient}">
+        ${filtered.map((item, idx) => {
+          const itemKey = px.getItemKey(item, mediaType);
+          const isDl = px.isDownloading(itemKey);
+          const dlPct = px.getDownloadProgress(itemKey);
+          const isSaved = Boolean(isDownloadedView || item.downloaded);
+          const resText = (item.width > 0 && item.height > 0) ? `${item.width}×${item.height}` : '';
+          const durText = (isVideo && item.durationMs > 0) ? formatPixabayDuration(item.durationMs) : '';
+          const typeLabel = isVideo ? (durText ? `VIDEO · ${durText}` : 'VIDEO') : 'GAMBAR';
+          const titleText = item.displayTitle || item.title || item.name || (isVideo ? 'Video' : 'Gambar');
+          const thumbSrc = item.thumbUrl || item.mediaItem?.thumbUrl || item.url || '';
+
+          return `
+            <div class="mf-px-card" data-px-card-idx="${idx}">
+              <div class="mf-px-thumb-wrap">
+                ${thumbSrc
+                  ? `<img src="${this.esc(thumbSrc)}" class="mf-px-thumb-img" alt="${this.esc(titleText)}" loading="lazy" decoding="async" />`
+                  : `<div class="w-100 h-100 d-flex align-items-center justify-content-center text-secondary"><i class="bi ${isVideo ? 'bi-film' : 'bi-image'} fs-3"></i></div>`}
+                <span class="mf-px-badge-type">
+                  <i class="bi ${isVideo ? 'bi-camera-video-fill text-info' : 'bi-image-fill text-warning'} me-1"></i>${this.esc(typeLabel)}
+                </span>
+                ${isSaved ? `<span class="mf-px-badge-saved" title="Tersimpan di perangkat"><i class="bi bi-check-lg"></i></span>` : ''}
+                ${resText ? `<span class="mf-px-badge-res">${this.esc(resText)}</span>` : ''}
+                ${isDl ? `
+                  <div class="mf-px-dl-overlay">
+                    <span class="spinner-border spinner-border-sm text-info" aria-hidden="true"></span>
+                    <span>${dlPct ?? 0}%</span>
+                  </div>
+                ` : ''}
+              </div>
+              <div class="mf-px-card-foot">
+                <div class="mf-px-card-title" title="${this.esc(titleText)}">${this.esc(titleText)}</div>
+                <div class="mf-px-card-actions ${isDownloadedView ? 'has-3-btns' : ''}">
+                  <button type="button" class="btn btn-xs btn-outline-light mf-px-act-btn" data-px-preview="${idx}" data-px-dl-view="${isDownloadedView ? '1' : '0'}" aria-label="Lihat ${this.esc(titleText)}">
+                    <i class="bi bi-eye"></i><span>Lihat</span>
+                  </button>
+                  ${isSaved ? `
+                    <button type="button" class="btn btn-xs mf-btn-accent mf-px-act-btn" data-px-use="${idx}" data-px-dl-view="${isDownloadedView ? '1' : '0'}" aria-label="Pakai ${this.esc(titleText)}" ${isDl ? 'disabled' : ''}>
+                      <i class="bi bi-plus-lg"></i><span>Pakai</span>
+                    </button>
+                  ` : `
+                    <button type="button" class="btn btn-xs btn-outline-info mf-px-act-btn" data-px-download="${idx}" aria-label="Unduh ${this.esc(titleText)}" ${isDl ? 'disabled' : ''}>
+                      <i class="bi bi-download"></i><span>${isDl ? `${dlPct ?? 0}%` : 'Unduh'}</span>
+                    </button>
+                  `}
+                  ${isDownloadedView ? `
+                    <button type="button" class="btn btn-xs btn-outline-danger mf-px-act-btn px-2" data-px-del="${idx}" aria-label="Hapus Unduhan">
+                      <i class="bi bi-trash3"></i>
+                    </button>
+                  ` : ''}
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  renderStockMediaPanel() {
+    const body = document.getElementById('stockMediaBody');
+    if (!body) return;
+
+    const prevActive = document.activeElement;
+    const preservedFocus = (prevActive && body.contains(prevActive) && (
+      prevActive.id === 'inpPixabayImageQuery' ||
+      prevActive.id === 'inpPixabayVideoQuery' ||
+      prevActive.id === 'inpPixabayApiKey'
+    ))
+      ? { id: prevActive.id, start: prevActive.selectionStart, end: prevActive.selectionEnd }
+      : null;
+
+    const px = this.app?.pixabayLibrary;
+    if (!px) return;
+
+    const dlCounts = {
+      image: px.downloaded?.images?.length || 0,
+      video: px.downloaded?.videos?.length || 0
+    };
+    const totalDlCount = dlCounts.image + dlCounts.video;
+
+    const topicChips = [
+      { q: 'nature', label: 'Alam' },
+      { q: 'city', label: 'Kota' },
+      { q: 'technology', label: 'Teknologi' },
+      { q: 'abstract', label: 'Abstrak' },
+      { q: 'sky', label: 'Langit' },
+      { q: 'business', label: 'Bisnis' },
+      { q: 'people', label: 'Orang' }
+    ];
+
+    const imageSubTypes = [
+      { id: 'all', label: 'Semua' },
+      { id: 'photo', label: 'Foto' },
+      { id: 'illustration', label: 'Ilustrasi' },
+      { id: 'vector', label: 'Vektor' }
+    ];
+
+    const videoSubTypes = [
+      { id: 'all', label: 'Semua' },
+      { id: 'film', label: 'Film' },
+      { id: 'animation', label: 'Animasi' }
+    ];
+
+    const activeOrient = normalizePixabayOrientation(this.activeStockOrientation);
+    const orientationSelectHtml = `
+      <select id="selPixabayOrientation" class="form-select form-select-sm mf-px-orient-select flex-shrink-0" aria-label="Pilih Orientasi Media">
+        <option value="all" ${activeOrient === 'all' ? 'selected' : ''}>Semua</option>
+        <option value="portrait" ${activeOrient === 'portrait' ? 'selected' : ''}>Portrait</option>
+        <option value="landscape" ${activeOrient === 'landscape' ? 'selected' : ''}>Landscape</option>
+      </select>
+    `;
+
+    let tabBodyHtml = '';
+    let renderedItems = [];
+
+    if (this.activeStockMediaTab === 'downloaded') {
+      const dlType = this.activeStockDownloadedTab === 'video' ? 'video' : 'image';
+      const rawList = dlType === 'video' ? (px.downloaded?.videos || []) : (px.downloaded?.images || []);
+      const folderPath = dlType === 'video'
+        ? (px.downloaded?.videoFolder || 'Documents/Lukris/Media/Videos')
+        : (px.downloaded?.imageFolder || 'Documents/Lukris/Media/Images');
+
+      renderedItems = rawList.filter((it) => {
+        if (!it) return false;
+        if (it.width > 0 && it.height > 0) return matchesPixabayOrientation(it.width, it.height, activeOrient);
+        return true;
+      });
+
+      tabBodyHtml = `
+        <div class="d-flex flex-nowrap align-items-center justify-content-between gap-2 mb-2">
+          <div class="d-flex flex-nowrap align-items-center gap-1">
+            <button type="button" class="mf-media-filter-chip ${dlType === 'image' ? 'is-active' : ''}" data-px-dl-tab="image">
+              <i class="bi bi-image me-1"></i>Gambar (${dlCounts.image})
+            </button>
+            <button type="button" class="mf-media-filter-chip ${dlType === 'video' ? 'is-active' : ''}" data-px-dl-tab="video">
+              <i class="bi bi-camera-video me-1"></i>Video (${dlCounts.video})
+            </button>
+          </div>
+          <div class="d-flex flex-nowrap align-items-center gap-1 flex-shrink-0">
+            ${orientationSelectHtml}
+            <button id="btnPxRefreshDownloaded" type="button" class="btn btn-xs btn-outline-info py-1 px-2 flex-shrink-0" title="Segarkan Unduhan">
+              <i class="bi bi-arrow-clockwise"></i>
+            </button>
+          </div>
+        </div>
+        <div class="small text-secondary mb-2 text-truncate" style="font-size:0.7rem;">
+          <i class="bi bi-folder2-open me-1 text-info"></i>${this.esc(folderPath)}
+        </div>
+        ${this._renderPixabayMediaGridHtml(px, dlType, activeOrient, renderedItems, { isDownloadedView: true })}
+      `;
+    } else {
+      const mediaType = this.activeStockMediaTab === 'video' ? 'video' : 'image';
+      const st = px.catalog[mediaType];
+      if (st.orientation !== activeOrient) {
+        st.orientation = activeOrient;
+      }
+      const queryInputId = mediaType === 'video' ? 'inpPixabayVideoQuery' : 'inpPixabayImageQuery';
+      const formId = mediaType === 'video' ? 'frmPixabayVideoSearch' : 'frmPixabayImageSearch';
+      const subTypes = mediaType === 'video' ? videoSubTypes : imageSubTypes;
+
+      renderedItems = (st.items || []).filter((it) =>
+        matchesPixabayOrientation(it.width, it.height, activeOrient)
+      );
+
+      const orientLoadingLabel = activeOrient === 'landscape'
+        ? ' Landscape'
+        : (activeOrient === 'portrait' ? ' Portrait' : '');
+
+      const activeCatalogNeedsKey = Boolean(px.catalog.image?.needsApiKey || px.catalog.video?.needsApiKey);
+      const showKeyBox = Boolean(px.showKeySetup || st.needsApiKey || activeCatalogNeedsKey);
+      const hasCustomKey = Boolean(px.hasSavedCustomApiKey?.());
+
+      const keySetupHtml = showKeyBox ? `
+        <div id="pxApiKeyBox" class="mf-px-key-box p-2 mb-2 rounded border border-info-subtle">
+          <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
+            <span class="small fw-semibold text-info"><i class="bi bi-key-fill me-1"></i>API Key Pixabay</span>
+            ${hasCustomKey ? `
+              <button id="btnClearPixabayApiKey" type="button" class="btn btn-xs btn-outline-danger py-0 px-2">Hapus Key</button>
+            ` : ''}
+          </div>
+          <form id="frmPixabayApiKey" class="d-flex align-items-center gap-1">
+            <input id="inpPixabayApiKey" type="text" class="form-control form-control-sm" placeholder="Tempel Pixabay API Key di sini..." autocomplete="off" spellcheck="false" aria-label="Tempel Pixabay API Key" />
+            <button id="btnSavePixabayApiKey" type="submit" class="btn btn-sm mf-btn-accent fw-semibold flex-shrink-0">Simpan &amp; Muat</button>
+          </form>
+          ${px.keyError ? `<div class="small text-warning mt-1">${this.esc(px.keyError)}</div>` : ''}
+          <div class="text-secondary mt-1" style="font-size:0.68rem;">
+            Tersimpan di perangkat. Dapatkan gratis di <code>pixabay.com/api/docs/</code>.
+          </div>
+        </div>
+      ` : '';
+
+      tabBodyHtml = `
+        ${keySetupHtml}
+        <form id="${formId}" class="d-flex align-items-center gap-1 mb-2">
+          <div class="input-group input-group-sm flex-grow-1" style="min-width:0;">
+            <span class="input-group-text"><i class="bi bi-search"></i></span>
+            <input id="${queryInputId}" type="search" class="form-control form-control-sm" placeholder="Cari stok ${mediaType === 'video' ? 'video' : 'gambar'} Pixabay..." value="${this.esc(st.draftQuery ?? st.query ?? '')}" />
+          </div>
+          <button type="submit" class="btn btn-sm mf-btn-accent fw-semibold px-3 flex-shrink-0">Cari</button>
+          ${orientationSelectHtml}
+        </form>
+
+        <div class="d-flex align-items-center gap-2 mb-2">
+          <div class="mf-cat-scroll flex-grow-1 pb-1" data-scroll-key="px_topics_${mediaType}">
+            ${subTypes.map((sub) => `
+              <button type="button" class="mf-media-filter-chip ${(st.subType || 'all') === sub.id ? 'is-active' : ''}" data-px-subtype="${sub.id}">${sub.label}</button>
+            `).join('')}
+            ${topicChips.map((c) => `
+              <button type="button" class="mf-media-filter-chip ${(st.query || '').toLowerCase() === c.q ? 'is-active' : ''}" data-px-topic="${c.q}">${c.label}</button>
+            `).join('')}
+          </div>
+        </div>
+
+        ${st.loading && renderedItems.length === 0 ? `
+          <div class="text-center py-4 small text-info">
+            <span class="spinner-border spinner-border-sm me-2"></span>Memuat ${mediaType === 'video' ? 'video' : 'gambar'}${orientLoadingLabel}...
+          </div>
+        ` : st.error && renderedItems.length === 0 ? `
+          <div class="text-center py-3 px-2 rounded border border-warning-subtle small text-warning">
+            <div class="mb-2">${this.esc(st.error)}</div>
+            ${!st.needsApiKey ? `<button id="btnRetryPixabaySearch" type="button" class="btn btn-xs btn-outline-info">Coba Lagi</button>` : ''}
+          </div>
+        ` : `
+          ${this._renderPixabayMediaGridHtml(px, mediaType, activeOrient, renderedItems, { isDownloadedView: false })}
+          ${st.hasMore ? `
+            <div class="text-center mt-2">
+              <button type="button" class="btn btn-xs btn-outline-info px-3 py-1" id="btnPixabayLoadMore" ${st.loading ? 'disabled' : ''}>
+                ${st.loading ? 'Memuat...' : 'Muat Lebih Banyak'}
+              </button>
+            </div>
+          ` : ''}
+        `}
+      `;
+    }
+
+    this.setBodyHtmlPreservingScroll(body, `
+      <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+        <div class="d-flex flex-nowrap gap-1 overflow-x-auto mf-hscroll-tabs pb-1 flex-grow-1" data-scroll-key="px_main_tabs">
+          <button type="button" class="mf-settings-tab-btn flex-shrink-0 ${this.activeStockMediaTab === 'image' ? 'is-active' : ''}" data-px-tab="image">
+            <i class="bi bi-image me-1"></i>Gambar
+          </button>
+          <button type="button" class="mf-settings-tab-btn flex-shrink-0 ${this.activeStockMediaTab === 'video' ? 'is-active' : ''}" data-px-tab="video">
+            <i class="bi bi-camera-video me-1"></i>Video
+          </button>
+          <button type="button" class="mf-settings-tab-btn flex-shrink-0 ${this.activeStockMediaTab === 'downloaded' ? 'is-active' : ''}" data-px-tab="downloaded">
+            <i class="bi bi-folder-check me-1"></i>Terunduh (${totalDlCount})
+          </button>
+        </div>
+        <button id="btnTogglePxKeyConfig" type="button" class="btn btn-xs ${px.showKeySetup ? 'btn-info' : 'btn-outline-secondary'} flex-shrink-0 py-1 px-2" title="Atur API Key Pixabay" aria-label="Atur API Key Pixabay">
+          <i class="bi bi-key"></i>
+        </button>
+      </div>
+      ${tabBodyHtml}
+    `);
+
+    if (preservedFocus) {
+      const nextInp = body.querySelector(`#${preservedFocus.id}`);
+      if (nextInp) {
+        nextInp.focus({ preventScroll: true });
+        try {
+          if (typeof preservedFocus.start === 'number' && typeof preservedFocus.end === 'number') {
+            nextInp.setSelectionRange(preservedFocus.start, preservedFocus.end);
+          }
+        } catch {}
+      }
+    }
+
+    body.querySelector('#btnTogglePxKeyConfig')?.addEventListener('click', () => {
+      px.showKeySetup = !px.showKeySetup;
+      px.keyError = '';
+      this.renderStockMediaPanel();
+    });
+
+    body.querySelector('#frmPixabayApiKey')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const rawKey = body.querySelector('#inpPixabayApiKey')?.value || '';
+      const activeType = this.activeStockMediaTab === 'video' ? 'video' : 'image';
+      await px.saveCustomApiKey(rawKey, activeType);
+    });
+
+    body.querySelector('#btnClearPixabayApiKey')?.addEventListener('click', () => {
+      const activeType = this.activeStockMediaTab === 'video' ? 'video' : 'image';
+      px.clearCustomApiKey(activeType);
+    });
+
+    body.querySelectorAll('[data-px-tab]').forEach((btn) => {
+      btn.onclick = () => {
+        this.activeStockMediaTab = btn.dataset.pxTab;
+        if (this.activeStockMediaTab === 'downloaded') {
+          px.refreshDownloadedList();
+        }
+        this.renderStockMediaPanel();
+        this.ensureInitialStockMediaLoaded();
+      };
+    });
+
+    body.querySelectorAll('[data-px-dl-tab]').forEach((btn) => {
+      btn.onclick = () => {
+        this.activeStockDownloadedTab = btn.dataset.pxDlTab;
+        px.refreshDownloadedList();
+        this.renderStockMediaPanel();
+      };
+    });
+
+    body.querySelector('#btnPxRefreshDownloaded')?.addEventListener('click', () => {
+      px.refreshDownloadedList();
+      this.renderStockMediaPanel();
+    });
+
+    body.querySelector('#selPixabayOrientation')?.addEventListener('change', (e) => {
+      const nextOrient = normalizePixabayOrientation(e.target.value);
+      this.activeStockOrientation = nextOrient;
+      if (this.activeStockMediaTab === 'image' || this.activeStockMediaTab === 'video') {
+        px.setOrientation(this.activeStockMediaTab, nextOrient);
+      } else {
+        this.renderStockMediaPanel();
+      }
+    });
+
+    const curMediaType = this.activeStockMediaTab === 'video' ? 'video' : 'image';
+    body.querySelector('#inpPixabayImageQuery')?.addEventListener('input', (e) => {
+      px.catalog.image.draftQuery = e.target.value;
+    });
+    body.querySelector('#inpPixabayVideoQuery')?.addEventListener('input', (e) => {
+      px.catalog.video.draftQuery = e.target.value;
+    });
+
+    body.querySelector('#frmPixabayImageSearch')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const q = body.querySelector('#inpPixabayImageQuery')?.value || '';
+      px.search('image', q, { orientation: activeOrient, subType: px.catalog.image.subType, page: 1 });
+    });
+    body.querySelector('#frmPixabayVideoSearch')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const q = body.querySelector('#inpPixabayVideoQuery')?.value || '';
+      px.search('video', q, { orientation: activeOrient, subType: px.catalog.video.subType, page: 1 });
+    });
+
+    body.querySelectorAll('[data-px-subtype]').forEach((btn) => {
+      btn.onclick = () => {
+        px.setSubType(curMediaType, btn.dataset.pxSubtype);
+      };
+    });
+
+    body.querySelectorAll('[data-px-topic]').forEach((btn) => {
+      btn.onclick = () => {
+        const q = btn.dataset.pxTopic || '';
+        px.catalog[curMediaType].draftQuery = q;
+        px.search(curMediaType, q, { orientation: activeOrient, subType: px.catalog[curMediaType].subType, page: 1 });
+      };
+    });
+
+    body.querySelector('#btnRetryPixabaySearch')?.addEventListener('click', () => {
+      const st = px.catalog[curMediaType];
+      px.search(curMediaType, st.query || '', { orientation: activeOrient, subType: st.subType, page: 1 });
+    });
+
+    body.querySelector('#btnPixabayLoadMore')?.addEventListener('click', () => {
+      const st = px.catalog[curMediaType];
+      if (!st || st.loading) return;
+      px.search(curMediaType, st.query || '', {
+        orientation: activeOrient,
+        subType: st.subType,
+        page: st.nextPage || ((st.page || 1) + 1),
+        append: true
+      });
+    });
+
+    body.querySelectorAll('[data-px-preview]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.pxPreview);
+        const item = renderedItems[idx];
+        if (item) px.openPreviewModal(item);
+      };
+    });
+
+    body.querySelectorAll('[data-px-download]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.pxDownload);
+        const item = renderedItems[idx];
+        if (item) px.downloadItem(item, { addToTimelineAfter: false });
+      };
+    });
+
+    body.querySelectorAll('[data-px-use]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.pxUse);
+        const item = renderedItems[idx];
+        if (!item) return;
+        const targetMedia = item.mediaItem || (item.url ? item : null);
+        if (targetMedia) {
+          await this.app?.insertPixabayMediaItem?.(targetMedia);
+        } else {
+          await px.downloadItem(item, { addToTimelineAfter: true });
+        }
+      };
+    });
+
+    body.querySelectorAll('[data-px-del]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.pxDel);
+        const item = renderedItems[idx];
+        if (item) px.deleteDownloaded(item);
+      };
+    });
+  }
+
   renderTemplatesPanel() {
     const body = document.getElementById('templatesBody');
     if (!body) return;
@@ -10124,9 +10478,11 @@ export class PanelsUI {
             label: 'Font Size',
             unit: 'px',
             min: 10,
-            max: 300,
+            max: 4000,
             fineStep: 0.1,
             decimals: 1,
+            rangeExponent: 2.5,
+            getButtonStep: (curVal) => (curVal >= 1000 ? 50 : curVal >= 300 ? 15 : curVal >= 120 ? 5 : 1),
             scrubSpan: 64,
             resetRaw: 72
           },
@@ -10701,6 +11057,13 @@ export class PanelsUI {
       const clampedUi = clamp(uiVal, spec.min, spec.max);
       const valStr = formatNum(uiVal, spec.decimals);
       const infoText = this._getTextKfSpecInfo(spec);
+      const hasExp = Boolean(spec.rangeExponent && spec.rangeExponent !== 1 && spec.max > spec.min);
+      const rangeMin = hasExp ? 0 : spec.min;
+      const rangeMax = hasExp ? 1000 : spec.max;
+      const rangeStep = hasExp ? 1 : spec.fineStep;
+      const rangeVal = hasExp
+        ? Math.round(Math.pow(clamp((clampedUi - spec.min) / (spec.max - spec.min), 0, 1), 1 / spec.rangeExponent) * 1000)
+        : clampedUi;
       return `
         <div class="mf-text-kf-param-card ${hasKfAtFrame ? 'has-kf' : ''}" data-param-card="${spec.id}">
           <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
@@ -10719,7 +11082,7 @@ export class PanelsUI {
               ${this._sliderInfoBtnHtml(spec.label, infoText)}
             </div>
           </div>
-          <input type="range" class="form-range mf-sett-range" data-tkf-range="${spec.id}" data-tkf-slider="${spec.id}" min="${spec.min}" max="${spec.max}" step="${spec.fineStep}" value="${clampedUi}" aria-label="${spec.label}" />
+          <input type="range" class="form-range mf-sett-range" data-tkf-range="${spec.id}" data-tkf-slider="${spec.id}" min="${rangeMin}" max="${rangeMax}" step="${rangeStep}" value="${rangeVal}" aria-label="${spec.label}" />
         </div>
       `;
     }).join('');
@@ -11246,7 +11609,7 @@ export class PanelsUI {
         const qOk = !q || f.label.toLowerCase().includes(q) || f.category.toLowerCase().includes(q) || f.sample.toLowerCase().includes(q);
         return catOk && qOk;
       });
-      this._mountAndHydrateFontGrid(body, filteredFonts, tp);
+      this._mountAndHydrateFontGrid(body, filteredFonts, tp, layer);
     }
 
     // Template tab controls
@@ -11306,6 +11669,23 @@ export class PanelsUI {
         ))
       : [];
     const specById = new Map([...params, ...extraDrawerSpecs].filter((p) => p.type !== 'color').map((p) => [p.id, p]));
+    const uiToRangePos = (spec, uiVal) => {
+      const clamped = clamp(Number(uiVal), spec.min, spec.max);
+      if (!spec.rangeExponent || spec.rangeExponent === 1 || spec.max <= spec.min) {
+        return clamped;
+      }
+      const norm = clamp((clamped - spec.min) / (spec.max - spec.min), 0, 1);
+      return Math.round(Math.pow(norm, 1 / spec.rangeExponent) * 1000);
+    };
+    const rangePosToUi = (spec, rangePos) => {
+      const pos = Number(rangePos);
+      if (!spec.rangeExponent || spec.rangeExponent === 1 || spec.max <= spec.min) {
+        return pos;
+      }
+      const norm = clamp(pos / 1000, 0, 1);
+      const val = spec.min + (spec.max - spec.min) * Math.pow(norm, spec.rangeExponent);
+      return val >= 150 ? Math.round(val) : val;
+    };
     const applySpecUiValue = (spec, nextUi, pushHistory = false) => {
       const clampedUi = clamp(Number(nextUi), spec.min, spec.max);
       const m = Math.pow(10, spec.decimals);
@@ -11316,7 +11696,7 @@ export class PanelsUI {
       const rangeEl = body.querySelector(`[data-tkf-range="${spec.id}"]`);
       const valStr = formatNum(quantizedUi, spec.decimals);
       if (numEl && document.activeElement !== numEl) numEl.value = valStr;
-      if (rangeEl && document.activeElement !== rangeEl) rangeEl.value = String(quantizedUi);
+      if (rangeEl && document.activeElement !== rangeEl) rangeEl.value = String(uiToRangePos(spec, quantizedUi));
 
       this.app.setTextInspectorProp(layer, spec.prop, rawVal, pushHistory);
       return quantizedUi;
@@ -11329,7 +11709,8 @@ export class PanelsUI {
         const dir = Number(btn.dataset.tkfStep) || 1;
         const numEl = body.querySelector(`[data-tkf-num="${spec.id}"]`);
         const curUi = Number(numEl?.value ?? this._readTextKfSpecValue(layer, frame, tf, ts, spec));
-        applySpecUiValue(spec, curUi + dir * spec.fineStep, true);
+        const stepAmt = typeof spec.getButtonStep === 'function' ? spec.getButtonStep(curUi) : spec.fineStep;
+        applySpecUiValue(spec, curUi + dir * stepAmt, true);
         this.renderTextKeyframePanel({ force: true });
       });
     });
@@ -11361,11 +11742,11 @@ export class PanelsUI {
       rangeEl.addEventListener('touchstart', beginRangeScrub, { passive: true });
       rangeEl.addEventListener('input', (e) => {
         beginRangeScrub();
-        applySpecUiValue(spec, Number(e.target.value), false);
+        applySpecUiValue(spec, rangePosToUi(spec, Number(e.target.value)), false);
       });
       rangeEl.addEventListener('change', (e) => {
         this._isScrubbingTextKf = false;
-        applySpecUiValue(spec, Number(e.target.value), !pushedUndo);
+        applySpecUiValue(spec, rangePosToUi(spec, Number(e.target.value)), !pushedUndo);
         if (pushedUndo) {
           pushedUndo = false;
           this.app.commitWithoutHistory?.();
@@ -12478,6 +12859,391 @@ export class PanelsUI {
         }
       });
       this.renderModel3DPanel({ force: true });
+    });
+  }
+
+  _presetKindMeta(kind) {
+    const map = {
+      text: { label: 'Teks', icon: 'bi-fonts', cls: 'text-info border-info-subtle' },
+      shape: { label: 'Shape', icon: 'bi-pentagon-fill', cls: 'text-warning border-warning-subtle' },
+      sticker: { label: 'Stiker/Emot', icon: 'bi-emoji-smile-fill', cls: 'text-warning border-warning-subtle' },
+      gif: { label: 'GIF', icon: 'bi-filetype-gif', cls: 'text-success border-success-subtle' },
+      image: { label: 'Gambar', icon: 'bi-image-fill', cls: 'text-success border-success-subtle' },
+      video: { label: 'Video', icon: 'bi-film', cls: 'text-primary border-primary-subtle' },
+      audio: { label: 'Audio', icon: 'bi-music-note-beamed', cls: 'text-info border-info-subtle' },
+      effect: { label: 'Efek', icon: 'bi-stars', cls: 'text-info border-info-subtle' },
+      other: { label: 'Layer', icon: 'bi-layers-fill', cls: 'text-light border-secondary-subtle' }
+    };
+    return map[kind] || map.other;
+  }
+
+  _presetCategoryLabel(cat) {
+    const map = {
+      all: 'Semua',
+      text: 'Teks',
+      combo: 'Campuran',
+      media: 'Media',
+      shape: 'Shape',
+      sticker: 'Stiker',
+      audio: 'Audio',
+      other: 'Lainnya'
+    };
+    return map[cat] || 'Lainnya';
+  }
+
+  async renderPresetsPanel(opts = {}) {
+    const body = document.getElementById('presetsBody');
+    if (!body) return;
+
+    // Avoid wiping active typing when background refresh triggers without force
+    if (!opts.force) {
+      const activeEl = document.activeElement;
+      if (activeEl && body.contains(activeEl) && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')) {
+        return;
+      }
+    }
+
+    const presets = await this.app.loadUserPresets({ force: Boolean(opts.reloadStorage) });
+    const badge = document.getElementById('badgeUserPresetCount');
+    if (badge) badge.textContent = String(presets.length);
+
+    if (!this._presetUiState) {
+      this._presetUiState = {
+        filter: 'all',
+        search: '',
+        draftName: '',
+        renamingId: null,
+        confirmDeleteId: null
+      };
+    }
+    const st = this._presetUiState;
+    const projectLayers = Array.isArray(this.app.project?.layers) ? this.app.project.layers : [];
+    const saveTarget = this.app.resolvePresetSaveTarget();
+    const selectedEditorLayer = this.app.getSelectedLayer?.();
+    const canApplyTextStyle = selectedEditorLayer?.type === 'text';
+
+    // Category filter + search
+    const q = String(st.search || '').trim().toLowerCase();
+    const filtered = presets.filter((p) => {
+      if (!p) return false;
+      if (st.filter !== 'all' && p.category !== st.filter) return false;
+      if (q) {
+        const hay = `${p.name || ''} ${p.textSample || ''} ${this._presetCategoryLabel(p.category)}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    // Build preset cards HTML
+    const cardsHtml = filtered.length === 0
+      ? `<div class="text-center py-4 px-3 rounded-3 border border-secondary-subtle bg-dark bg-opacity-50">
+           <i class="bi bi-bookmark-star fs-3 text-secondary d-block mb-1"></i>
+           <div class="small fw-semibold text-light">${presets.length === 0 ? 'Belum ada preset tersimpan' : 'Preset tidak ditemukan'}</div>
+           <div class="text-secondary" style="font-size:0.74rem;">${presets.length === 0 ? 'Pilih 1 item di timeline atau grupkan beberapa item terlebih dahulu, lalu simpan sebagai preset untuk dipakai ulang.' : 'Coba ubah kata kunci pencarian atau filter kategori.'}</div>
+         </div>`
+      : filtered.map((p) => {
+          const isSingleText = p.layerCount === 1 && p.layers?.[0]?.type === 'text';
+          const countsEntries = Object.entries(p.typeCounts || {}).filter(([, n]) => Number(n) > 0);
+          const typeChips = countsEntries.map(([k, n]) => {
+            const meta = this._presetKindMeta(k);
+            return `<span class="badge bg-dark border ${meta.cls} fw-normal" style="font-size:0.65rem;"><i class="bi ${meta.icon} me-1"></i>${n} ${meta.label}</span>`;
+          }).join('');
+          const firstThumb = (p.mediaItems || []).find((m) => m?.thumbUrl || (m?.type === 'image' && m?.url)) || null;
+          const thumbSrc = firstThumb?.thumbUrl || (firstThumb?.type === 'image' ? firstThumb?.url : '') || '';
+          const previewBox = thumbSrc
+            ? `<div class="rounded-2 overflow-hidden flex-shrink-0 border border-secondary-subtle d-flex align-items-center justify-content-center" style="width:46px;height:46px;background:#0b1220;">
+                 <img src="${this.esc(thumbSrc)}" alt="" style="width:100%;height:100%;object-fit:cover;" loading="lazy" />
+               </div>`
+            : isSingleText
+              ? `<div class="rounded-2 flex-shrink-0 border border-info-subtle d-flex align-items-center justify-content-center px-1 text-center overflow-hidden" style="width:46px;height:46px;background:linear-gradient(135deg,#0f172a,#1e1b4b);color:${this.esc(p.textColor || '#ffffff')};font-family:${this.esc(p.textFont || 'sans-serif')};font-size:0.72rem;font-weight:700;line-height:1.1;">
+                   ${this.esc((p.textSample || 'Aa').slice(0, 6))}
+                 </div>`
+              : `<div class="rounded-2 flex-shrink-0 border border-warning-subtle d-flex flex-column align-items-center justify-content-center" style="width:46px;height:46px;background:linear-gradient(135deg,#1f172a,#2b1c0e);">
+                   <i class="bi bi-layers-fill text-warning" style="font-size:0.95rem;"></i>
+                   <span class="text-warning fw-bold" style="font-size:0.6rem;line-height:1;">${p.layerCount || p.layers?.length || 1}x</span>
+                 </div>`;
+          const durLabel = `${Number(p.durationSec || 0).toFixed(1)}s`;
+          const isRenaming = st.renamingId === p.id;
+          const isConfirmDel = st.confirmDeleteId === p.id;
+
+          return `
+            <div class="col-12 col-md-6">
+              <div class="p-2 rounded-3 border border-secondary-subtle bg-dark d-flex flex-column gap-2 h-100" data-preset-card="${this.esc(p.id)}">
+                <div class="d-flex align-items-start gap-2">
+                  ${previewBox}
+                  <div class="min-w-0 flex-grow-1">
+                    ${isRenaming
+                      ? `<div class="input-group input-group-sm mb-1">
+                           <input type="text" class="form-control bg-black text-light border-warning" data-preset-rename-input="${this.esc(p.id)}" value="${this.esc(p.name)}" maxlength="48" />
+                           <button type="button" class="btn btn-warning text-dark" data-preset-rename-save="${this.esc(p.id)}" title="Simpan nama"><i class="bi bi-check-lg"></i></button>
+                           <button type="button" class="btn btn-outline-secondary" data-preset-rename-cancel title="Batal"><i class="bi bi-x-lg"></i></button>
+                         </div>`
+                      : `<div class="d-flex align-items-center gap-1 min-w-0">
+                           <div class="fw-semibold small text-truncate text-light">${this.esc(p.name)}</div>
+                           <span class="badge bg-secondary bg-opacity-25 text-secondary border border-secondary-subtle ms-auto flex-shrink-0" style="font-size:0.62rem;">${this.esc(this._presetCategoryLabel(p.category))}</span>
+                         </div>`}
+                    <div class="text-secondary d-flex align-items-center gap-2" style="font-size:0.69rem;">
+                      <span><i class="bi bi-layers me-1"></i>${p.layerCount || p.layers?.length || 0} item</span>
+                      <span><i class="bi bi-clock me-1"></i>${durLabel}</span>
+                      ${p.textSample ? `<span class="text-truncate" style="max-width:110px;">“${this.esc(p.textSample)}”</span>` : ''}
+                    </div>
+                    ${typeChips ? `<div class="d-flex flex-wrap gap-1 mt-1">${typeChips}</div>` : ''}
+                  </div>
+                </div>
+                <div class="d-flex align-items-center gap-1 pt-1 border-top border-secondary-subtle border-opacity-50">
+                  <button type="button" class="btn btn-sm btn-warning text-dark fw-semibold flex-grow-1 py-1" data-preset-insert="${this.esc(p.id)}" style="font-size:0.74rem;min-height:34px;">
+                    <i class="bi bi-plus-circle-fill me-1"></i>Sisipkan
+                  </button>
+                  ${isSingleText && canApplyTextStyle
+                    ? `<button type="button" class="btn btn-sm btn-outline-info py-1" data-preset-apply-style="${this.esc(p.id)}" style="font-size:0.72rem;min-height:34px;" title="Terapkan gaya & animasi ke teks terpilih">
+                         <i class="bi bi-palette me-1"></i>Gaya
+                       </button>`
+                    : ''}
+                  <button type="button" class="btn btn-sm btn-outline-secondary py-1 px-2" data-preset-rename="${this.esc(p.id)}" style="min-height:34px;" title="Ubah nama" aria-label="Ubah nama preset">
+                    <i class="bi bi-pencil"></i>
+                  </button>
+                  <button type="button" class="btn btn-sm ${isConfirmDel ? 'btn-danger' : 'btn-outline-danger'} py-1 px-2" data-preset-delete="${this.esc(p.id)}" style="min-height:34px;font-size:0.72rem;" title="${isConfirmDel ? 'Klik lagi untuk hapus' : 'Hapus preset'}" aria-label="Hapus preset">
+                    ${isConfirmDel ? 'Hapus?' : '<i class="bi bi-trash"></i>'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('');
+
+    // Build save target summary section
+    let saveCardBodyHtml = '';
+    if (saveTarget.ready) {
+      const idSet = new Set(saveTarget.layerIds);
+      const targetCounts = {};
+      for (const l of projectLayers) {
+        if (!l || !idSet.has(l.id) || l.type === 'group') continue;
+        const mObj = l.mediaId ? (this.app.mediaMap?.get(l.mediaId) || null) : null;
+        const k = this.app._classifyPresetLayer(l, mObj);
+        targetCounts[k] = (targetCounts[k] || 0) + 1;
+      }
+      const targetChips = Object.entries(targetCounts).map(([k, n]) => {
+        const meta = this._presetKindMeta(k);
+        return `<span class="badge bg-black border ${meta.cls} fw-normal" style="font-size:0.66rem;"><i class="bi ${meta.icon} me-1"></i>${n} ${meta.label}</span>`;
+      }).join('');
+      const modeBadge = saveTarget.isGroup
+        ? `<span class="badge bg-warning text-dark" style="font-size:0.65rem;"><i class="bi bi-diagram-2-fill me-1"></i>Grup · ${saveTarget.count} item</span>`
+        : `<span class="badge bg-info text-dark" style="font-size:0.65rem;"><i class="bi bi-square-fill me-1"></i>1 Item</span>`;
+
+      saveCardBodyHtml = `
+        <div class="d-flex flex-wrap align-items-center gap-1 mb-2">
+          ${modeBadge}
+          <span class="small text-light text-truncate">${this.esc(saveTarget.label)}</span>
+          ${targetChips}
+        </div>
+        <div class="input-group input-group-sm">
+          <input type="text" class="form-control bg-black text-light border-secondary-subtle" id="inpPresetName" placeholder="Nama preset (opsional)" value="${this.esc(st.draftName)}" maxlength="48" />
+          <button type="button" class="btn btn-warning text-dark fw-semibold px-3" id="btnSaveUserPreset">
+            <i class="bi bi-save2 me-1"></i>Simpan
+          </button>
+        </div>
+        <div class="text-secondary mt-1" style="font-size:0.67rem;">
+          ${saveTarget.isGroup ? 'Menyimpan seluruh isi grup beserta animasi, efek, keyframe &amp; media.' : 'Hanya menyimpan 1 item terpilih. Untuk menyimpan beberapa item sekaligus, jadikan grup dulu di timeline.'}
+        </div>
+      `;
+    } else if (saveTarget.reason === 'must_group') {
+      saveCardBodyHtml = `
+        <div class="d-flex align-items-center justify-content-between gap-2 p-2 rounded-2 bg-warning bg-opacity-10 border border-warning-subtle">
+          <div class="small text-light" style="font-size:0.74rem;">
+            <i class="bi bi-diagram-2-fill text-warning me-1"></i>
+            <strong>${saveTarget.count} item</strong> terpilih belum digrup. Jadikan grup dulu untuk menyimpan beberapa item sebagai 1 preset.
+          </div>
+          <button type="button" class="btn btn-sm btn-warning text-dark fw-semibold flex-shrink-0" id="btnGroupForPreset" style="font-size:0.72rem;min-height:32px;">
+            <i class="bi bi-diagram-2 me-1"></i>Jadikan Grup
+          </button>
+        </div>
+      `;
+    } else {
+      saveCardBodyHtml = `
+        <div class="text-secondary small" style="font-size:0.74rem;">
+          <i class="bi bi-info-circle me-1 text-info"></i>
+          Pilih <strong>1 item</strong> di timeline untuk simpan preset tunggal, atau <strong>jadikan grup</strong> beberapa item terlebih dahulu untuk simpan preset campuran.
+        </div>
+      `;
+    }
+
+    const filters = ['all', 'text', 'combo', 'media', 'shape', 'sticker', 'audio'];
+
+    body.innerHTML = `
+      <div class="d-flex flex-column gap-2">
+        <!-- SAVE NEW PRESET CARD -->
+        <div class="p-2 rounded-3 border border-warning-subtle bg-dark bg-opacity-75">
+          <div class="fw-semibold small text-warning d-flex align-items-center gap-1 mb-2">
+            <i class="bi bi-bookmark-plus-fill"></i>
+            <span>Simpan Preset Baru</span>
+          </div>
+          ${saveCardBodyHtml}
+        </div>
+
+        <!-- SEARCH & CATEGORY FILTER -->
+        <div class="d-flex flex-column gap-1">
+          <div class="input-group input-group-sm">
+            <span class="input-group-text bg-dark text-secondary border-secondary-subtle"><i class="bi bi-search"></i></span>
+            <input type="search" class="form-control bg-dark text-light border-secondary-subtle" id="inpPresetSearch" placeholder="Cari preset tersimpan..." value="${this.esc(st.search)}" />
+          </div>
+          <div class="d-flex gap-1 overflow-x-auto pb-1" style="scrollbar-width:none;">
+            ${filters.map((fKey) => {
+              const active = st.filter === fKey;
+              return `<button type="button" class="btn btn-sm py-0 px-2 flex-shrink-0 ${active ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'}" data-preset-filter="${fKey}" style="font-size:0.7rem;min-height:28px;">${this._presetCategoryLabel(fKey)}</button>`;
+            }).join('')}
+          </div>
+        </div>
+
+        <!-- SAVED PRESETS GRID -->
+        <div class="row g-2">
+          ${cardsHtml}
+        </div>
+      </div>
+    `;
+
+    // Wire events
+    const inpName = body.querySelector('#inpPresetName');
+    inpName?.addEventListener('input', (e) => {
+      st.draftName = e.target.value;
+    });
+    inpName?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        body.querySelector('#btnSaveUserPreset')?.click();
+      }
+    });
+
+    body.querySelector('#btnGroupForPreset')?.addEventListener('click', () => {
+      const grouped = this.app.groupSelectedForPreset(saveTarget.ungroupedIds);
+      if (grouped) {
+        this.renderPresetsPanel({ force: true });
+      }
+    });
+
+    body.querySelector('#btnSaveUserPreset')?.addEventListener('click', async () => {
+      const freshTarget = this.app.resolvePresetSaveTarget();
+      if (!freshTarget.ready) {
+        this.app.showToast(
+          freshTarget.reason === 'must_group'
+            ? 'Jadikan grup dulu di timeline untuk menyimpan beberapa item sebagai preset'
+            : 'Pilih 1 item atau 1 grup di timeline dulu'
+        );
+        this.renderPresetsPanel({ force: true });
+        return;
+      }
+      const saved = await this.app.saveLayersAsPreset({
+        name: st.draftName,
+        layerIds: freshTarget.layerIds
+      });
+      if (saved) {
+        st.draftName = '';
+        st.confirmDeleteId = null;
+        this.renderPresetsPanel({ force: true });
+      }
+    });
+
+    const inpSearch = body.querySelector('#inpPresetSearch');
+    inpSearch?.addEventListener('input', (e) => {
+      st.search = e.target.value;
+      const caret = e.target.selectionStart;
+      this.renderPresetsPanel({ force: true }).then(() => {
+        const nextInp = document.getElementById('inpPresetSearch');
+        if (nextInp) {
+          nextInp.focus();
+          try { if (caret !== null) nextInp.setSelectionRange(caret, caret); } catch {}
+        }
+      });
+    });
+
+    body.querySelectorAll('[data-preset-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        st.filter = btn.getAttribute('data-preset-filter') || 'all';
+        this.renderPresetsPanel({ force: true });
+      });
+    });
+
+    body.querySelectorAll('[data-preset-insert]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.getAttribute('data-preset-insert');
+        btn.disabled = true;
+        try {
+          await this.app.insertUserPreset(id);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    body.querySelectorAll('[data-preset-apply-style]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.getAttribute('data-preset-apply-style');
+        btn.disabled = true;
+        try {
+          await this.app.insertUserPreset(id, { replaceTextStyleOnly: true });
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    body.querySelectorAll('[data-preset-rename]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-preset-rename');
+        st.renamingId = st.renamingId === id ? null : id;
+        st.confirmDeleteId = null;
+        this.renderPresetsPanel({ force: true }).then(() => {
+          const inp = body.querySelector(`[data-preset-rename-input="${id}"]`);
+          inp?.focus();
+          inp?.select?.();
+        });
+      });
+    });
+
+    body.querySelectorAll('[data-preset-rename-save]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.getAttribute('data-preset-rename-save');
+        const inp = body.querySelector(`[data-preset-rename-input="${id}"]`);
+        const val = String(inp?.value || '').trim();
+        if (!val) return;
+        await this.app.renameUserPreset(id, val);
+        st.renamingId = null;
+        this.renderPresetsPanel({ force: true });
+      });
+    });
+
+    body.querySelectorAll('[data-preset-rename-input]').forEach((inp) => {
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const id = inp.getAttribute('data-preset-rename-input');
+          body.querySelector(`[data-preset-rename-save="${id}"]`)?.click();
+        } else if (e.key === 'Escape') {
+          st.renamingId = null;
+          this.renderPresetsPanel({ force: true });
+        }
+      });
+    });
+
+    body.querySelectorAll('[data-preset-rename-cancel]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        st.renamingId = null;
+        this.renderPresetsPanel({ force: true });
+      });
+    });
+
+    body.querySelectorAll('[data-preset-delete]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.getAttribute('data-preset-delete');
+        if (st.confirmDeleteId !== id) {
+          st.confirmDeleteId = id;
+          st.renamingId = null;
+          this.renderPresetsPanel({ force: true });
+          return;
+        }
+        st.confirmDeleteId = null;
+        await this.app.deleteUserPreset(id);
+        this.renderPresetsPanel({ force: true });
+      });
     });
   }
 

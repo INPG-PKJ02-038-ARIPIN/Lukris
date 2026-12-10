@@ -1,6 +1,7 @@
 import { AudioEngine } from './engine/audioEngine.js';
 import { OpenverseAudioController } from './engine/openverseAudio.js';
 import { StickerLibraryController } from './engine/stickerLibrary.js';
+import { PixabayLibraryController } from './engine/pixabayLibrary.js';
 import {
   FONT_PRESETS,
   PIP_LAYOUT_PRESETS,
@@ -35,10 +36,12 @@ import {
   computeCoverFrameState,
   computeCoverSliderThumbDragValue,
   computePreviewCenterSnap,
+  deepClone,
   formatBytes,
   formatTimecode,
   normalizeHexColor,
-  normalizePreviewQuality
+  normalizePreviewQuality,
+  uid
 } from './utils/math.js';
 import { readFileAsObjectUrlChunked, readFileAsTextChunked } from './utils/chunkedFileReader.js';
 import { Mat4 } from './utils/mat4.js';
@@ -86,6 +89,11 @@ function pushMfRuntimeLog(category = 'lifecycle', level = 'info', message = '', 
   });
   if (_mfJsRuntimeLogs.length > MF_RUNTIME_LOGS_MAX) {
     _mfJsRuntimeLogs.splice(0, _mfJsRuntimeLogs.length - MF_RUNTIME_LOGS_MAX);
+  }
+  if (typeof window !== 'undefined' && (level === 'warn' || level === 'error')) {
+    try {
+      window.__mfApp?.scheduleHealthIndicatorRefresh?.();
+    } catch {}
   }
 }
 
@@ -139,6 +147,24 @@ class MotionFlowApp {
     this.lastTickMs = 0;
     this.autosaveTimer = null;
     this._saveSeq = 0;
+    this._saveStateMode = 'saved';
+    this._autosaveFailed = false;
+    this._autosaveErrorMsg = '';
+    this._healthMonitorTimer = null;
+    this._healthColorCycleTimer = null;
+    this._healthRefreshTimer = null;
+    this._healthWarningCycleIdx = 0;
+    this._healthWarningSig = '';
+    this._activeHealthWarnings = [];
+    this._lastMemoryTrimAtMs = 0;
+    this._lastMemoryTrimLevel = 0;
+    this._lastHealthTelemetryAtMs = 0;
+    this._lastGlErrorBaseline = 0;
+    this._lastGlErrorSeenAtMs = 0;
+    this._lastAudioDropoutBaseline = 0;
+    this._lastAudioDropoutAtMs = 0;
+    this._lastSavedAtMs = null;
+    if (typeof window !== 'undefined') window.__mfApp = this;
     this.copiedClipStyle = null;
     this.ttsStatusText = '';
     this._drawMode = 'doodle';
@@ -262,6 +288,7 @@ class MotionFlowApp {
     this._copyStyleModalContext = null;
     this.openverseAudio = new OpenverseAudioController(this);
     this.stickerLibrary = new StickerLibraryController(this);
+    this.pixabayLibrary = new PixabayLibraryController(this);
     this.panels = new PanelsUI(this);
     this.installThumbOnlyRangeSliders();
     this.timelineView = new TimelineView({
@@ -524,6 +551,7 @@ class MotionFlowApp {
       this._previewResizeObserver.observe(this.renderer.canvas);
     }
     this.setSaveState(true);
+    this.startHealthMonitor();
     this.updateAllUI();
     this._enqueueProjectVideoProxies();
     const hasHeavyPreload = (this.project?.layers || []).some(
@@ -1676,18 +1704,27 @@ class MotionFlowApp {
     }
   }
 
-  setSaveState(isSaved) {
-    const badge = document.getElementById('badgeSaveState');
-    if (!badge) return;
-    badge.classList.toggle('is-saved', Boolean(isSaved));
-    badge.classList.toggle('is-unsaved', !isSaved);
-    badge.title = isSaved ? 'Saved' : 'Not saved';
-    badge.setAttribute('aria-label', isSaved ? 'Saved' : 'Not saved');
+  setSaveState(isSaved, opts = {}) {
+    if (opts?.mode === 'saving') {
+      this._saveStateMode = 'saving';
+    } else if (opts?.mode === 'error') {
+      this._saveStateMode = 'error';
+      this._autosaveFailed = true;
+      this._autosaveErrorMsg = String(opts?.errorMsg || 'Autosave gagal');
+    } else if (isSaved) {
+      this._saveStateMode = 'saved';
+      this._autosaveFailed = false;
+      this._autosaveErrorMsg = '';
+      this._lastSavedAtMs = Date.now();
+    } else {
+      this._saveStateMode = 'saving';
+    }
+    this.updateHealthIndicator({ probeNative: false });
   }
 
   scheduleAutosave() {
     this._saveSeq += 1;
-    this.setSaveState(false);
+    this.setSaveState(false, { mode: 'saving' });
     clearTimeout(this.autosaveTimer);
     this.autosaveTimer = setTimeout(() => {
       this._flushCoalescedAutosave();
@@ -1711,11 +1748,454 @@ class MotionFlowApp {
           }
         } catch (err) {
           console.error('Autosave failed:', err);
-          this.setSaveState(false);
+          this.setSaveState(false, {
+            mode: 'error',
+            errorMsg: err?.message || 'Gagal menyimpan otomatis'
+          });
         }
       } while (this._savePending);
     } finally {
       this._saveInFlight = false;
+    }
+  }
+
+  startHealthMonitor() {
+    this.stopHealthMonitor();
+    this.updateHealthIndicator({ probeNative: false });
+    this._healthMonitorTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const shouldProbe = !this.isPlaying;
+      this.updateHealthIndicator({ probeNative: shouldProbe });
+    }, 3500);
+  }
+
+  stopHealthMonitor() {
+    if (this._healthMonitorTimer) {
+      clearInterval(this._healthMonitorTimer);
+      this._healthMonitorTimer = null;
+    }
+    if (this._healthColorCycleTimer) {
+      clearInterval(this._healthColorCycleTimer);
+      this._healthColorCycleTimer = null;
+    }
+    if (this._healthRefreshTimer) {
+      clearTimeout(this._healthRefreshTimer);
+      this._healthRefreshTimer = null;
+    }
+    this.hideHealthStatusTooltip?.();
+  }
+
+  scheduleHealthIndicatorRefresh() {
+    if (this._healthRefreshTimer) return;
+    this._healthRefreshTimer = setTimeout(() => {
+      this._healthRefreshTimer = null;
+      this.updateHealthIndicator({ probeNative: false });
+    }, 80);
+  }
+
+  collectActiveHealthWarnings(snapshot = null) {
+    const now = Date.now();
+    const warnings = [];
+    const m = snapshot || this._lastTelemetrySnapshot || null;
+
+    if (this._autosaveFailed || this._saveStateMode === 'error') {
+      warnings.push({
+        id: 'autosave_error',
+        colorKey: 'red',
+        label: this._autosaveErrorMsg || 'Autosave gagal menyimpan perubahan'
+      });
+    }
+
+    const recentErrorLogs = _mfJsRuntimeLogs.filter(
+      (entry) => entry && entry.level === 'error' && (now - Number(entry.ts || 0)) <= 25000
+    );
+    const glErrors = Number(m?.glDrawErrorCount ?? 0);
+    if (glErrors > this._lastGlErrorBaseline) {
+      this._lastGlErrorBaseline = glErrors;
+      this._lastGlErrorSeenAtMs = now;
+    }
+    const recentGlError = (m && m.lastRenderPassOk === false) ||
+      (this._lastGlErrorSeenAtMs > 0 && (now - this._lastGlErrorSeenAtMs) <= 25000);
+    if ((recentErrorLogs.length > 0 || recentGlError) && !warnings.some((w) => w.colorKey === 'red')) {
+      warnings.push({
+        id: 'system_error',
+        colorKey: 'red',
+        label: recentGlError
+          ? `Error render GPU${m?.lastGlError ? `: ${m.lastGlError}` : ''}`
+          : `Error runtime (${recentErrorLogs[recentErrorLogs.length - 1]?.message || 'lihat log'})`
+      });
+    }
+
+    const missingMedia = (this.mediaItems || []).filter((item) => item && item.mediaMissing);
+    if (missingMedia.length > 0) {
+      warnings.push({
+        id: 'media_missing',
+        colorKey: 'amber',
+        label: `Media hilang (${missingMedia.length} file tidak ditemukan)`
+      });
+    }
+
+    if (m) {
+      const thermalHot = m.isThrottling === true ||
+        (Number.isFinite(Number(m.thermalCode)) && Number(m.thermalCode) >= 2) ||
+        (m.batteryTempC !== null && m.batteryTempC >= 41) ||
+        (m.maxSensorTempC !== null && m.maxSensorTempC >= 52);
+      if (thermalHot) {
+        const tempVal = m.batteryTempC !== null ? m.batteryTempC : m.maxSensorTempC;
+        const tempSuffix = tempVal !== null ? ` (${Number(tempVal).toFixed(1)}°C)` : '';
+        warnings.push({
+          id: 'thermal_warn',
+          colorKey: 'orange',
+          label: `Suhu perangkat tinggi / throttling${tempSuffix}`
+        });
+      }
+    }
+
+    const recentTrim = this._lastMemoryTrimAtMs > 0 && (now - this._lastMemoryTrimAtMs) <= 25000;
+    const highMemPressure = m?.memoryPressure === 'High' || m?.memoryPressure === 'Critical';
+    const highRamPct = m?.ramPct !== null && m?.ramPct !== undefined && Number(m.ramPct) >= 85;
+    if (highMemPressure || highRamPct || recentTrim) {
+      const ramInfo = m?.ramPct !== null && m?.ramPct !== undefined ? ` (${Math.round(Number(m.ramPct))}%)` : '';
+      warnings.push({
+        id: 'memory_warn',
+        colorKey: 'magenta',
+        label: `Tekanan RAM/memori tinggi${ramInfo}`
+      });
+    }
+
+    const audioDropouts = Number(m?.audio?.dropoutCount ?? 0);
+    if (audioDropouts > this._lastAudioDropoutBaseline) {
+      this._lastAudioDropoutBaseline = audioDropouts;
+      this._lastAudioDropoutAtMs = now;
+    }
+    const recentAudioDropout = Boolean(m?.audio?.lastError) ||
+      (this._lastAudioDropoutAtMs > 0 && (now - this._lastAudioDropoutAtMs) <= 20000);
+    const perfOverload = Boolean(
+      (this.isPlaying && m && Number(m.frameBudgetPct) > 92) ||
+      (m?.cpuAppPct !== null && m?.cpuAppPct !== undefined && Number(m.cpuAppPct) >= 82)
+    );
+    const recentWarnLogs = _mfJsRuntimeLogs.filter(
+      (entry) => entry && entry.level === 'warn' && entry.source !== 'Media' && (now - Number(entry.ts || 0)) <= 20000
+    );
+    if (recentAudioDropout || perfOverload || recentWarnLogs.length > 0) {
+      const label = recentAudioDropout
+        ? 'Gangguan / dropout audio'
+        : perfOverload
+          ? 'Beban CPU/GPU tinggi'
+          : `Peringatan runtime (${recentWarnLogs[recentWarnLogs.length - 1]?.message || 'peringatan'})`;
+      warnings.push({
+        id: 'perf_audio_warn',
+        colorKey: 'cyan',
+        label
+      });
+    }
+
+    return warnings;
+  }
+
+  updateHealthIndicator({ probeNative = false } = {}) {
+    const now = Date.now();
+    if (probeNative && (now - this._lastHealthTelemetryAtMs) >= 1800) {
+      try {
+        this._lastTelemetrySnapshot = this.collectRealtimeSystemTelemetry();
+        this._lastHealthTelemetryAtMs = now;
+      } catch {}
+    }
+
+    const warnings = this.collectActiveHealthWarnings(this._lastTelemetrySnapshot);
+    this._activeHealthWarnings = warnings;
+    const sig = warnings.map((w) => `${w.id}:${w.colorKey}`).join('|');
+
+    if (warnings.length > 1) {
+      if (sig !== this._healthWarningSig) {
+        this._healthWarningSig = sig;
+        this._healthWarningCycleIdx = 0;
+      }
+      if (!this._healthColorCycleTimer) {
+        this._healthColorCycleTimer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return;
+          if (!this._activeHealthWarnings || this._activeHealthWarnings.length <= 1) {
+            clearInterval(this._healthColorCycleTimer);
+            this._healthColorCycleTimer = null;
+            return;
+          }
+          this._healthWarningCycleIdx = (this._healthWarningCycleIdx + 1) % this._activeHealthWarnings.length;
+          this._applyHealthBadgeVisual(this._activeHealthWarnings, this._healthWarningCycleIdx);
+        }, 850);
+      }
+    } else {
+      this._healthWarningSig = sig;
+      this._healthWarningCycleIdx = 0;
+      if (this._healthColorCycleTimer) {
+        clearInterval(this._healthColorCycleTimer);
+        this._healthColorCycleTimer = null;
+      }
+    }
+
+    this._applyHealthBadgeVisual(warnings, this._healthWarningCycleIdx);
+  }
+
+  _applyHealthBadgeVisual(warnings = [], cycleIdx = 0) {
+    const badge = document.getElementById('badgeSaveState');
+    if (!badge) return;
+
+    const allStateClasses = [
+      'is-saved',
+      'is-saving',
+      'is-unsaved',
+      'is-warn-red',
+      'is-warn-amber',
+      'is-warn-orange',
+      'is-warn-magenta',
+      'is-warn-cyan'
+    ];
+    badge.classList.remove(...allStateClasses);
+
+    if (!warnings || warnings.length === 0) {
+      const isSaving = this._saveStateMode === 'saving';
+      badge.classList.add(isSaving ? 'is-saving' : 'is-saved');
+      const statusText = isSaving
+        ? 'Semua aman · Autosave sedang menyimpan...'
+        : 'Semua aman · Autosave berjalan';
+      badge.title = statusText;
+      badge.setAttribute('aria-label', statusText);
+      return;
+    }
+
+    const active = warnings[cycleIdx % warnings.length] || warnings[0];
+    badge.classList.add(`is-warn-${active.colorKey}`);
+    const summary = warnings.map((w) => w.label).join(' · ');
+    const fullText = warnings.length > 1
+      ? `${warnings.length} peringatan: ${summary}`
+      : `Peringatan: ${summary}`;
+    badge.title = fullText;
+    badge.setAttribute('aria-label', fullText);
+
+    const tooltipEl = typeof document !== 'undefined' ? document.getElementById('mfHealthStatusTooltip') : null;
+    if (tooltipEl && !tooltipEl.classList.contains('d-none')) {
+      this._renderHealthStatusTooltip(warnings, cycleIdx);
+    }
+  }
+
+  _getHealthColorHex(colorKey = 'green') {
+    switch (colorKey) {
+      case 'red': return '#ef4444';
+      case 'amber': return '#facc15';
+      case 'orange': return '#fb923c';
+      case 'magenta': return '#d946ef';
+      case 'cyan': return '#38bdf8';
+      case 'saving': return '#4ade80';
+      default: return '#22c55e';
+    }
+  }
+
+  _getHealthCategoryTitle(warnId = '') {
+    switch (warnId) {
+      case 'autosave_error': return 'Autosave Gagal';
+      case 'system_error': return 'Error Sistem / GPU';
+      case 'media_missing': return 'Media Hilang';
+      case 'thermal_warn': return 'Suhu Tinggi';
+      case 'memory_warn': return 'Memori / RAM';
+      case 'perf_audio_warn': return 'Performa / Audio';
+      default: return 'Peringatan';
+    }
+  }
+
+  _formatClockTime(ms) {
+    if (!ms || !Number.isFinite(Number(ms))) return '';
+    const d = new Date(Number(ms));
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  _ensureHealthStatusTooltipEl() {
+    if (typeof document === 'undefined') return null;
+    let el = document.getElementById('mfHealthStatusTooltip');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'mfHealthStatusTooltip';
+      el.className = 'mf-health-tooltip d-none';
+      el.setAttribute('role', 'dialog');
+      el.setAttribute('aria-label', 'Status Sistem dan Autosave');
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  _positionHealthStatusTooltip(tooltipEl, badgeEl) {
+    if (!tooltipEl || !badgeEl) return;
+    const rect = badgeEl.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 360;
+    const popW = Math.min(304, Math.max(220, vw - 16));
+    tooltipEl.style.width = `${Math.round(popW)}px`;
+
+    let left = rect.left + (rect.width / 2) - 42;
+    if (left < 8) left = 8;
+    if (left + popW > vw - 8) left = Math.max(8, vw - popW - 8);
+    const top = Math.max(8, rect.bottom + 8);
+    const arrowLeft = Math.max(16, Math.min(popW - 16, (rect.left + rect.width / 2) - left));
+
+    tooltipEl.style.left = `${Math.round(left)}px`;
+    tooltipEl.style.top = `${Math.round(top)}px`;
+    tooltipEl.style.setProperty('--ht-arrow-left', `${Math.round(arrowLeft)}px`);
+  }
+
+  _renderHealthStatusTooltip(warnings = [], cycleIdx = 0) {
+    const tooltipEl = this._ensureHealthStatusTooltipEl();
+    const badgeEl = document.getElementById('badgeSaveState');
+    if (!tooltipEl || !badgeEl) return;
+
+    const hasWarnings = Array.isArray(warnings) && warnings.length > 0;
+    const isSaving = this._saveStateMode === 'saving';
+    const activeWarn = hasWarnings ? (warnings[cycleIdx % warnings.length] || warnings[0]) : null;
+    const accentColor = hasWarnings
+      ? this._getHealthColorHex(activeWarn.colorKey)
+      : this._getHealthColorHex(isSaving ? 'saving' : 'green');
+
+    tooltipEl.style.setProperty('--ht-accent', accentColor);
+    tooltipEl.textContent = '';
+
+    const hdr = document.createElement('div');
+    hdr.className = 'mf-health-tooltip-hdr';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'mf-health-tooltip-title-wrap';
+
+    const led = document.createElement('span');
+    led.className = 'mf-health-tooltip-led';
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'mf-health-tooltip-title';
+    if (hasWarnings) {
+      titleEl.textContent = warnings.some((w) => w.colorKey === 'red')
+        ? 'Error Terdeteksi'
+        : 'Peringatan Sistem';
+    } else {
+      titleEl.textContent = isSaving ? 'Menyimpan Proyek...' : 'Semua Baik & Aman';
+    }
+
+    titleWrap.appendChild(led);
+    titleWrap.appendChild(titleEl);
+
+    const badgePill = document.createElement('span');
+    badgePill.className = 'mf-health-tooltip-badge';
+    badgePill.textContent = hasWarnings
+      ? `${warnings.length} Warning`
+      : (isSaving ? 'AUTOSAVE...' : 'AUTOSAVE OK');
+
+    hdr.appendChild(titleWrap);
+    hdr.appendChild(badgePill);
+    tooltipEl.appendChild(hdr);
+
+    const listEl = document.createElement('div');
+    listEl.className = 'mf-health-tooltip-list';
+
+    const appendRow = (dotColor, labelText, valueText) => {
+      const row = document.createElement('div');
+      row.className = 'mf-health-tooltip-row';
+
+      const dot = document.createElement('span');
+      dot.className = 'mf-health-tooltip-row-dot';
+      dot.style.backgroundColor = dotColor;
+      dot.style.boxShadow = `0 0 6px ${dotColor}`;
+
+      const textWrap = document.createElement('div');
+      const strong = document.createElement('span');
+      strong.className = 'mf-health-tooltip-row-label';
+      strong.textContent = `${labelText}: `;
+      const spanVal = document.createElement('span');
+      spanVal.textContent = valueText;
+
+      textWrap.appendChild(strong);
+      textWrap.appendChild(spanVal);
+      row.appendChild(dot);
+      row.appendChild(textWrap);
+      listEl.appendChild(row);
+    };
+
+    const savedTime = this._formatClockTime(this._lastSavedAtMs);
+    const saveLine = this._autosaveFailed
+      ? (this._autosaveErrorMsg || 'Gagal menyimpan perubahan')
+      : isSaving
+        ? 'Sedang menyimpan perubahan...'
+        : (savedTime ? `Aktif & tersimpan (${savedTime})` : 'Aktif & tersimpan');
+
+    if (hasWarnings) {
+      for (const w of warnings) {
+        appendRow(
+          this._getHealthColorHex(w.colorKey),
+          this._getHealthCategoryTitle(w.id),
+          w.label
+        );
+      }
+      if (!this._autosaveFailed) {
+        appendRow('#22c55e', 'Autosave', saveLine);
+      }
+    } else {
+      appendRow('#22c55e', 'Autosave', saveLine);
+      const totalMedia = (this.mediaItems || []).length;
+      appendRow(
+        '#22c55e',
+        'Media',
+        totalMedia > 0 ? `Semua terhubung (${totalMedia} file)` : 'Tidak ada media hilang'
+      );
+
+      const m = this._lastTelemetrySnapshot;
+      const perfParts = [];
+      if (m?.ramPct !== null && m?.ramPct !== undefined) perfParts.push(`RAM ${Math.round(Number(m.ramPct))}%`);
+      const tempVal = m?.batteryTempC !== null && m?.batteryTempC !== undefined
+        ? m.batteryTempC
+        : m?.maxSensorTempC;
+      if (tempVal !== null && tempVal !== undefined) perfParts.push(`Suhu ${Number(tempVal).toFixed(1)}°C`);
+      appendRow(
+        '#22c55e',
+        'Sistem',
+        perfParts.length > 0 ? `Normal (${perfParts.join(' · ')})` : 'Performa, RAM & render stabil'
+      );
+    }
+
+    tooltipEl.appendChild(listEl);
+
+    const foot = document.createElement('div');
+    foot.className = 'mf-health-tooltip-foot';
+    const footLeft = document.createElement('span');
+    footLeft.textContent = `Cek terakhir ${this._formatClockTime(Date.now())}`;
+    const footRight = document.createElement('span');
+    footRight.textContent = 'Ketuk luar untuk tutup';
+    foot.appendChild(footLeft);
+    foot.appendChild(footRight);
+    tooltipEl.appendChild(foot);
+
+    this._positionHealthStatusTooltip(tooltipEl, badgeEl);
+  }
+
+  showHealthStatusTooltip() {
+    const badgeEl = document.getElementById('badgeSaveState');
+    const tooltipEl = this._ensureHealthStatusTooltipEl();
+    if (!badgeEl || !tooltipEl) return;
+    this.updateHealthIndicator({ probeNative: true });
+    tooltipEl.classList.remove('d-none');
+    badgeEl.classList.add('is-tooltip-open');
+    badgeEl.setAttribute('aria-expanded', 'true');
+    this._renderHealthStatusTooltip(this._activeHealthWarnings || [], this._healthWarningCycleIdx || 0);
+  }
+
+  hideHealthStatusTooltip() {
+    const badgeEl = document.getElementById('badgeSaveState');
+    const tooltipEl = typeof document !== 'undefined' ? document.getElementById('mfHealthStatusTooltip') : null;
+    if (tooltipEl) tooltipEl.classList.add('d-none');
+    if (badgeEl) {
+      badgeEl.classList.remove('is-tooltip-open');
+      badgeEl.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  toggleHealthStatusTooltip() {
+    const tooltipEl = typeof document !== 'undefined' ? document.getElementById('mfHealthStatusTooltip') : null;
+    if (tooltipEl && !tooltipEl.classList.contains('d-none')) {
+      this.hideHealthStatusTooltip();
+    } else {
+      this.showHealthStatusTooltip();
     }
   }
 
@@ -2929,6 +3409,32 @@ class MotionFlowApp {
     this.renderer?.invalidateNativeStaticScene?.();
     this.renderer?.invalidateNativeBakedChunk?.();
     this._lastNativeSceneJsonSent = '';
+    if (opts.settleToRestFrame && prev.spec?.kind === 'layerAnimation' && this.project) {
+      const targetLayer = (this.project.layers || []).find((l) => l.id === prev.spec.layerId);
+      if (targetLayer) {
+        const cat = prev.spec.category;
+        const sf = Math.round(targetLayer.startFrame || 0);
+        const ef = Math.round(targetLayer.endFrame || sf);
+        const cf = Math.round(this.currentFrame || 0);
+        if (cat === 'in') {
+          const inDur = Math.max(0, Math.round(Number(targetLayer.presetInDurFrames) || Number(prev.spec.durationFrames) || 0));
+          const restFrame = Math.min(ef, sf + inDur);
+          if (cf >= sf && cf < restFrame) {
+            this.currentFrame = restFrame;
+            this.timeline?.render?.();
+            this.updateTransportLabels?.();
+          }
+        } else if (cat === 'out') {
+          const outDur = Math.max(0, Math.round(Number(targetLayer.presetOutDurFrames) || Number(prev.spec.durationFrames) || 0));
+          const restFrame = Math.max(sf, ef - outDur);
+          if (cf > restFrame && cf <= ef) {
+            this.currentFrame = restFrame;
+            this.timeline?.render?.();
+            this.updateTransportLabels?.();
+          }
+        }
+      }
+    }
     if (!opts.skipRender && !this.isPlaying) {
       if (!this._nativeFullOffload) {
         this.renderer.seekVideosForFrame(this.project, this.currentFrame, this.mediaMap, false).catch(() => {});
@@ -2968,6 +3474,9 @@ class MotionFlowApp {
       const orig = previewProject.layers[idx];
       if (!orig || orig.type === 'audio' || orig.type === 'group') return false;
 
+      if (orig.type === 'text' && orig.textProps?.fontFamily) {
+        this.ensureCanvasFontLoaded?.(orig.textProps.fontFamily, orig.textProps.fontWeight, orig.textProps.italic, false);
+      }
       const cloned = cloneLayer(orig);
       if (spec.textAnimUnit) {
         cloned.textAnimUnit = spec.textAnimUnit;
@@ -3016,6 +3525,9 @@ class MotionFlowApp {
       const orig = previewProject.layers[idx];
       if (!orig || orig.type === 'audio' || orig.type === 'group') return false;
 
+      if (orig.type === 'text' && orig.textProps?.fontFamily) {
+        this.ensureCanvasFontLoaded?.(orig.textProps.fontFamily, orig.textProps.fontWeight, orig.textProps.italic, false);
+      }
       const cloned = cloneLayer(orig);
       previewProject.layers[idx] = cloned;
       const cat = spec.category || 'in';
@@ -3125,7 +3637,7 @@ class MotionFlowApp {
         }
         const elapsed = now - startMs;
         if (playOnceOnly && elapsed >= cycleMs) {
-          this.stopTemplateLivePreview();
+          this.stopTemplateLivePreview({ settleToRestFrame: spec.kind === 'layerAnimation' });
           return;
         }
         const elapsedInCycle = playOnceOnly ? elapsed : (elapsed % Math.max(200, cycleMs));
@@ -3754,10 +4266,41 @@ class MotionFlowApp {
     }
 
     const applyFn = () => {
+      const mulProps = new Set(['scaleX', 'scaleY', 'scaleZ', 'opacity']);
       for (const [prop, numVal] of entries) {
-        const hasTrack = (layer.keyframes?.[prop]?.length || 0) > 0;
-        if (hasTrack) {
+        const track = layer.keyframes?.[prop];
+        const hasTrack = Array.isArray(track) && track.length > 0;
+        const hasManualKf = hasTrack && track.some((k) => !k?.presetTag);
+        if (hasManualKf) {
           KeyframeEngine.setKeyframe(layer, prop, curFrame, numVal);
+        } else if (hasTrack) {
+          if (!layer.transform) layer.transform = {};
+          const prevBase = Number(layer.transform[prop] ?? KeyframeEngine.getDefaultPropValue(layer, prop));
+          const isUnitTextLayer = layer.type === 'text' && Boolean(layer.textAnimUnit) && layer.textAnimUnit !== 'sentence';
+          const curEval = isUnitTextLayer
+            ? prevBase
+            : Number(KeyframeEngine.getValueAtFrame(layer, prop, curFrame, prevBase));
+          if (mulProps.has(prop)) {
+            if (Math.abs(curEval) > 0.001) {
+              const ratio = numVal / curEval;
+              const nextBase = prop === 'opacity'
+                ? Math.max(0, Math.min(1, prevBase * ratio))
+                : prevBase * ratio;
+              layer.transform[prop] = nextBase;
+              for (let ki = 0; ki < track.length; ki++) {
+                const kv = Number(track[ki].value) * ratio;
+                track[ki].value = prop === 'opacity' ? Math.max(0, Math.min(1, kv)) : kv;
+              }
+            } else {
+              layer.transform[prop] = prop === 'opacity' ? Math.max(0, Math.min(1, numVal)) : numVal;
+            }
+          } else {
+            const delta = numVal - curEval;
+            layer.transform[prop] = prevBase + delta;
+            for (let ki = 0; ki < track.length; ki++) {
+              track[ki].value = Number(track[ki].value) + delta;
+            }
+          }
         } else if (in3D && autoRec) {
           const anchorFrame = Math.max(0, Math.round(layer.startFrame || 0));
           const baseVal = Number(layer.transform?.[prop] ?? KeyframeEngine.getDefaultPropValue(layer, prop));
@@ -3776,6 +4319,9 @@ class MotionFlowApp {
       this.mutateProject(applyFn);
     } else {
       applyFn();
+      this.renderer?.invalidateNativeStaticScene?.();
+      this.renderer?.invalidateNativeBakedChunk?.();
+      this._lastNativeSceneJsonSent = '';
       if (in3D && autoRec) this._scheduleLiveAutoRecTimelineRefresh();
       this.renderPreview();
     }
@@ -3814,8 +4360,12 @@ class MotionFlowApp {
       if (!layer.transform) layer.transform = {};
       if (!layer.textProps) layer.textProps = {};
       layer.textProps._rev = (Number(layer.textProps._rev) || 0) + 1;
-      this.renderer?.rasterCache?.delete(layer.id);
-      this.renderer?._charMeasureCache?.delete(layer.id);
+      if (this.renderer?.invalidateTextLayerCaches) {
+        this.renderer.invalidateTextLayerCaches(layer.id);
+      } else {
+        this.renderer?.rasterCache?.delete(layer.id);
+        this.renderer?._charMeasureCache?.delete(layer.id);
+      }
       if (isBool) {
         layer.textProps[prop] = nextVal;
         if (prop === 'outlineEnabled') {
@@ -5730,6 +6280,7 @@ class MotionFlowApp {
       sheetEaseCurve: 'Ease Curva',
       sheetTextKeyframe: 'Edit Text',
       sheetTextTemplates: 'Templates',
+      sheetPresets: 'Preset Saya',
       sheetBubble: 'Bubble',
       sheetTtsCaps: 'TTS/Caps',
       sheetClipTools: 'Speed',
@@ -5746,6 +6297,7 @@ class MotionFlowApp {
       sheetRatio: 'Canvas',
       sheetStickers: 'Stickers',
       sheetAudioTools: 'Audio',
+      sheetStockMedia: 'Stok Media',
       sheetTemplates: 'Templates',
       sheetTransitions: 'Transitions'
     };
@@ -5764,6 +6316,9 @@ class MotionFlowApp {
       }
     }
     if (resolvedSheetId === 'sheetAudioTools' && subTab) this.panels.activeAudioHubTab = subTab;
+    if (resolvedSheetId === 'sheetStockMedia' && (subTab === 'image' || subTab === 'video' || subTab === 'downloaded')) {
+      this.panels.activeStockMediaTab = subTab;
+    }
     if (resolvedSheetId === 'sheetKeyframes') {
       this.panels.activeKeyframesTitle = effectiveTitle || 'Animation';
     }
@@ -5820,6 +6375,7 @@ class MotionFlowApp {
     });
 
     if (resolvedSheetId === 'sheetTextTemplates') this.panels.renderTextTemplatesPanel({ force: true });
+    else if (resolvedSheetId === 'sheetPresets') this.panels.renderPresetsPanel({ force: true });
     else if (resolvedSheetId === 'sheetBubble') this.panels.renderBubblePanel({ force: true });
     else if (resolvedSheetId === 'sheetTtsCaps') this.panels.renderTtsCapsPanel({ force: true });
     else if (resolvedSheetId === 'sheetClipTools') this.panels.renderClipToolsPanel({ force: true });
@@ -5846,6 +6402,11 @@ class MotionFlowApp {
       this.openverseAudio?.refreshDownloadedList?.();
       this.panels.renderAudioToolsPanel();
       this.panels.ensureInitialOpenverseAudioLoaded();
+    }
+    else if (resolvedSheetId === 'sheetStockMedia') {
+      this.pixabayLibrary?.refreshDownloadedList?.();
+      this.panels.renderStockMediaPanel();
+      this.panels.ensureInitialStockMediaLoaded();
     }
     else if (resolvedSheetId === 'sheetTemplates') this.panels.renderTemplatesPanel();
     else if (resolvedSheetId === 'sheetTransitions') this.panels.renderTransitionsPanel();
@@ -6259,6 +6820,44 @@ class MotionFlowApp {
     this.hideOpenSheets();
     const label = mediaItem.displayTitle || mediaItem.title || mediaItem.name || (category === 'effect' ? 'Effect' : 'Musik');
     this.showToast(`Menambahkan "${label}" ke timeline`);
+  }
+
+  async registerPixabayDownloadedMedia(rawMediaItem) {
+    if (!rawMediaItem || !rawMediaItem.id || !rawMediaItem.url) return null;
+    const mediaType = rawMediaItem.type === 'video' ? 'video' : 'image';
+    let mediaItem = (this.mediaItems || []).find((m) => m && m.id === rawMediaItem.id);
+    if (!mediaItem) {
+      mediaItem = {
+        ...rawMediaItem,
+        type: mediaType,
+        addedAt: rawMediaItem.addedAt || Date.now()
+      };
+      try {
+        await ProjectStorage.saveMediaItem(mediaItem);
+      } catch {}
+      this.mediaItems.unshift(mediaItem);
+      this.rebuildMediaMap();
+      this._syncProjectMediaRefsFromItems();
+    } else {
+      Object.assign(mediaItem, rawMediaItem, { type: mediaType });
+      try {
+        await ProjectStorage.saveMediaItem(mediaItem);
+      } catch {}
+      this._syncProjectMediaRefsFromItems();
+    }
+    if (mediaType === 'image') {
+      try {
+        this.renderer?.getImageElement?.(mediaItem);
+      } catch {}
+    }
+    return mediaItem;
+  }
+
+  async insertPixabayMediaItem(rawMediaItem) {
+    const mediaItem = await this.registerPixabayDownloadedMedia(rawMediaItem);
+    if (!mediaItem) return false;
+    await this.addMediaToTimeline(mediaItem);
+    return true;
   }
 
   startVoiceoverTimer() {
@@ -7098,6 +7697,7 @@ class MotionFlowApp {
       // CapCut ROOT TOOLBAR (when no clip is selected) — Edit Clips removed cleanly
       const rootItems = [
         ['bi-collection-play', 'Media', () => { this.mediaPickerContext = null; this.openSheet('sheetMedia'); }],
+        ['bi-images text-info', 'Stok Media', () => this.openSheet('sheetStockMedia')],
         ['bi-music-note-beamed text-warning', 'Audio', () => this.openSheet('sheetAudioTools', null, 'music')],
         ['bi-fonts text-primary', 'Text', () => {
           this.mutateProject(() => {
@@ -7108,6 +7708,7 @@ class MotionFlowApp {
           this.openSheet('sheetTextKeyframe');
         }],
         ['bi-emoji-smile text-warning', 'Stickers', () => this.openSheet('sheetStickers', null, 'stickers')],
+        ['bi-bookmark-star-fill text-warning', 'Preset', () => this.openSheet('sheetPresets')],
         ['bi-badge-cc text-info', 'Captions', () => bootstrap.Modal.getOrCreateInstance(document.getElementById('modalCaptions')).show()],
         ...(canTransitions ? [['bi-intersect text-info', 'Transitions', () => this.openTransitionsSheet()]] : []),
         ['bi-brush text-info', 'Draw', () => this.openDrawModal()],
@@ -7190,6 +7791,7 @@ class MotionFlowApp {
     ];
     const clipTransition = ['bi-intersect text-info', 'Transisi', () => this.openTransitionsSheet({ layerId: layer.id })];
     const commonDup = ['bi-copy', 'Duplicate', () => this.duplicateSelectedLayer()];
+    const commonSavePreset = ['bi-bookmark-plus-fill text-warning', 'Preset', () => this.openSheet('sheetPresets')];
     const commonDel = ['bi-trash', 'Delete', () => this.deleteSelectedLayer(), 'mf-nav-danger'];
     const commonRippleDel = ['bi-backspace', 'Ripple Del', () => this.rippleDeleteSelectedLayer(), 'mf-nav-danger'];
     const commonCopyStyle = ['bi-eyedropper text-info', 'Copy FX', () => this.copySelectedStyle()];
@@ -7239,6 +7841,7 @@ class MotionFlowApp {
           this.mutateProject(() => { layer.reversed = !layer.reversed; });
           this.showToast(layer.reversed ? 'Clip Reversed' : 'Reverse Off');
         }],
+        commonSavePreset,
         commonDup,
         commonRippleDel,
         commonDel
@@ -7265,6 +7868,7 @@ class MotionFlowApp {
         commonCopyStyle,
         ...(commonPasteStyle ? [commonPasteStyle] : []),
         ['bi-arrow-left-right', 'Replace', () => this.replaceSelectedClip()],
+        commonSavePreset,
         commonDup,
         commonRippleDel,
         commonDel
@@ -7291,6 +7895,7 @@ class MotionFlowApp {
         ['bi-crosshair text-warning', 'Track 3D', () => this.openTrackerUI()],
         ['bi-sliders2', 'Adjust/FX', () => this.openSheet('sheetAdjust', null, 'adjust')],
         ['bi-circle-half', 'Mask/Crop', () => this.openSheet('sheetMask')],
+        commonSavePreset,
         commonDup,
         commonDel
       ];
@@ -7303,6 +7908,7 @@ class MotionFlowApp {
         ['bi-crosshair text-warning', 'Track 3D', () => this.openTrackerUI()],
         ['bi-sliders2', 'Adjust/FX', () => this.openSheet('sheetAdjust', null, 'adjust')],
         ['bi-circle-half', 'Mask/Crop', () => this.openSheet('sheetMask')],
+        commonSavePreset,
         commonDup,
         commonDel
       ];
@@ -7322,6 +7928,7 @@ class MotionFlowApp {
           this.showToast(layer.reversed ? 'Audio Reversed' : 'Reverse Off');
         }],
         ['bi-arrow-left-right', 'Replace', () => this.replaceSelectedClip()],
+        commonSavePreset,
         commonDup,
         commonRippleDel,
         commonDel
@@ -7336,12 +7943,14 @@ class MotionFlowApp {
         commonEaseCurve,
         commonCopyStyle,
         ...(commonPasteStyle ? [commonPasteStyle] : []),
+        commonSavePreset,
         commonDup,
         commonDel
       ];
     } else if (layer.type === 'environment') {
       ctxItems = [
         ['bi-sliders2 text-info', 'Atur Environment', () => this.openSheet('sheetEnvironment'), '', false, 'btnEnvConfigure'],
+        commonSavePreset,
         commonDel
       ];
     } else if (layer.type === 'light3d') {
@@ -7349,6 +7958,7 @@ class MotionFlowApp {
         ['bi-lightbulb-fill text-warning', 'Atur Lampu 3D', () => this.openSheet('sheetLight3D'), '', false, 'btnLight3DConfigure'],
         commonAnim,
         commonEaseCurve,
+        commonSavePreset,
         commonDup,
         commonDel
       ];
@@ -7358,6 +7968,7 @@ class MotionFlowApp {
         commonAnim,
         commonEaseCurve,
         ['bi-stars text-info', 'Effects', () => this.openSheet('sheetEffects')],
+        commonSavePreset,
         commonDup,
         commonDel
       ];
@@ -7369,6 +7980,7 @@ class MotionFlowApp {
         }],
         commonAnim,
         commonEaseCurve,
+        commonSavePreset,
         commonDup,
         commonDel
       ];
@@ -8427,25 +9039,39 @@ class MotionFlowApp {
     const descriptor = `${prefix}${w} 32px "${family}"`;
     const fallbackDesc = w !== '400' ? `${prefix}400 32px "${family}"` : null;
     const key = `${family}|${w}|${st}`;
+    const checkFn = typeof document.fonts.check === 'function' ? document.fonts.check.bind(document.fonts) : null;
     if (this._loadedFontKeys.has(key)) {
-      const stillLoaded = typeof document.fonts.check === 'function' ? document.fonts.check(descriptor) : true;
+      const stillLoaded = checkFn ? checkFn(descriptor) : true;
       if (stillLoaded) return;
       this._loadedFontKeys.delete(key);
     }
-    try {
+    if (checkFn && checkFn(descriptor)) {
+      this._loadedFontKeys.add(key);
+      return;
+    }
+    if (!this._fontLoadPromises) this._fontLoadPromises = new Map();
+    const isPriority = !deferRender;
+    let loadPromise = this._fontLoadPromises.get(key);
+    if (!loadPromise) {
+      if (isPriority) this._priorityFontLoading = (this._priorityFontLoading || 0) + 1;
       let timer = null;
-      await Promise.race([
+      loadPromise = Promise.race([
         (async () => {
-          const loads = [document.fonts.load(descriptor)];
-          if (fallbackDesc) loads.push(document.fonts.load(fallbackDesc));
-          await Promise.allSettled(loads);
-          if (document.fonts.ready) await document.fonts.ready;
+          await Promise.allSettled([document.fonts.load(descriptor)]);
+          if (fallbackDesc && (!checkFn || !checkFn(descriptor))) {
+            await Promise.allSettled([document.fonts.load(fallbackDesc)]);
+          }
         })(),
-        new Promise((resolve) => { timer = setTimeout(resolve, 2500); })
+        new Promise((resolve) => { timer = setTimeout(resolve, 1500); })
       ]).finally(() => {
         if (timer) clearTimeout(timer);
+        this._fontLoadPromises?.delete(key);
+        if (isPriority) this._priorityFontLoading = Math.max(0, (this._priorityFontLoading || 1) - 1);
       });
-      const checkFn = typeof document.fonts.check === 'function' ? document.fonts.check.bind(document.fonts) : null;
+      this._fontLoadPromises.set(key, loadPromise);
+    }
+    try {
+      await loadPromise;
       const isNowLoaded = !checkFn || checkFn(descriptor) || (fallbackDesc ? checkFn(fallbackDesc) : false);
       if (isNowLoaded) {
         this._loadedFontKeys.add(key);
@@ -9245,6 +9871,587 @@ class MotionFlowApp {
     return ProjectStorage.listProjects();
   }
 
+  async loadUserPresets({ force = false } = {}) {
+    if (!force && Array.isArray(this.userPresets)) {
+      return this.userPresets;
+    }
+    const list = await ProjectStorage.listUserPresets();
+    this.userPresets = Array.isArray(list) ? list : [];
+    const badge = document.getElementById('badgeUserPresetCount');
+    if (badge) badge.textContent = String(this.userPresets.length);
+    return this.userPresets;
+  }
+
+  getSelectedLayerIdsForPreset() {
+    const ids = new Set();
+    if (this.selectedLayerIds && typeof this.selectedLayerIds[Symbol.iterator] === 'function') {
+      for (const id of this.selectedLayerIds) if (id) ids.add(id);
+    }
+    if (this.timelineView?.checkedLayerIds && typeof this.timelineView.checkedLayerIds[Symbol.iterator] === 'function') {
+      for (const id of this.timelineView.checkedLayerIds) if (id) ids.add(id);
+    }
+    if (this.selectedLayerId) ids.add(this.selectedLayerId);
+    const valid = new Set((this.project?.layers || []).map((l) => l?.id).filter(Boolean));
+    return Array.from(ids).filter((id) => valid.has(id));
+  }
+
+  _collectContainerGroupLayerIds(rootGroupId) {
+    const allLayers = Array.isArray(this.project?.layers) ? this.project.layers : [];
+    const result = new Set();
+    const queue = [rootGroupId];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (!cur || result.has(cur)) continue;
+      const found = allLayers.find((l) => l?.id === cur);
+      if (!found) continue;
+      result.add(found.id);
+      for (const child of allLayers) {
+        if (child && child.parentId === found.id && !result.has(child.id)) {
+          queue.push(child.id);
+        }
+      }
+    }
+    return Array.from(result);
+  }
+
+  _findRootGroupIdForLayer(layer) {
+    const allLayers = Array.isArray(this.project?.layers) ? this.project.layers : [];
+    const byId = new Map(allLayers.filter((l) => l?.id).map((l) => [l.id, l]));
+    let cur = layer;
+    let topGroupId = cur?.type === 'group' ? cur.id : null;
+    const seen = new Set();
+    while (cur && cur.parentId && !seen.has(cur.parentId)) {
+      seen.add(cur.parentId);
+      const parent = byId.get(cur.parentId);
+      if (!parent) break;
+      if (parent.type === 'group') topGroupId = parent.id;
+      cur = parent;
+    }
+    return topGroupId;
+  }
+
+  resolvePresetSaveTarget() {
+    const allLayers = Array.isArray(this.project?.layers) ? this.project.layers : [];
+    const selectedIds = this.getSelectedLayerIdsForPreset();
+    if (selectedIds.length === 0) {
+      return { ready: false, reason: 'none', isGroup: false, layerIds: [], ungroupedIds: [], count: 0, label: '' };
+    }
+
+    const byId = new Map(allLayers.filter((l) => l?.id).map((l) => [l.id, l]));
+    const selectedLayers = selectedIds.map((id) => byId.get(id)).filter(Boolean);
+    if (selectedLayers.length === 0) {
+      return { ready: false, reason: 'none', isGroup: false, layerIds: [], ungroupedIds: [], count: 0, label: '' };
+    }
+
+    if (selectedLayers.length === 1) {
+      const only = selectedLayers[0];
+      const rootGroupId = this._findRootGroupIdForLayer(only);
+      if (rootGroupId) {
+        const groupIds = this._collectContainerGroupLayerIds(rootGroupId);
+        const grp = byId.get(rootGroupId);
+        return {
+          ready: true,
+          reason: 'ok',
+          isGroup: groupIds.length > 1 || only.type === 'group',
+          groupType: 'container',
+          layerIds: groupIds,
+          ungroupedIds: [],
+          count: groupIds.length,
+          label: grp?.name || 'Grup'
+        };
+      }
+      if (only.groupId) {
+        const siblings = allLayers.filter((l) => l && l.groupId === only.groupId).map((l) => l.id);
+        if (siblings.length >= 2) {
+          return {
+            ready: true,
+            reason: 'ok',
+            isGroup: true,
+            groupType: 'timeline',
+            layerIds: siblings,
+            ungroupedIds: [],
+            count: siblings.length,
+            label: `Grup (${siblings.length} item)`
+          };
+        }
+      }
+      const singleLabel = only.type === 'text'
+        ? (only.textProps?.text?.trim()?.slice(0, 28) || only.name || 'Teks')
+        : (only.name || only.type || 'Item');
+      return {
+        ready: true,
+        reason: 'ok',
+        isGroup: false,
+        groupType: null,
+        layerIds: [only.id],
+        ungroupedIds: [],
+        count: 1,
+        label: singleLabel
+      };
+    }
+
+    // Multiple layers selected: only valid if ALL belong to the exact same group
+    const rootGroups = new Set(selectedLayers.map((l) => this._findRootGroupIdForLayer(l)).filter(Boolean));
+    if (rootGroups.size === 1 && selectedLayers.every((l) => this._findRootGroupIdForLayer(l) !== null)) {
+      const rootGroupId = Array.from(rootGroups)[0];
+      const groupIds = this._collectContainerGroupLayerIds(rootGroupId);
+      const grp = byId.get(rootGroupId);
+      return {
+        ready: true,
+        reason: 'ok',
+        isGroup: true,
+        groupType: 'container',
+        layerIds: groupIds,
+        ungroupedIds: [],
+        count: groupIds.length,
+        label: grp?.name || 'Grup'
+      };
+    }
+
+    const timelineGroups = new Set(selectedLayers.map((l) => l.groupId).filter(Boolean));
+    if (timelineGroups.size === 1 && selectedLayers.every((l) => Boolean(l.groupId))) {
+      const gid = Array.from(timelineGroups)[0];
+      const siblings = allLayers.filter((l) => l && l.groupId === gid).map((l) => l.id);
+      if (siblings.length >= 2) {
+        return {
+          ready: true,
+          reason: 'ok',
+          isGroup: true,
+          groupType: 'timeline',
+          layerIds: siblings,
+          ungroupedIds: [],
+          count: siblings.length,
+          label: `Grup (${siblings.length} item)`
+        };
+      }
+    }
+
+    return {
+      ready: false,
+      reason: 'must_group',
+      isGroup: false,
+      layerIds: [],
+      ungroupedIds: selectedLayers.map((l) => l.id),
+      count: selectedLayers.length,
+      label: ''
+    };
+  }
+
+  groupSelectedForPreset(layerIds = null) {
+    const ids = Array.isArray(layerIds) && layerIds.length > 0 ? layerIds : this.getSelectedLayerIdsForPreset();
+    const valid = (this.project?.layers || []).filter((l) => l && ids.includes(l.id) && l.type !== 'group');
+    if (valid.length < 2) {
+      this.showToast('Pilih minimal 2 item untuk dijadikan grup');
+      return null;
+    }
+    let res = null;
+    this.mutateProject(() => {
+      res = TimelineEngine.groupTimelineLayers(this.project, valid.map((l) => l.id));
+    });
+    if (res) {
+      this.updateAllUI();
+      this.showToast(`${res.count} item berhasil dijadikan grup`);
+    }
+    return res;
+  }
+
+  _classifyPresetLayer(layer, mediaItem = null) {
+    if (!layer || typeof layer !== 'object') return 'other';
+    if (layer.type === 'text') return 'text';
+    if (layer.type === 'shape') return 'shape';
+    if (layer.type === 'audio') return 'audio';
+    if (layer.type === 'video') return 'video';
+    if (layer.type === 'adjustment') return 'effect';
+    if (layer.type === 'image') {
+      const nameStr = String(layer.name || mediaItem?.name || layer.fileName || mediaItem?.fileName || '').toLowerCase();
+      const urlStr = String(layer.mediaUrl || mediaItem?.url || '').toLowerCase();
+      const mimeStr = String(mediaItem?.mimeType || '').toLowerCase();
+      if (layer.isGif || mediaItem?.isGif || mimeStr.includes('gif') || nameStr.endsWith('.gif') || urlStr.includes('.gif')) {
+        return 'gif';
+      }
+      if (layer.isSticker || layer.stickerSource || mediaItem?.isSticker || mediaItem?.stickerSource || nameStr.includes('sticker') || nameStr.includes('emoji') || nameStr.includes('noto')) {
+        return 'sticker';
+      }
+      return 'image';
+    }
+    if (layer.type === 'sticker') return 'sticker';
+    return 'other';
+  }
+
+  _inferPresetCategory(kinds) {
+    const unique = Array.from(new Set(kinds));
+    if (unique.length === 0) return 'other';
+    if (unique.length > 1) return 'combo';
+    const only = unique[0];
+    if (only === 'text') return 'text';
+    if (only === 'shape') return 'shape';
+    if (only === 'sticker') return 'sticker';
+    if (only === 'audio') return 'audio';
+    if (only === 'image' || only === 'video' || only === 'gif') return 'media';
+    return 'other';
+  }
+
+  _shiftLayerKeyframes(layer, deltaFrames) {
+    if (!layer || !layer.keyframes || typeof layer.keyframes !== 'object' || !deltaFrames) return;
+    for (const prop of Object.keys(layer.keyframes)) {
+      const list = layer.keyframes[prop];
+      if (!Array.isArray(list)) continue;
+      for (const kf of list) {
+        if (kf && Number.isFinite(Number(kf.frame))) {
+          kf.frame = Math.max(0, Math.round(Number(kf.frame) + deltaFrames));
+        }
+      }
+    }
+  }
+
+  _sanitizePresetMediaItem(item) {
+    if (!item || typeof item !== 'object' || !item.id) return null;
+    const rawUrl = typeof item.url === 'string' ? item.url : '';
+    const rawThumb = typeof item.thumbUrl === 'string' ? item.thumbUrl : '';
+    const safeUrl = rawUrl.startsWith('blob:') ? '' : rawUrl;
+    const safeThumb = rawThumb.startsWith('blob:') ? '' : rawThumb;
+    return {
+      id: item.id,
+      name: item.name || item.fileName || 'Media',
+      type: item.type || 'image',
+      mimeType: item.mimeType || '',
+      fileName: item.fileName || '',
+      proxyFileName: item.proxyFileName || '',
+      proxyStatus: item.proxyStatus || (item.type === 'video' ? 'skipped' : 'none'),
+      url: safeUrl,
+      thumbUrl: safeThumb,
+      sourceUri: item.sourceUri || '',
+      sourcePath: item.sourcePath || '',
+      displayPath: item.displayPath || item.sourcePath || '',
+      fileFingerprint: item.fileFingerprint || '',
+      sizeBytes: Number(item.sizeBytes) || 0,
+      lastModified: Number(item.lastModified) || 0,
+      width: Number(item.width) || 0,
+      height: Number(item.height) || 0,
+      durationMs: Number(item.durationMs) || 0,
+      durationSec: Number(item.durationSec) || 0,
+      isGif: Boolean(item.isGif),
+      isSticker: Boolean(item.isSticker),
+      stickerSource: item.stickerSource || ''
+    };
+  }
+
+  async saveLayersAsPreset({ name = '', layerIds = [], category = 'auto' } = {}) {
+    const allLayers = Array.isArray(this.project?.layers) ? this.project.layers : [];
+    const targetIdSet = new Set((layerIds || []).filter(Boolean));
+    const chosen = allLayers.filter((l) => l && targetIdSet.has(l.id));
+    if (chosen.length === 0) {
+      this.showToast('Pilih 1 item atau 1 grup di timeline untuk disimpan sebagai preset');
+      return null;
+    }
+
+    if (chosen.length > 1) {
+      const sameTimelineGroup = chosen.every((l) => Boolean(l.groupId)) && new Set(chosen.map((l) => l.groupId)).size === 1;
+      const sameContainerGroup = chosen.every((l) => this._findRootGroupIdForLayer(l) !== null) && new Set(chosen.map((l) => this._findRootGroupIdForLayer(l))).size === 1;
+      if (!sameTimelineGroup && !sameContainerGroup) {
+        this.showToast('Jadikan grup dulu di timeline untuk menyimpan beberapa item sebagai preset');
+        return null;
+      }
+    }
+
+    const sorted = chosen.slice().sort((a, b) => (Number(a.zIndex) || 0) - (Number(b.zIndex) || 0));
+    const minStart = sorted.reduce((acc, l) => Math.min(acc, Math.max(0, Number(l.startFrame) || 0)), Infinity);
+    const baseStart = Number.isFinite(minStart) ? minStart : 0;
+    let maxRelEnd = 1;
+
+    const typeCounts = {};
+    const kinds = [];
+    const embeddedMedia = [];
+    const seenMediaIds = new Set();
+
+    const presetLayers = sorted.map((orig, idx) => {
+      const cloned = deepClone(orig);
+      const start = Math.max(0, Math.round(Number(cloned.startFrame) || 0));
+      const end = Math.max(start + 1, Math.round(Number(cloned.endFrame) || (start + 60)));
+      cloned.startFrame = start - baseStart;
+      cloned.endFrame = end - baseStart;
+      if (cloned.endFrame > maxRelEnd) maxRelEnd = cloned.endFrame;
+      this._shiftLayerKeyframes(cloned, -baseStart);
+      cloned._presetOrder = idx;
+
+      // Capture referenced media item snapshot
+      const mediaObj = cloned.mediaId
+        ? (this.mediaMap?.get(cloned.mediaId) || (this.mediaItems || []).find((m) => m?.id === cloned.mediaId) || (this.project?.mediaRefs || []).find((m) => m?.id === cloned.mediaId))
+        : null;
+      const kind = this._classifyPresetLayer(cloned, mediaObj);
+      kinds.push(kind);
+      typeCounts[kind] = (typeCounts[kind] || 0) + 1;
+
+      if (cloned.mediaId && !seenMediaIds.has(cloned.mediaId)) {
+        seenMediaIds.add(cloned.mediaId);
+        const snap = this._sanitizePresetMediaItem(mediaObj || {
+          id: cloned.mediaId,
+          name: cloned.name || cloned.fileName || 'Media',
+          type: cloned.type === 'audio' ? 'audio' : (cloned.type === 'video' ? 'video' : 'image'),
+          fileName: cloned.fileName || '',
+          url: cloned.mediaUrl || '',
+          sourceUri: cloned.sourceUri || '',
+          sourcePath: cloned.sourcePath || '',
+          isGif: Boolean(cloned.isGif),
+          isSticker: Boolean(cloned.isSticker),
+          stickerSource: cloned.stickerSource || ''
+        });
+        if (snap) embeddedMedia.push(snap);
+      }
+
+      // Drop runtime-only non-serializable refs if any
+      delete cloned._runtimeEl;
+      delete cloned._cachedCanvas;
+      return cloned;
+    });
+
+    const firstText = presetLayers.find((l) => l.type === 'text');
+    const resolvedCategory = (category && category !== 'auto') ? category : this._inferPresetCategory(kinds);
+    const defaultName = sorted.length === 1
+      ? (firstText?.textProps?.text?.trim()?.slice(0, 28) || sorted[0].name || 'Preset Baru')
+      : `Preset ${sorted.length} Layer`;
+    const finalName = String(name || '').trim() || defaultName;
+    const fps = Math.max(1, Number(this.project?.fps) || 60);
+
+    const record = await ProjectStorage.saveUserPreset({
+      id: uid('preset'),
+      schemaVersion: 1,
+      name: finalName,
+      category: resolvedCategory,
+      layerCount: presetLayers.length,
+      typeCounts,
+      durationFrames: maxRelEnd,
+      fps,
+      durationSec: Number((maxRelEnd / fps).toFixed(2)),
+      canvasWidth: Number(this.project?.width) || 1280,
+      canvasHeight: Number(this.project?.height) || 720,
+      textSample: firstText?.textProps?.text ? String(firstText.textProps.text).trim().slice(0, 48) : '',
+      textFont: firstText?.textProps?.fontFamily || '',
+      textColor: firstText?.textProps?.fillColor || firstText?.textProps?.color || '',
+      mediaItems: embeddedMedia,
+      layers: presetLayers
+    });
+
+    await this.loadUserPresets({ force: true });
+    this.showToast(`Preset "${finalName}" tersimpan (${presetLayers.length} layer)`);
+    return record;
+  }
+
+  async _ensurePresetMediaRegistered(mediaSnap) {
+    if (!mediaSnap || !mediaSnap.id) return null;
+    const existingById = this.mediaMap?.get(mediaSnap.id) || (this.mediaItems || []).find((m) => m?.id === mediaSnap.id);
+    if (existingById) return existingById.id;
+
+    const existingByFile = (this.mediaItems || []).find((m) => {
+      if (!m) return false;
+      if (mediaSnap.fileName && m.fileName && m.fileName === mediaSnap.fileName) return true;
+      if (mediaSnap.fileFingerprint && m.fileFingerprint && m.fileFingerprint === mediaSnap.fileFingerprint) return true;
+      if (mediaSnap.url && !mediaSnap.url.startsWith('data:') && m.url === mediaSnap.url) return true;
+      return false;
+    });
+    if (existingByFile) return existingByFile.id;
+
+    const item = {
+      ...deepClone(mediaSnap),
+      addedAt: Date.now(),
+      importing: false,
+      progressPct: 100,
+      importStage: 'ready'
+    };
+    if (!item.url && item.fileName && window.AndroidBridge?.getMediaAssetUrl) {
+      try { item.url = window.AndroidBridge.getMediaAssetUrl(item.fileName) || ''; } catch {}
+    }
+    if (!item.url && item.fileName && typeof window !== 'undefined' && window.location?.origin?.startsWith('https://appassets.androidplatform.net')) {
+      item.url = `${window.location.origin}/media/${encodeURIComponent(item.fileName)}`;
+    }
+    if (!Array.isArray(this.mediaItems)) this.mediaItems = [];
+    this.mediaItems.push(item);
+    if (this.mediaMap) this.mediaMap.set(item.id, item);
+    if (!Array.isArray(this.project.mediaRefs)) this.project.mediaRefs = [];
+    if (!this.project.mediaRefs.some((r) => r?.id === item.id)) {
+      this.project.mediaRefs.push(deepClone(item));
+    }
+    try { await ProjectStorage.saveMediaItem(item); } catch {}
+    return item.id;
+  }
+
+  async insertUserPreset(presetId, { targetFrame = null, replaceTextStyleOnly = false } = {}) {
+    const presets = await this.loadUserPresets();
+    const preset = presets.find((p) => p?.id === presetId);
+    if (!preset || !Array.isArray(preset.layers) || preset.layers.length === 0) {
+      this.showToast('Preset tidak ditemukan atau kosong');
+      return [];
+    }
+
+    // Optional mode: apply single text preset styling & animation onto currently selected text layer
+    if (replaceTextStyleOnly && preset.layers.length === 1 && preset.layers[0]?.type === 'text') {
+      const sel = this.getSelectedLayer();
+      if (!sel || sel.type !== 'text') {
+        this.showToast('Pilih layer teks dulu untuk menerapkan gaya');
+        return [];
+      }
+      const src = deepClone(preset.layers[0]);
+      const keepText = sel.textProps?.text ?? '';
+      const selStart = Math.max(0, Math.round(Number(sel.startFrame) || 0));
+      this.mutateProject(() => {
+        if (src.textProps) {
+          sel.textProps = { ...deepClone(src.textProps), text: keepText };
+        }
+        if (src.fx) sel.fx = deepClone(src.fx);
+        if (src.blendMode) sel.blendMode = src.blendMode;
+        if (src.textAnimUnit) sel.textAnimUnit = src.textAnimUnit;
+        if (src.presetInId !== undefined) sel.presetInId = src.presetInId;
+        if (src.presetOutId !== undefined) sel.presetOutId = src.presetOutId;
+        if (src.presetComboId !== undefined) sel.presetComboId = src.presetComboId;
+        if (src.presetInDurSec !== undefined) sel.presetInDurSec = src.presetInDurSec;
+        if (src.presetOutDurSec !== undefined) sel.presetOutDurSec = src.presetOutDurSec;
+        if (src.presetComboDurSec !== undefined) sel.presetComboDurSec = src.presetComboDurSec;
+        if (src.keyframes) {
+          sel.keyframes = deepClone(src.keyframes);
+          this._shiftLayerKeyframes(sel, selStart);
+        }
+      });
+      if (sel.textProps?.fontFamily && typeof this.ensureCanvasFontLoaded === 'function') {
+        try { await this.ensureCanvasFontLoaded(sel.textProps.fontFamily); } catch {}
+      }
+      this.updateAllUI();
+      this.showToast(`Gaya teks "${preset.name}" diterapkan`);
+      return [sel.id];
+    }
+
+    // Register / deduplicate embedded media items first
+    const mediaIdMap = new Map();
+    for (const m of (preset.mediaItems || [])) {
+      const mappedId = await this._ensurePresetMediaRegistered(m);
+      if (m?.id && mappedId) mediaIdMap.set(m.id, mappedId);
+    }
+
+    const insertAt = Math.max(0, Math.round(targetFrame !== null && targetFrame !== undefined ? Number(targetFrame) : (Number(this.currentFrame) || 0)));
+    const curFps = Math.max(1, Number(this.project?.fps) || 60);
+    const srcFps = Math.max(1, Number(preset.fps) || curFps);
+    const fpsRatio = curFps / srcFps;
+
+    const idMap = new Map();
+    const groupIdMap = new Map();
+    for (const src of preset.layers) {
+      if (src?.id) idMap.set(src.id, uid('layer'));
+      if (src?.groupId && !groupIdMap.has(src.groupId)) {
+        groupIdMap.set(src.groupId, uid('grp'));
+      }
+    }
+
+    const hasMainClips = TimelineEngine.getMainTrackClips(this.project).length > 0;
+    const insertedIds = [];
+    const fontsToLoad = new Set();
+    let maxEndFrame = Number(this.project?.durationFrames) || 0;
+    let hasAudioInserted = false;
+
+    this.mutateProject(() => {
+      const sorted = preset.layers.slice().sort((a, b) => (Number(a._presetOrder ?? a.zIndex) || 0) - (Number(b._presetOrder ?? b.zIndex) || 0));
+      for (const raw of sorted) {
+        const layer = deepClone(raw);
+        delete layer._presetOrder;
+        const newId = (raw.id && idMap.get(raw.id)) || uid('layer');
+        layer.id = newId;
+
+        const relStart = Math.max(0, Math.round((Number(raw.startFrame) || 0) * fpsRatio));
+        const relEnd = Math.max(relStart + 1, Math.round((Number(raw.endFrame) || (relStart + curFps)) * fpsRatio));
+        layer.startFrame = insertAt + relStart;
+        layer.endFrame = insertAt + relEnd;
+        if (layer.endFrame > maxEndFrame) maxEndFrame = layer.endFrame;
+
+        if (layer.keyframes && typeof layer.keyframes === 'object') {
+          for (const prop of Object.keys(layer.keyframes)) {
+            const list = layer.keyframes[prop];
+            if (!Array.isArray(list)) continue;
+            for (const kf of list) {
+              if (kf && Number.isFinite(Number(kf.frame))) {
+                kf.frame = Math.max(0, Math.round(insertAt + Number(kf.frame) * fpsRatio));
+              }
+            }
+          }
+        }
+
+        // Remap internal references; clear dangling external links
+        if (layer.parentId) {
+          layer.parentId = idMap.get(layer.parentId) || null;
+        }
+        if (layer.companionOfLayerId) {
+          layer.companionOfLayerId = idMap.get(layer.companionOfLayerId) || null;
+        }
+        if (layer.groupId) {
+          layer.groupId = groupIdMap.get(layer.groupId) || null;
+        }
+        if (layer.planarPin?.sourceLayerId) {
+          layer.planarPin.sourceLayerId = idMap.get(layer.planarPin.sourceLayerId) || null;
+        }
+        if (layer.mediaId && mediaIdMap.has(layer.mediaId)) {
+          layer.mediaId = mediaIdMap.get(layer.mediaId);
+        }
+
+        // Keep main track intact when inserting preset over an existing project
+        if (layer.trackRole === 'main' && hasMainClips) {
+          layer.trackRole = 'overlay';
+          delete layer.mainOrder;
+        }
+
+        if (layer.type === 'text' && layer.textProps?.fontFamily) {
+          fontsToLoad.add(layer.textProps.fontFamily);
+        }
+        if (layer.type === 'audio' || layer.type === 'video') {
+          hasAudioInserted = true;
+        }
+
+        TimelineEngine.addLayer(this.project, layer);
+        insertedIds.push(newId);
+      }
+
+      if (maxEndFrame > (Number(this.project.durationFrames) || 0)) {
+        this.project.durationFrames = maxEndFrame;
+      }
+      TimelineEngine.normalizeTrackZOrder(this.project);
+
+      if (insertedIds.length > 0) {
+        this.selectedLayerId = insertedIds[insertedIds.length - 1];
+        if (this.selectedLayerIds instanceof Set) {
+          this.selectedLayerIds.clear();
+          insertedIds.forEach((id) => this.selectedLayerIds.add(id));
+        }
+      }
+    });
+
+    if (fontsToLoad.size > 0 && typeof this.ensureCanvasFontLoaded === 'function') {
+      for (const fam of fontsToLoad) {
+        try { await this.ensureCanvasFontLoaded(fam); } catch {}
+      }
+    }
+    if (hasAudioInserted && typeof this._preloadProjectAudioBuffers === 'function') {
+      try { await this._preloadProjectAudioBuffers(); } catch {}
+    }
+    if (typeof this._syncMediaAvailability === 'function' && (preset.mediaItems || []).length > 0) {
+      try { await this._syncMediaAvailability({ silent: true }); } catch {}
+    }
+    this.updateAllUI();
+    this.showToast(`Preset "${preset.name}" disisipkan (${insertedIds.length} layer)`);
+    return insertedIds;
+  }
+
+  async renameUserPreset(presetId, newName) {
+    const updated = await ProjectStorage.renameUserPreset(presetId, newName);
+    if (!updated) return null;
+    await this.loadUserPresets({ force: true });
+    this.showToast(`Nama preset diubah ke "${updated.name}"`);
+    return updated;
+  }
+
+  async deleteUserPreset(presetId) {
+    const ok = await ProjectStorage.deleteUserPreset(presetId);
+    if (!ok) return false;
+    await this.loadUserPresets({ force: true });
+    this.showToast('Preset dihapus');
+    return true;
+  }
+
   async openProjectById(id) {
     await this.taskQueue.enqueue('Membuka Proyek', async (report) => {
       report(25, 'Membaca data proyek...');
@@ -9442,6 +10649,7 @@ class MotionFlowApp {
         this.renderAllLogsPane();
       }
     }
+    this.scheduleHealthIndicatorRefresh();
   }
 
   _getUsedMissingMediaItems() {
@@ -10708,6 +11916,15 @@ class MotionFlowApp {
       onStickerBridgeResult: (reqId, payload) => {
         this.stickerLibrary?.handleBridgeResult?.(reqId, payload);
       },
+      onPixabaySearchResult: (reqId, payload) => {
+        this.pixabayLibrary?.handleSearchResult?.(reqId, payload);
+      },
+      onPixabayDownloadProgress: (reqId, pxId, pct) => {
+        this.pixabayLibrary?.handleDownloadProgress?.(reqId, pxId, pct);
+      },
+      onPixabayDownloadComplete: (reqId, payload) => {
+        this.pixabayLibrary?.handleDownloadComplete?.(reqId, payload);
+      },
       onViewportResized: () => {
         this._lastNativeViewportSig = '';
         this._clampPreviewSplitHeight?.();
@@ -10723,7 +11940,11 @@ class MotionFlowApp {
         }
         const openModal = document.querySelector('.modal.show');
         if (openModal) {
-          bootstrap.Modal.getInstance(openModal)?.hide();
+          if (openModal.id === 'modalPixabayPreview') {
+            this.pixabayLibrary?.closePreviewModal?.();
+          } else {
+            bootstrap.Modal.getInstance(openModal)?.hide();
+          }
           return true;
         }
         const openSheet = document.querySelector('.offcanvas.show');
@@ -11579,16 +12800,21 @@ class MotionFlowApp {
           this.renderPreview();
         }
       },
-      onMemoryTrim: (level) => this.handleMemoryTrim(level)
+      onMemoryTrim: (level) => this.handleMemoryTrim(level, { fromSystem: true })
     };
   }
 
-  handleMemoryTrim(level = 40) {
+  handleMemoryTrim(level = 40, opts = {}) {
     this.renderer?.handleMemoryPressure?.(level, this.project, this.currentFrame);
     this.audioEngine?.pruneUnusedCaches?.(this.project);
     if (level >= 40) GsapMotionEngine.clearCaches();
     if (level >= 60) {
       try { SharedThreeWorld?.dispose?.(); } catch {}
+    }
+    if (opts?.fromSystem) {
+      this._lastMemoryTrimAtMs = Date.now();
+      this._lastMemoryTrimLevel = Number(level || 40);
+      this.scheduleHealthIndicatorRefresh();
     }
     this._telemetryLogStore?.record(
       'ram',
@@ -12029,6 +13255,8 @@ class MotionFlowApp {
 
     const m = this.collectRealtimeSystemTelemetry();
     this._lastTelemetrySnapshot = m;
+    this._lastHealthTelemetryAtMs = Date.now();
+    this.updateHealthIndicator({ probeNative: false });
     buildTelemetrySnapshotLogs(this._telemetryLogStore, m, this._getTelemetryAppState());
 
     const setTxt = (id, txt) => {
@@ -12553,7 +13781,7 @@ class MotionFlowApp {
   bindUIEvents() {
     this._initSliderInfoPopoverHandler();
     document.addEventListener('hidden.bs.offcanvas', () => {
-      this.stopTemplateLivePreview();
+      this.stopTemplateLivePreview({ settleToRestFrame: true });
       this.openverseAudio?.stopPreview?.(true);
     });
     document.addEventListener('visibilitychange', () => {
@@ -12561,16 +13789,19 @@ class MotionFlowApp {
         this.pause();
         this.stopTemplateLivePreview({ skipRender: true });
         this.stopSettingsTelemetryMonitor();
+        this.stopHealthMonitor();
         try { window.AndroidBridge?.pauseNativePreviewDecoders?.(); } catch {}
         this.handleMemoryTrim(40);
       } else {
         this._syncMediaAvailability({ silent: true });
+        this.startHealthMonitor();
       }
     });
     window.addEventListener('pagehide', () => {
       this.pause();
       this.stopTemplateLivePreview({ skipRender: true });
       this.stopSettingsTelemetryMonitor();
+      this.stopHealthMonitor();
       try { window.AndroidBridge?.pauseNativePreviewDecoders?.(); } catch {}
       try { window.AndroidBridge?.setNativePreviewConfig?.(false, false, '#0B0E14'); } catch {}
       if (this._mediaRafId) {
@@ -12585,6 +13816,38 @@ class MotionFlowApp {
     if (btnGroupChecked) btnGroupChecked.onclick = () => this.groupSelectedLayersAction();
 
     // Top Toolbar
+    const badgeSaveState = document.getElementById('badgeSaveState');
+    if (badgeSaveState) {
+      badgeSaveState.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.toggleHealthStatusTooltip();
+      });
+      badgeSaveState.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.toggleHealthStatusTooltip();
+        }
+      });
+      document.addEventListener('pointerdown', (e) => {
+        const tooltipEl = document.getElementById('mfHealthStatusTooltip');
+        if (!tooltipEl || tooltipEl.classList.contains('d-none')) return;
+        if (e.target?.closest?.('#badgeSaveState') || e.target?.closest?.('#mfHealthStatusTooltip')) return;
+        this.hideHealthStatusTooltip();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          this.hideHealthStatusTooltip();
+        }
+      });
+      window.addEventListener('resize', () => {
+        const tooltipEl = document.getElementById('mfHealthStatusTooltip');
+        if (tooltipEl && !tooltipEl.classList.contains('d-none')) {
+          this._positionHealthStatusTooltip(tooltipEl, badgeSaveState);
+        }
+      });
+    }
     document.getElementById('btnGoHome')?.addEventListener('click', async () => {
       this.pause();
       try { window.AndroidBridge?.pauseNativePreviewDecoders?.(); } catch {}
@@ -13634,6 +14897,9 @@ class MotionFlowApp {
         this.triggerDeviceAnyMediaPick(intent);
       };
     }
+    document.getElementById('btnOpenStockMediaFromSheet')?.addEventListener('click', () => {
+      this.openSheet('sheetStockMedia');
+    });
     document.getElementById('btnCleanupStorage')?.addEventListener('click', () => {
       this.cleanupUnusedMediaAndCache();
     });

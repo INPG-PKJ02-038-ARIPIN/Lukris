@@ -1906,6 +1906,100 @@ html.lk-theme-light[data-lk-accent="sunlit_iron"] .input-group-text {
   font-size: 1rem;
 }
 
+/* UI NEW — PHYSICAL UI (WEBGPU) PAGE */
+.lk-main-scroll.is-ui-new-active {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
 
+.lk-main-scroll.is-ui-new-active #lkMainContent {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
 
+.lk-physical-ui-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
 
+.lk-physical-ui-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 16px;
+  background: var(--lk-surface);
+  border-bottom: 1px solid var(--lk-border);
+  flex-shrink: 0;
+}
+
+.lk-physical-ui-back-btn {
+  min-height: 44px;
+  padding: 6px 14px;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.lk-physical-ui-title {
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--lk-text);
+  line-height: 1.2;
+}
+
+.lk-physical-ui-subtitle {
+  font-size: 0.72rem;
+  color: var(--lk-muted);
+  line-height: 1.25;
+}
+
+.lk-physical-ui-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  border: 1px solid var(--lk-border);
+  background: var(--lk-surface-2);
+  color: var(--lk-muted);
+  white-space: nowrap;
+}
+
+.lk-physical-ui-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.lk-physical-ui-status.is-ready {
+  color: #4ade80;
+  border-color: rgba(74, 222, 128, 0.35);
+  background: rgba(34, 197, 94, 0.12);
+}
+
+.lk-physical-ui-status.is-init {
+  color: #facc15;
+  border-color: rgba(250, 204, 21, 0.35);
+  background: rgba(234, 179, 8, 0.12);
+}
+
+.lk-physical-ui-status.is-unsupported {
+  color: #fb923c;
+  border-color: rgba(251, 146, 60, 0.35);
+  background: rgba(249, 115, 22, 0.12);
+}

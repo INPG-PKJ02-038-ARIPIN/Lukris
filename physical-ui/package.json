@@ -1,0 +1,27 @@
+{
+  "name": "lukris-physical-ui",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@vgpu/wgsl-std": "^0.6.0",
+    "portalgl": "^0.2.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "vgpu": "^0.6.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vgpu/wgsl": "^0.6.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "@webgpu/types": "^0.1.60",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0"
+  }
+}

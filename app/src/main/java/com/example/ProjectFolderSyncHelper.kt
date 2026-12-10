@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -34,6 +35,9 @@ class ProjectFolderSyncHelper(
         const val DISPLAY_FOLDER_PATH = "Documents/Lukris"
         const val PREFS_NAME = "lukris_project_folder_prefs"
         const val PREF_SAF_TREE_URI = "saf_tree_uri"
+        private const val PREF_FIRST_INSTALL_TIME = "first_install_time"
+        private const val PREF_IS_REINSTALL_NEEDS_RECOVERY = "is_reinstall_needs_recovery"
+        private const val PREF_AUTO_PROMPT_SHOWN = "auto_prompt_folder_shown"
         const val MIRROR_DIR_NAME = "lukris_projects_mirror"
         private const val PROJ_EXT = ".mfproj.json"
         private const val WORKSPACE_MARKER_NAME = "lukris_workspace.txt"
@@ -158,6 +162,62 @@ class ProjectFolderSyncHelper(
 
     private fun getPrefs() = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    private fun getCurrentFirstInstallTime(): Long {
+        return try {
+            val pm = context.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(context.packageName, 0)
+            }
+            info.firstInstallTime
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    /**
+     * Membedakan instalasi pertama vs install ulang (ke-2 dst).
+     * Wajib dipanggil SEBELUM `ensureLukrisFolderExists()` membuat folder `Documents/Lukris`.
+     * Jika folder `Documents/Lukris` sudah ada di perangkat atau `firstInstallTime` berubah dari
+     * data backup lama, maka dianggap install ulang sehingga fitur Pulihkan Project aktif.
+     */
+    private fun evaluateInstallStateLocked() {
+        val prefs = getPrefs()
+        val currentInstallTime = getCurrentFirstInstallTime()
+        val savedInstallTime = prefs.getLong(PREF_FIRST_INSTALL_TIME, -1L)
+        if (savedInstallTime == currentInstallTime && currentInstallTime > 0L) {
+            return
+        }
+        val directDir = getDirectLukrisDir()
+        val folderPreExisted = try {
+            directDir.exists() && directDir.isDirectory
+        } catch (_: Exception) {
+            false
+        }
+        val restoredFromOldInstall = savedInstallTime > 0L && currentInstallTime > 0L && savedInstallTime != currentInstallTime
+        val isReinstall = folderPreExisted || restoredFromOldInstall
+        prefs.edit()
+            .putLong(PREF_FIRST_INSTALL_TIME, if (currentInstallTime > 0L) currentInstallTime else 1L)
+            .putBoolean(PREF_IS_REINSTALL_NEEDS_RECOVERY, isReinstall)
+            .putBoolean(PREF_AUTO_PROMPT_SHOWN, false)
+            .apply()
+    }
+
+    private fun isReinstallPendingRecovery(): Boolean {
+        synchronized(syncLock) {
+            evaluateInstallStateLocked()
+            return getPrefs().getBoolean(PREF_IS_REINSTALL_NEEDS_RECOVERY, false)
+        }
+    }
+
+    fun markAutoPromptShown() {
+        try {
+            getPrefs().edit().putBoolean(PREF_AUTO_PROMPT_SHOWN, true).apply()
+        } catch (_: Exception) {}
+    }
+
     private fun getInternalMirrorDir(): File {
         return File(context.filesDir, MIRROR_DIR_NAME).apply {
             if (!exists()) mkdirs()
@@ -216,7 +276,11 @@ class ProjectFolderSyncHelper(
                     )
                 } catch (_: Exception) {}
             }
-            getPrefs().edit().putString(PREF_SAF_TREE_URI, uri.toString()).apply()
+            getPrefs().edit()
+                .putString(PREF_SAF_TREE_URI, uri.toString())
+                .putBoolean(PREF_IS_REINSTALL_NEEDS_RECOVERY, false)
+                .putBoolean(PREF_AUTO_PROMPT_SHOWN, true)
+                .apply()
             true
         } catch (e: Exception) {
             NativeRuntimeLogStore.log("storage", "warn", "Simpan izin folder SAF gagal: ${e.message}", "ProjectFolderSync")
@@ -258,16 +322,20 @@ class ProjectFolderSyncHelper(
     }
 
     fun getStatusJson(): JSONObject {
+        val isReinstallPending = isReinstallPendingRecovery()
         val safUri = getPersistedSafTreeUri()
         val hasSaf = safUri != null && hasPersistedSafTreeAccess()
         val hasAccess = hasSaf || hasReadableExternalAccess()
         val exists = hasSaf || isLukrisFolderPresent()
-        val needsGrant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasAccess
+        val needsGrant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasAccess && isReinstallPending
+        val shouldAutoPrompt = needsGrant && !getPrefs().getBoolean(PREF_AUTO_PROMPT_SHOWN, false)
         return JSONObject().apply {
             put("folderPresent", exists)
             put("hasFolderAccess", hasAccess)
             put("hasReadableListing", hasAccess)
             put("needsFolderGrant", needsGrant)
+            put("isReinstallDetected", isReinstallPending)
+            put("shouldAutoPromptFolderGrant", shouldAutoPrompt)
             put("safTreeUri", safUri?.toString() ?: "")
             put("folderLabel", DISPLAY_FOLDER_PATH)
             put("defaultMirrorPath", DISPLAY_FOLDER_PATH)
@@ -289,6 +357,7 @@ class ProjectFolderSyncHelper(
      */
     fun ensureLukrisFolderExists(): Boolean {
         synchronized(syncLock) {
+            evaluateInstallStateLocked()
             if (hasPersistedSafTreeAccess()) return true
             val dir = getDirectLukrisDir()
             if (dir.exists() && dir.isDirectory) return true
@@ -427,9 +496,12 @@ class ProjectFolderSyncHelper(
                 }
             }
 
+            evaluateInstallStateLocked()
+            val isReinstallPending = getPrefs().getBoolean(PREF_IS_REINSTALL_NEEDS_RECOVERY, false)
             val hasReadableAccess = hasSaf || foundSaf || foundDirect || (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
             val hasReadableListing = hasReadableAccess || candidates.values.any { it.fromExternalFolder }
-            val needsGrant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasReadableAccess
+            val needsGrant = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasReadableAccess && isReinstallPending
+            val shouldAutoPrompt = needsGrant && !getPrefs().getBoolean(PREF_AUTO_PROMPT_SHOWN, false)
 
             val source = when {
                 foundSaf -> "documents_lukris_saf"
@@ -449,6 +521,8 @@ class ProjectFolderSyncHelper(
                 put("hasFolderAccess", hasReadableAccess)
                 put("hasReadableListing", hasReadableListing)
                 put("needsFolderGrant", needsGrant)
+                put("isReinstallDetected", isReinstallPending)
+                put("shouldAutoPromptFolderGrant", shouldAutoPrompt)
                 put("safTreeUri", if (hasSaf) safTreeUri.toString() else "")
                 put("folderLabel", DISPLAY_FOLDER_PATH)
                 put("defaultMirrorPath", DISPLAY_FOLDER_PATH)

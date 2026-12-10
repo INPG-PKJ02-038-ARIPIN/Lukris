@@ -702,10 +702,16 @@ export class RendererEngine {
     if (uploadedTokens && uploadedTokens.get(texKey) === tokStr) {
       return;
     }
+    const elW = Math.max(0, Number(el?.naturalWidth || el?.width || 0));
+    const elH = Math.max(0, Number(el?.naturalHeight || el?.height || 0));
+    const dimSig = `${elW}x${elH}`;
+    if (!this._lastNativeUploadDims) this._lastNativeUploadDims = new Map();
+    const prevDimSig = this._lastNativeUploadDims.get(texKey);
+    const dimsChanged = Boolean(prevDimSig && prevDimSig !== dimSig);
     const minIntervalMs = typeof throttleWhilePlaying === 'number'
       ? Math.max(0, throttleWhilePlaying)
       : (throttleWhilePlaying ? 85 : 0);
-    if (minIntervalMs > 0 && uploadedTokens && uploadedTokens.has(texKey)) {
+    if (!dimsChanged && minIntervalMs > 0 && uploadedTokens && uploadedTokens.has(texKey)) {
       if (!this._lastNativeUploadMs) this._lastNativeUploadMs = new Map();
       const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const prevMs = this._lastNativeUploadMs.get(texKey) || 0;
@@ -732,6 +738,7 @@ export class RendererEngine {
       }
     } catch {}
     if (!dataUrl) return;
+    this._lastNativeUploadDims.set(texKey, dimSig);
     textureUploads.push({ texKey, token: tokStr, dataUrl });
   }
 
@@ -1641,10 +1648,11 @@ export class RendererEngine {
           }
         }
         if (!handledCharAtlas) {
-          const drawable = this.resolveProcessedDrawable(layer, subFrame, fps, mediaMap, false);
+          const drawable = this.resolveProcessedDrawable(layer, subFrame, fps, mediaMap, Boolean(isDirectExport));
           if (!drawable || !drawable.el) return null;
+          const isCharFallbackAnimating = Boolean(drawable.el?._mfCharAnimActive);
           nativeType = 'uploaded';
-          texKey = layer.id;
+          texKey = isCharFallbackAnimating ? `${layer.id}__charfb` : layer.id;
           texW = Math.max(16, drawable.w || layer.width || 256);
           texH = Math.max(16, drawable.h || layer.height || 128);
           const isCharTextFallback = GsapMotionEngine.isUnitTextAnimation(layer);
@@ -1657,7 +1665,7 @@ export class RendererEngine {
             drawable.token ?? 1,
             uploadedTokens,
             textureUploads,
-            isCharTextFallback ? (isPlaying && !isDirectExport ? charFallbackMs : 0) : (isPlaying && !isDirectExport)
+            isCharFallbackAnimating ? (isPlaying && !isDirectExport ? charFallbackMs : 0) : (isCharTextFallback ? 0 : (isPlaying && !isDirectExport))
           );
         }
       } else if (layer.type === 'image') {
@@ -5495,6 +5503,28 @@ export class RendererEngine {
     this.invalidateNativeBakedChunk?.();
   }
 
+  invalidateTextLayerCaches(layerId) {
+    if (!layerId) return;
+    for (const rk of [layerId, `${layerId}__charfb`]) {
+      const oldRaster = this.rasterCache?.get(rk);
+      if (oldRaster) {
+        this._releaseCanvas(oldRaster.canvas);
+        this.rasterCache.delete(rk);
+      }
+    }
+    this._charMeasureCache?.delete(layerId);
+    const oldGlyph = this._charGlyphCache?.get(layerId);
+    if (oldGlyph) {
+      this._releaseCharGlyphEntry(oldGlyph);
+      this._charGlyphCache.delete(layerId);
+    }
+    const oldAtlas = this._charAtlasCache?.get(layerId);
+    if (oldAtlas) {
+      this._releaseCanvas(oldAtlas.atlasCanvas);
+      this._charAtlasCache.delete(layerId);
+    }
+  }
+
   _buildCanvasFontString(tp) {
     const fontSize = tp.fontSize || 64;
     const fontStyle = tp.italic ? 'italic ' : '';
@@ -5824,14 +5854,21 @@ export class RendererEngine {
         let gh = Math.ceil(fontSize * 1.35) + pad * 2;
         if (gw % 2 !== 0) gw++;
         if (gh % 2 !== 0) gh++;
+        const maxGlyphCanvasSide = 512;
+        const spScale = Math.min(1, maxGlyphCanvasSide / Math.max(1, gw, gh));
+        const pxGw = Math.max(2, Math.round(gw * spScale));
+        const pxGh = Math.max(2, Math.round(gh * spScale));
         const spC = document.createElement('canvas');
-        spC.width = gw;
-        spC.height = gh;
+        spC.width = pxGw;
+        spC.height = pxGh;
         const spCtx = spC.getContext('2d');
         spCtx.font = fontSpec;
         spCtx.textAlign = 'center';
         spCtx.textBaseline = 'middle';
         spCtx.lineJoin = 'round';
+        if (spScale < 0.9999) {
+          spCtx.scale(spScale, spScale);
+        }
         if (shBlur > 0 || shOffX !== 0 || shOffY !== 0) {
           spCtx.shadowColor = shCol;
           spCtx.shadowBlur = shBlur;
@@ -5883,7 +5920,17 @@ export class RendererEngine {
           spCtx.lineTo(cx + g.chW * 0.5, cy + fontSize * 0.44);
           spCtx.stroke();
         }
-        spriteMap.set(g.chStr, { canvas: spC, gw, gh, cx, cy });
+        spriteMap.set(g.chStr, {
+          canvas: spC,
+          gw: pxGw,
+          gh: pxGh,
+          cx: pxGw * 0.5,
+          cy: pxGh * 0.5,
+          logicalGw: gw,
+          logicalGh: gh,
+          logicalCx: cx,
+          logicalCy: cy
+        });
       }
       mCtx.restore();
       entry.spriteMap = spriteMap;
@@ -6134,7 +6181,7 @@ export class RendererEngine {
         sx *= Math.abs(cosY) < 0.05 ? (cosY >= 0 ? 0.05 : -0.05) : cosY;
         sy *= Math.abs(cosX) < 0.05 ? (cosX >= 0 ? 0.05 : -0.05) : cosX;
       }
-      Mat4.scaleInPlace(glyphModel, sx * sp.gw, sy * sp.gh, 1);
+      Mat4.scaleInPlace(glyphModel, sx * (sp.logicalGw || sp.gw), sy * (sp.logicalGh || sp.gh), 1);
       Mat4.multiplyInto(glyphVm, viewMat, glyphModel);
       Mat4.multiplyInto(glyphMvp, projMat, glyphVm);
       particles.push({
@@ -6214,7 +6261,8 @@ export class RendererEngine {
     key += charAnimActive
       ? `|ca:${charSubFrame}|${layer.textAnimUnit || 'sentence'}|${layer.presetInId || ''}|${layer.presetOutId || ''}|${layer.presetComboId || ''}|${layer.presetInDurFrames || 0}|${layer.presetOutDurFrames || 0}|${layer.presetComboDurFrames || 0}|${charEaseSig}`
       : '|static';
-    const cached = this.rasterCache.get(layer.id);
+    const rasterCacheKey = charAnimActive ? `${layer.id}__charfb` : layer.id;
+    const cached = this.rasterCache.get(rasterCacheKey);
     if (cached && cached.key === key) return cached.canvas;
 
     const extraFxPad = ts
@@ -6317,13 +6365,22 @@ export class RendererEngine {
 
     const cw = w + padX * 2;
     const ch = h + padY * 2;
-    if (c.width !== cw || c.height !== ch) {
-      c.width = cw;
-      c.height = ch;
+    const maxCanvasSide = isExport
+      ? 2560
+      : (this.previewQuality === 'low' ? 1024 : (this.previewQuality === 'good' ? 1440 : 1920));
+    const downScale = Math.min(1, maxCanvasSide / Math.max(1, cw, ch));
+    const pixelW = Math.max(2, Math.round(cw * downScale));
+    const pixelH = Math.max(2, Math.round(ch * downScale));
+    if (c.width !== pixelW || c.height !== pixelH) {
+      c.width = pixelW;
+      c.height = pixelH;
     }
-    ctx.clearRect(0, 0, cw, ch);
+    ctx.clearRect(0, 0, pixelW, pixelH);
     ctx.save();
-    ctx.translate(cw / 2, ch / 2);
+    ctx.translate(pixelW / 2, pixelH / 2);
+    if (downScale < 0.9999) {
+      ctx.scale(downScale, downScale);
+    }
 
     if (layer.type === 'text' && resolvedTp) {
       const tp = resolvedTp;
@@ -6469,7 +6526,13 @@ export class RendererEngine {
               const totalRot = g.baseTheta + (d.dRot * Math.PI) / 180;
               if (Math.abs(totalRot) > 1e-4) tCtx.rotate(totalRot);
               if (Math.abs(sx - 1) > 1e-4 || Math.abs(sy - 1) > 1e-4) tCtx.scale(sx, sy);
-              tCtx.drawImage(sp.canvas, -sp.cx, -sp.cy);
+              tCtx.drawImage(
+                sp.canvas,
+                -(sp.logicalCx ?? sp.cx),
+                -(sp.logicalCy ?? sp.cy),
+                sp.logicalGw || sp.gw,
+                sp.logicalGh || sp.gh
+              );
               tCtx.restore();
             }
           } else {
@@ -6688,11 +6751,12 @@ export class RendererEngine {
         if (tp.outlineEnabled !== false && (tp.strokeWidth || 0) > 0 && ts.strokeOpacity > 0.004) {
           if (!this._outlineScratch) this._outlineScratch = document.createElement('canvas');
           const oc = this._outlineScratch;
-          if (oc.width !== cw || oc.height !== ch) { oc.width = cw; oc.height = ch; }
+          if (oc.width !== pixelW || oc.height !== pixelH) { oc.width = pixelW; oc.height = pixelH; }
           const octx = oc.getContext('2d');
-          octx.clearRect(0, 0, cw, ch);
+          octx.clearRect(0, 0, pixelW, pixelH);
           octx.save();
-          octx.translate(cw / 2, ch / 2);
+          octx.translate(pixelW / 2, pixelH / 2);
+          if (downScale < 0.9999) octx.scale(downScale, downScale);
           drawTextGeometryPass(octx, { drawStroke: true, drawFill: false, shadowVal: ts.strokeShadowBlur });
           octx.restore();
           this._applyCanvasPassEffects(oc, {
@@ -6716,11 +6780,12 @@ export class RendererEngine {
         if (ts.textFillOpacity > 0.004) {
           if (!this._fillScratch) this._fillScratch = document.createElement('canvas');
           const fc = this._fillScratch;
-          if (fc.width !== cw || fc.height !== ch) { fc.width = cw; fc.height = ch; }
+          if (fc.width !== pixelW || fc.height !== pixelH) { fc.width = pixelW; fc.height = pixelH; }
           const fctx = fc.getContext('2d');
-          fctx.clearRect(0, 0, cw, ch);
+          fctx.clearRect(0, 0, pixelW, pixelH);
           fctx.save();
-          fctx.translate(cw / 2, ch / 2);
+          fctx.translate(pixelW / 2, pixelH / 2);
+          if (downScale < 0.9999) fctx.scale(downScale, downScale);
           drawTextGeometryPass(fctx, { drawStroke: false, drawFill: true, shadowVal: ts.textShadowBlur });
           fctx.restore();
           this._applyCanvasPassEffects(fc, {
@@ -6777,7 +6842,10 @@ export class RendererEngine {
 
     ctx.restore();
     c._mfVersion = this._nextNativeTexToken();
-    this._setLruEntry(this.rasterCache, layer.id, { key, canvas: c, drawW: cw, drawH: ch, contentW: w, contentH: h }, 48, (oldEntry) => this._releaseCanvas(oldEntry?.canvas));
+    c._mfLogicalW = cw;
+    c._mfLogicalH = ch;
+    c._mfCharAnimActive = charAnimActive;
+    this._setLruEntry(this.rasterCache, rasterCacheKey, { key, canvas: c, drawW: cw, drawH: ch, contentW: w, contentH: h }, 48, (oldEntry) => this._releaseCanvas(oldEntry?.canvas));
     return c;
   }
 
@@ -6895,7 +6963,12 @@ export class RendererEngine {
     }
     if (layer.type === 'text' || layer.type === 'shape') {
       const c = this.getOrRasterizeVectorLayer(layer, frame, isExport);
-      return { el: c, w: c.width, h: c.height, token: c._mfVersion || 1 };
+      return {
+        el: c,
+        w: c._mfLogicalW || c.width,
+        h: c._mfLogicalH || c.height,
+        token: c._mfVersion || 1
+      };
     }
     return null;
   }
@@ -10196,15 +10269,17 @@ export class RendererEngine {
       }
 
       const tf = this.resolveEffectiveTransform(l, frame, true);
-      if (l.type === 'text' && l.textProps) {
+      let cachedRaster = this.rasterCache.get(l.id) || this.rasterCache.get(`${l.id}__charfb`);
+      const mCached = l.type === 'text' ? this._charMeasureCache?.get(l.id) : null;
+      if (l.type === 'text' && l.textProps && !cachedRaster && !mCached) {
         this.getOrRasterizeVectorLayer(l, frame, false);
+        cachedRaster = this.rasterCache.get(l.id) || this.rasterCache.get(`${l.id}__charfb`);
       }
-      const cachedRaster = this.rasterCache.get(l.id);
       const baseW = l.type === 'text'
-        ? Math.max(32, cachedRaster?.contentW || l.width || 120)
+        ? Math.max(32, cachedRaster?.contentW || mCached?.w || l.width || 120)
         : Math.max(l.width || 300, cachedRaster?.contentW || 0);
       const baseH = l.type === 'text'
-        ? Math.max(32, cachedRaster?.contentH || l.height || 64)
+        ? Math.max(32, cachedRaster?.contentH || mCached?.h || l.height || 64)
         : Math.max(l.height || 200, cachedRaster?.contentH || 0);
 
       let model = Mat4.identity();

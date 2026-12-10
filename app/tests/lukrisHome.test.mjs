@@ -855,3 +855,32 @@ test('Video import and proxy progress report real stages and retain clear error 
   assert.ok(panelsSrc.includes('Proxy gagal:'));
   assert.ok(studioCss.includes('.mf-media-card.is-error'));
 });
+
+test('Sidebar includes UI New button and PhysicalUiPage wires bundled WebGPU module with lifecycle cleanup', async () => {
+  const { renderSidebar } = await import('../src/main/assets/www/js/home/components/sidebar/Sidebar.js');
+  const sidebarEl = { innerHTML: '' };
+  renderSidebar(sidebarEl, {
+    activeRoute: 'ui-new',
+    counts: { all: 0, favorites: 0, trash: 0 },
+    profile: { name: 'Lukris', plan: 'Studio', initials: 'LU' },
+    collapsed: false
+  });
+  assert.ok(sidebarEl.innerHTML.includes('data-nav="ui-new"'));
+  assert.ok(sidebarEl.innerHTML.includes('UI New'));
+
+  const homeModSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/home/homeModule.js'), 'utf8');
+  const pageSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/home/pages/PhysicalUiPage.js'), 'utf8');
+  const indexHtml = fs.readFileSync(path.resolve('app/src/main/assets/www/index.html'), 'utf8');
+  const rendererSrc = fs.readFileSync(path.resolve('physical-ui/renderer.ts'), 'utf8');
+
+  assert.ok(homeModSrc.includes("'ui-new'"));
+  assert.ok(homeModSrc.includes('_teardownActivePage()'));
+  assert.ok(homeModSrc.includes("addEventListener('pagehide'"));
+  assert.ok(pageSrc.includes('mountPhysicalUi'));
+  assert.ok(pageSrc.includes('handle?.unmount?.()'));
+  assert.ok(indexHtml.includes('./vendor/physical-ui/physical-ui.bundle.css'));
+  assert.ok(rendererSrc.includes('dc?.destroy()'));
+  assert.ok(rendererSrc.includes('gpu?.dispose()'));
+  assert.ok(fs.existsSync(path.resolve('app/src/main/assets/www/vendor/physical-ui/physical-ui.bundle.js')));
+  assert.ok(fs.existsSync(path.resolve('app/src/main/assets/www/vendor/physical-ui/physical-ui.bundle.css')));
+});

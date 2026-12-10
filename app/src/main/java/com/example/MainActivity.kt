@@ -153,6 +153,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var projectFolderSync: ProjectFolderSyncHelper
     private lateinit var audioLibraryManager: AudioLibraryManager
     private lateinit var stickerLibraryManager: StickerLibraryManager
+    private lateinit var pixabayLibraryManager: PixabayLibraryManager
     private lateinit var mp4Exporter: NativeMp4Exporter
     private lateinit var videoProxyWorker: VideoProxyWorker
     private lateinit var nativeVideoAnalyzer: NativeVideoAnalyzer
@@ -172,6 +173,17 @@ class MainActivity : ComponentActivity() {
     private val isRecordingVoiceover = AtomicBoolean(false)
     private var voiceoverJob: Job? = null
     private var textToSpeech: TextToSpeech? = null
+
+    private fun resolveConfiguredPixabayApiKey(): String {
+        if (::pixabayLibraryManager.isInitialized) {
+            val savedCustom = pixabayLibraryManager.getSavedCustomApiKey()
+            if (PixabayLibraryManager.isValidApiKey(savedCustom)) return savedCustom
+        }
+        val fromSecretsFile = PixabayLibraryManager.sanitizeApiKey(BuildConfig.PIXABAY_API_KEY)
+        if (PixabayLibraryManager.isValidApiKey(fromSecretsFile)) return fromSecretsFile
+        val fromEnv = PixabayLibraryManager.sanitizeApiKey(BuildConfig.PIXABAY_API_KEY_ENV)
+        return if (PixabayLibraryManager.isValidApiKey(fromEnv)) fromEnv else ""
+    }
     @Volatile
     private var ttsReady: Boolean = false
     private var isFullviewMode by mutableStateOf(false)
@@ -454,6 +466,9 @@ class MainActivity : ComponentActivity() {
         projectFolderSync = ProjectFolderSyncHelper(applicationContext, storageHelper)
         audioLibraryManager = AudioLibraryManager(applicationContext, storageHelper)
         stickerLibraryManager = StickerLibraryManager(applicationContext, storageHelper)
+        pixabayLibraryManager = PixabayLibraryManager(applicationContext, storageHelper) {
+            resolveConfiguredPixabayApiKey()
+        }
         ioScope.launch(Dispatchers.IO) {
             projectFolderSync.ensureLukrisFolderExists()
         }
@@ -1220,9 +1235,31 @@ class MainActivity : ComponentActivity() {
         fun isAndroidNative(): Boolean = true
 
         @JavascriptInterface
-        fun getPixabayApiKey(): String {
-            val raw = BuildConfig.PIXABAY_API_KEY.trim()
-            return if (raw.isEmpty() || raw == "your_pixabay_api_key_here") "" else raw
+        fun getPixabayApiKey(): String = resolveConfiguredPixabayApiKey()
+
+        @JavascriptInterface
+        fun hasPixabayApiKey(): Boolean = resolveConfiguredPixabayApiKey().isNotEmpty()
+
+        @JavascriptInterface
+        fun hasSavedCustomPixabayApiKey(): Boolean {
+            return ::pixabayLibraryManager.isInitialized &&
+                pixabayLibraryManager.getSavedCustomApiKey().isNotEmpty()
+        }
+
+        @JavascriptInterface
+        fun setPixabayApiKey(rawKey: String): String {
+            if (!::pixabayLibraryManager.isInitialized) {
+                return JSONObject().put("ok", false).put("error", "Pixabay manager belum siap").toString()
+            }
+            return pixabayLibraryManager.saveCustomApiKey(rawKey).toString()
+        }
+
+        @JavascriptInterface
+        fun clearPixabayApiKey(): String {
+            if (!::pixabayLibraryManager.isInitialized) {
+                return JSONObject().put("ok", false).put("error", "Pixabay manager belum siap").toString()
+            }
+            return pixabayLibraryManager.clearCustomApiKey().toString()
         }
 
         @JavascriptInterface
@@ -1395,8 +1432,15 @@ class MainActivity : ComponentActivity() {
             return try {
                 projectFolderSync.getStatusJson().toString()
             } catch (_: Exception) {
-                "{\"folderPresent\":false,\"hasFolderAccess\":false,\"hasReadableListing\":false,\"needsFolderGrant\":true,\"folderLabel\":\"Documents/Lukris\",\"defaultMirrorPath\":\"Documents/Lukris\"}"
+                "{\"folderPresent\":false,\"hasFolderAccess\":false,\"hasReadableListing\":false,\"needsFolderGrant\":false,\"isReinstallDetected\":false,\"shouldAutoPromptFolderGrant\":false,\"folderLabel\":\"Documents/Lukris\",\"defaultMirrorPath\":\"Documents/Lukris\"}"
             }
+        }
+
+        @JavascriptInterface
+        fun markLukrisFolderPromptShown() {
+            try {
+                projectFolderSync.markAutoPromptShown()
+            } catch (_: Exception) {}
         }
 
         @JavascriptInterface
@@ -1410,6 +1454,7 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun requestLukrisFolderAccess() {
+            projectFolderSync.markAutoPromptShown()
             runOnUiThread {
                 try {
                     pickLukrisFolderLauncher.launch(projectFolderSync.buildInitialLukrisDocumentsUri())
@@ -2306,6 +2351,78 @@ class MainActivity : ComponentActivity() {
                 val idLit = JSONObject.quote(reqId)
                 val dataLit = resJson.toString()
                 evalJs("window.__mfNative && window.__mfNative.onStickerBridgeResult && window.__mfNative.onStickerBridgeResult($idLit, $dataLit);")
+            }
+        }
+
+        @JavascriptInterface
+        fun searchPixabayMediaAsync(
+            reqId: String,
+            mediaType: String,
+            query: String,
+            orientation: String,
+            page: Int,
+            subType: String
+        ) {
+            ioScope.launch {
+                val resJson = withContext(Dispatchers.IO) {
+                    if (!::pixabayLibraryManager.isInitialized) {
+                        JSONObject().put("ok", false).put("error", "Pustaka Pixabay belum siap")
+                    } else {
+                        pixabayLibraryManager.searchPixabayMedia(mediaType, query, orientation, page, subType)
+                    }
+                }
+                val idLit = JSONObject.quote(reqId)
+                val dataLit = resJson.toString()
+                evalJs("window.__mfNative && window.__mfNative.onPixabaySearchResult && window.__mfNative.onPixabaySearchResult($idLit, $dataLit);")
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadPixabayAssetAsync(reqId: String, itemJson: String) {
+            val pxId = try {
+                val o = JSONObject(itemJson)
+                o.optString("pixabayId", o.optString("id", ""))
+            } catch (_: Exception) { "" }
+            val reqLit = JSONObject.quote(reqId)
+            val pxLit = JSONObject.quote(pxId)
+            ioScope.launch {
+                val resJson = withContext(Dispatchers.IO) {
+                    if (!::pixabayLibraryManager.isInitialized) {
+                        JSONObject().put("ok", false).put("error", "Pustaka Pixabay belum siap")
+                    } else {
+                        pixabayLibraryManager.downloadPixabayAsset(itemJson) { pct ->
+                            evalJs("window.__mfNative && window.__mfNative.onPixabayDownloadProgress && window.__mfNative.onPixabayDownloadProgress($reqLit, $pxLit, $pct);")
+                        }
+                    }
+                }
+                val dataLit = resJson.toString()
+                evalJs("window.__mfNative && window.__mfNative.onPixabayDownloadComplete && window.__mfNative.onPixabayDownloadComplete($reqLit, $dataLit);")
+            }
+        }
+
+        @JavascriptInterface
+        fun listDownloadedPixabayJson(): String {
+            return try {
+                if (!::pixabayLibraryManager.isInitialized) {
+                    "{\"ok\":false,\"images\":[],\"videos\":[]}"
+                } else {
+                    pixabayLibraryManager.listDownloadedPixabayMedia().toString()
+                }
+            } catch (_: Exception) {
+                "{\"ok\":false,\"images\":[],\"videos\":[]}"
+            }
+        }
+
+        @JavascriptInterface
+        fun deleteDownloadedPixabayMedia(mediaId: String): String {
+            return try {
+                if (!::pixabayLibraryManager.isInitialized) {
+                    "{\"ok\":false}"
+                } else {
+                    pixabayLibraryManager.deleteDownloadedPixabayMedia(mediaId).toString()
+                }
+            } catch (_: Exception) {
+                "{\"ok\":false}"
             }
         }
 

@@ -650,6 +650,10 @@ export const KeyframeEngine = {
     return list.find((k) => k.frame === f && (!exclude || !exclude.includes(k.presetTag))) || null;
   },
 
+  hasKeyframeAtFrame(target, prop, frame, opts = null) {
+    return Boolean(this.getKeyframeAtFrame(target, prop, frame, opts));
+  },
+
   hasAnyKeyframeAtFrame(layer, frame, opts = null) {
     const f = Math.round(frame);
     if (!layer?.keyframes) return false;
@@ -1444,15 +1448,23 @@ export const KeyframeEngine = {
     const outStart = Math.max(Math.round(layer.startFrame), Math.round(layer.endFrame) - dur);
     const outEnd = Math.round(layer.endFrame);
     const base = layer.transform || {};
-    const baseOp = base.opacity ?? 1;
-    const baseScaleX = base.scaleX ?? 1;
-    const baseScaleY = base.scaleY ?? 1;
-    const baseX = base.x ?? 0;
-    const baseY = base.y ?? 0;
-    const baseRot = base.rotation ?? 0;
-    const baseRotX = base.rotX ?? 0;
-    const baseRotY = base.rotY ?? 0;
-    const baseZ = base.z ?? 0;
+    const anchorF = cat === 'out' ? outStart : start;
+    const resolveManualBase = (prop, fallback) => {
+      const arr = layer.keyframes?.[prop];
+      if (Array.isArray(arr) && arr.some((k) => !k?.presetTag)) {
+        return this.getValueAtFrame(layer, prop, anchorF, fallback, { excludePresetTags: ['in', 'out', 'combo'] });
+      }
+      return base[prop] ?? fallback;
+    };
+    const baseOp = resolveManualBase('opacity', 1);
+    const baseScaleX = resolveManualBase('scaleX', 1);
+    const baseScaleY = resolveManualBase('scaleY', 1);
+    const baseX = resolveManualBase('x', 0);
+    const baseY = resolveManualBase('y', 0);
+    const baseRot = resolveManualBase('rotation', 0);
+    const baseRotX = resolveManualBase('rotX', 0);
+    const baseRotY = resolveManualBase('rotY', 0);
+    const baseZ = resolveManualBase('z', 0);
     const fullEnd = Math.round(layer.endFrame);
     const tagOpts = { presetTag: cat };
     const sk = (prop, f, val, easing = 'easeInOut') =>

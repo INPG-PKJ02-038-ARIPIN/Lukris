@@ -6,6 +6,7 @@ const PRIMARY_NAV = [
   { id: 'templates', label: 'Templates', icon: 'bi-grid-1x2', activeIcon: 'bi-grid-1x2-fill' },
   { id: 'library', label: 'My Assets', icon: 'bi-collection', activeIcon: 'bi-collection-fill' },
   { id: 'ai-tools', label: 'AI Tools', icon: 'bi-lightning-charge', activeIcon: 'bi-lightning-charge-fill' },
+  { id: 'ui-new', label: 'UI New', icon: 'bi-sliders2', activeIcon: 'bi-sliders2-vertical' },
   { id: 'favorites', label: 'Favorites', icon: 'bi-star', activeIcon: 'bi-star-fill', countKey: 'favorites' },
   { id: 'trash', label: 'Trash', icon: 'bi-trash3', activeIcon: 'bi-trash3-fill', countKey: 'trash' }
 ];

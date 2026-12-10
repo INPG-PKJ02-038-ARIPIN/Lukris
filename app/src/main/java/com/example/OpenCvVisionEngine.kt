@@ -1,6 +1,9 @@
 package com.example
 
+import android.graphics.Bitmap
+import android.graphics.Color
 import org.opencv.android.OpenCVLoader
+import org.opencv.android.Utils
 import org.opencv.calib3d.Calib3d
 import org.opencv.core.Core
 import org.opencv.core.CvType
@@ -10,6 +13,7 @@ import org.opencv.core.MatOfFloat
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
+import org.opencv.core.Rect
 import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.core.TermCriteria
@@ -1587,6 +1591,110 @@ object OpenCvVisionEngine {
         fun release() {
             prevMat?.release()
             prevMat = null
+        }
+    }
+
+    /**
+     * Lightweight offline OpenCV GrabCut foreground/saliency segmentation fallback.
+     * Used only when ONNX models and ML Kit Subject Segmentation are unavailable.
+     * Returns an ARGB_8888 alpha mask bitmap matching [srcBmp] aspect ratio.
+     */
+    fun segmentForegroundMask(srcBmp: Bitmap): Bitmap? {
+        if (!isAvailable()) return null
+        if (srcBmp.isRecycled || srcBmp.width < 16 || srcBmp.height < 16) return null
+
+        val maxSide = 192
+        val scale = min(maxSide.toFloat() / max(1, srcBmp.width), maxSide.toFloat() / max(1, srcBmp.height))
+            .coerceAtMost(1f)
+        val w = max(24, (srcBmp.width * scale).roundToInt())
+        val h = max(24, (srcBmp.height * scale).roundToInt())
+        val workBmp = if (w == srcBmp.width && h == srcBmp.height) {
+            srcBmp
+        } else {
+            Bitmap.createScaledBitmap(srcBmp, w, h, true)
+        }
+
+        val rgba = Mat()
+        val rgb = Mat()
+        val mask = Mat(h, w, CvType.CV_8UC1, Scalar(Imgproc.GC_PR_BGD.toDouble()))
+        val bgModel = Mat()
+        val fgModel = Mat()
+        val softMask = Mat()
+
+        return try {
+            Utils.bitmapToMat(workBmp, rgba)
+            Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
+
+            // Seed center region as probable foreground and outer border as definite background
+            val padX = max(2, (w * 0.10).roundToInt())
+            val padY = max(2, (h * 0.10).roundToInt())
+            val coreX0 = max(padX + 1, (w * 0.24).roundToInt())
+            val coreY0 = max(padY + 1, (h * 0.20).roundToInt())
+            val coreX1 = min(w - padX - 1, (w * 0.76).roundToInt())
+            val coreY1 = min(h - padY - 1, (h * 0.82).roundToInt())
+
+            val maskBytes = ByteArray(w * h)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val idx = y * w + x
+                    maskBytes[idx] = when {
+                        x < padX || x >= w - padX || y < padY || y >= h - padY -> Imgproc.GC_BGD.toByte()
+                        x in coreX0 until coreX1 && y in coreY0 until coreY1 -> Imgproc.GC_PR_FGD.toByte()
+                        else -> Imgproc.GC_PR_BGD.toByte()
+                    }
+                }
+            }
+            mask.put(0, 0, maskBytes)
+
+            Imgproc.grabCut(rgb, mask, Rect(), bgModel, fgModel, 2, Imgproc.GC_INIT_WITH_MASK)
+
+            mask.get(0, 0, maskBytes)
+            val binBytes = ByteArray(w * h)
+            var fgCount = 0
+            for (i in maskBytes.indices) {
+                val m = maskBytes[i].toInt() and 0xFF
+                val isFg = m == Imgproc.GC_FGD || m == Imgproc.GC_PR_FGD
+                if (isFg) {
+                    binBytes[i] = 255.toByte()
+                    fgCount++
+                } else {
+                    binBytes[i] = 0
+                }
+            }
+            // Guard against degenerate empty mask
+            if (fgCount < (w * h) / 60) {
+                return null
+            }
+
+            softMask.create(h, w, CvType.CV_8UC1)
+            softMask.put(0, 0, binBytes)
+            val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
+            try {
+                Imgproc.morphologyEx(softMask, softMask, Imgproc.MORPH_CLOSE, kernel)
+            } finally {
+                kernel.release()
+            }
+            Imgproc.GaussianBlur(softMask, softMask, Size(5.0, 5.0), 1.4)
+
+            softMask.get(0, 0, binBytes)
+            val pixels = IntArray(w * h)
+            for (i in pixels.indices) {
+                val a = binBytes[i].toInt() and 0xFF
+                pixels[i] = Color.argb(a, a, a, a)
+            }
+            Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { rgba.release() } catch (_: Throwable) {}
+            try { rgb.release() } catch (_: Throwable) {}
+            try { mask.release() } catch (_: Throwable) {}
+            try { bgModel.release() } catch (_: Throwable) {}
+            try { fgModel.release() } catch (_: Throwable) {}
+            try { softMask.release() } catch (_: Throwable) {}
+            if (workBmp !== srcBmp && !workBmp.isRecycled) {
+                try { workBmp.recycle() } catch (_: Throwable) {}
+            }
         }
     }
 }

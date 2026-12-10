@@ -8367,7 +8367,67 @@ test('ProjectManager.reconcileExternalSync preserves mirror projects before SAF 
   assert.equal(pm.projects[0].id, 'proj_reinstall_2');
 });
 
+test('Native Remove BG: ONNX (RVM/U2Netp/ISNet) + ML Kit Subject Segmentation + OpenCV fallback, GLES parity, and UI model manager', () => {
+  // 1. TimelineEngine defaults and cutout copy/paste include autoBgModel
+  const proj = createEmptyProject('RemoveBgOnnxProj', { width: 1080, height: 1920, fps: 30, durationSec: 6 });
+  const v1 = TimelineEngine.createMediaLayer(proj, { id: 'm_bg1', name: 'Subj1.mp4', type: 'video', width: 1080, height: 1920, durationMs: 3000 }, 0, { trackRole: 'main' });
+  const v2 = TimelineEngine.createMediaLayer(proj, { id: 'm_bg2', name: 'Subj2.mp4', type: 'video', width: 1080, height: 1920, durationMs: 3000 }, 90, { trackRole: 'main' });
+  assert.equal(v1.fx.autoBgModel, 'auto');
+  v1.fx.removeBgMode = 'auto';
+  v1.fx.autoBgModel = 'rvm_mobilenetv3';
+  v1.fx.autoBgSensitivity = 0.62;
+  v1.fx.autoBgFeather = 0.25;
+  v1.fx.chromaSpill = 0.7;
+  TimelineEngine.applyCopyStyleGroups(v1, v2, ['mask_cutout']);
+  assert.equal(v2.fx.removeBgMode, 'auto');
+  assert.equal(v2.fx.autoBgModel, 'rvm_mobilenetv3');
+  assert.equal(v2.fx.autoBgSensitivity, 0.62);
 
+  // 2. RendererEngine.buildNativeGpuScene emits aiSegThreshold & aiSegModel
+  const makeMockCanvas = (w = 320, h = 568) => {
+    const c = { width: w, height: h, style: {}, getBoundingClientRect: () => ({ width: w, height: h }) };
+    c.getContext = (t) => (t === '2d' ? { canvas: c, save() {}, restore() {}, clearRect() {}, fillRect() {} } : null);
+    return c;
+  };
+  const renderer = new RendererEngine(makeMockCanvas(), makeMockCanvas());
+  renderer.setGpuPreference(true, 'auto');
+  TimelineEngine.addToMainTrack(proj, v1);
+  const mediaMap = new Map([
+    ['m_bg1', { id: 'm_bg1', type: 'video', fileName: 'subj1.mp4', url: 'https://appassets.androidplatform.net/media/subj1.mp4', width: 1080, height: 1920, durationMs: 3000 }]
+  ]);
+  const offload = renderer.buildNativeGpuScene(proj, 15, mediaMap, false, true, true, { fullNative: true });
+  assert.equal(offload.scenePayload.layers.length, 1);
+  assert.equal(offload.scenePayload.layers[0].aiSegOn, true);
+  assert.equal(offload.scenePayload.layers[0].aiSegModel, 'rvm_mobilenetv3');
+  assert.ok(Math.abs(offload.scenePayload.layers[0].aiSegThreshold - 0.62) < 1e-4);
 
+  // 3. Kotlin/Gradle/Shader/UI source contracts (selfie segmenter completely replaced)
+  const toml = fs.readFileSync('gradle/libs.versions.toml', 'utf8');
+  const appGradle = fs.readFileSync('app/build.gradle.kts', 'utf8');
+  const manifest = fs.readFileSync('app/src/main/AndroidManifest.xml', 'utf8');
+  const nativeAi = fs.readFileSync('app/src/main/java/com/example/NativeAiProcessor.kt', 'utf8');
+  const onnxEngine = fs.readFileSync('app/src/main/java/com/example/OnnxBgRemovalEngine.kt', 'utf8');
+  const previewKt = fs.readFileSync('app/src/main/java/com/example/NativeGpuPreviewView.kt', 'utf8');
+  const exportKt = fs.readFileSync('app/src/main/java/com/example/DirectGlExportEngine.kt', 'utf8');
+  const mainAct = fs.readFileSync('app/src/main/java/com/example/MainActivity.kt', 'utf8');
+  const panelsJs = fs.readFileSync('app/src/main/assets/www/js/ui/panels.js', 'utf8');
 
+  assert.equal(toml.includes('segmentation-selfie'), false, 'Old SelfieSegmenter must be removed from version catalog');
+  assert.equal(appGradle.includes('segmentation.selfie'), false, 'Old SelfieSegmenter must be removed from app Gradle');
+  assert.ok(toml.includes('onnxruntime-android') && toml.includes('play-services-mlkit-subject-segmentation'));
+  assert.ok(manifest.includes('subject_segment'));
 
+  assert.equal(nativeAi.includes('SelfieSegmenter'), false, 'Old SelfieSegmenter must be removed from NativeAiProcessor.kt');
+  assert.ok(nativeAi.includes('SubjectSegmentation') && nativeAi.includes('OnnxBgRemovalEngine'));
+  assert.ok(nativeAi.includes('OpenCvVisionEngine.segmentForegroundMask'));
+  assert.ok(nativeAi.includes('fun precomputeVideoMasksAsync('));
+
+  assert.ok(onnxEngine.includes('rvm_mobilenetv3_fp32.onnx'));
+  assert.ok(onnxEngine.includes('u2netp.onnx'));
+  assert.ok(onnxEngine.includes('isnet-general-use.onnx'));
+
+  assert.ok(previewKt.includes('uniform float uAiMaskThreshold;') && previewKt.includes('layer.aiSegModel'));
+  assert.ok(exportKt.includes('uniform float uAiMaskThreshold;') && exportKt.includes('l.aiSegModel'));
+  assert.ok(mainAct.includes('fun downloadAiBgModelAsync(') && mainAct.includes('fun precomputeVideoAiMasksAsync('));
+  assert.ok(panelsJs.includes('id="fxAutoBgModel"') && panelsJs.includes('data-ai-dl-model=') && panelsJs.includes('id="btnAutoBgPrebake"'));
+});

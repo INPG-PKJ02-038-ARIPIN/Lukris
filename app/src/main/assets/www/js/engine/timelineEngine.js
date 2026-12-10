@@ -142,6 +142,7 @@ export function createBaseLayer(type, name, project, overrides = {}) {
       chromaSmoothness: 0.12,
       chromaSpill: 0.5,
       removeBgMode: overrides.fx?.chromaEnabled ? 'chroma' : 'none',
+      autoBgModel: overrides.fx?.autoBgModel || 'auto',
       autoBgSensitivity: 0.48,
       autoBgFeather: 0.35,
       autoBgInvert: false,
@@ -2757,7 +2758,7 @@ export const TimelineEngine = {
       if (!targetLayer.fx) targetLayer.fx = {};
       const cutoutFxKeys = [
         'chromaEnabled', 'chromaColor', 'chromaSimilarity', 'chromaIntensity', 'chromaSmoothness', 'chromaSpill',
-        'removeBgMode', 'autoBgSensitivity', 'autoBgFeather', 'autoBgInvert'
+        'removeBgMode', 'autoBgModel', 'autoBgSensitivity', 'autoBgFeather', 'autoBgInvert'
       ];
       for (const k of cutoutFxKeys) {
         if (srcFx[k] !== undefined) {

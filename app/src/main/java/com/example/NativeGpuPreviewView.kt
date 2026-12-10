@@ -168,6 +168,8 @@ class NativeGpuPreviewView(
         val aiSegOn: Boolean = false,
         val aiSegFeather: Float = 0.08f,
         val aiSegInvert: Boolean = false,
+        val aiSegThreshold: Float = 0.48f,
+        val aiSegModel: String = "auto",
         val particles: List<MotionSubPassSpec>? = null
     ) {
         fun isPlainPass(): Boolean = NativePlaybackHelpers.isPlainShaderPass(
@@ -1291,6 +1293,7 @@ class NativeGpuPreviewView(
         val uAiMaskTex = GLES20.glGetUniformLocation(prog, "uAiMaskTex")
         val uAiMaskOn = GLES20.glGetUniformLocation(prog, "uAiMaskOn")
         val uAiMaskFeather = GLES20.glGetUniformLocation(prog, "uAiMaskFeather")
+        val uAiMaskThreshold = GLES20.glGetUniformLocation(prog, "uAiMaskThreshold")
         val uAiMaskInvert = GLES20.glGetUniformLocation(prog, "uAiMaskInvert")
         val uAlpha = GLES20.glGetUniformLocation(prog, "uAlpha")
         val uPremul = GLES20.glGetUniformLocation(prog, "uPremul")
@@ -3098,6 +3101,8 @@ class NativeGpuPreviewView(
             aiSegOn = lo.optBoolean("aiSegOn", false),
             aiSegFeather = lo.optDouble("aiSegFeather", 0.08).toFloat(),
             aiSegInvert = lo.optBoolean("aiSegInvert", false),
+            aiSegThreshold = lo.optDouble("aiSegThreshold", 0.48).toFloat(),
+            aiSegModel = lo.optString("aiSegModel", "auto"),
             particles = particles
         )
     }
@@ -4101,6 +4106,7 @@ class NativeGpuPreviewView(
             uniform sampler2D uAiMaskTex;
             uniform float uAiMaskOn;
             uniform float uAiMaskFeather;
+            uniform float uAiMaskThreshold;
             uniform float uAiMaskInvert;
             uniform float uAlpha;
             uniform float uPremul;
@@ -4547,8 +4553,14 @@ class NativeGpuPreviewView(
                 if (uAiMaskOn > 0.5) {
                     float rawSeg = texture2D(uAiMaskTex, clamp(vLayerUv, 0.0, 1.0)).a;
                     float segSoft = clamp(uAiMaskFeather, 0.005, 0.45);
-                    float segAlpha = smoothstep(0.5 - segSoft, 0.5 + segSoft, rawSeg);
+                    float segThr = clamp(uAiMaskThreshold, 0.05, 0.95);
+                    float segAlpha = smoothstep(max(0.0, segThr - segSoft), min(1.0, segThr + segSoft), rawSeg);
                     if (uAiMaskInvert > 0.5) segAlpha = 1.0 - segAlpha;
+                    if (uChromaSpill > 0.005 && segAlpha > 0.005 && segAlpha < 0.96) {
+                        float avgL = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+                        float edgeDeFringe = clamp(uChromaSpill * (1.0 - segAlpha) * 0.85, 0.0, 0.92);
+                        c.rgb = mix(c.rgb, vec3(avgL), edgeDeFringe);
+                    }
                     c.a *= segAlpha;
                 }
 
@@ -5719,7 +5731,7 @@ class NativeGpuPreviewView(
         val ai = aiProcessor ?: return null
         val isImg = layer.type == "image"
         if (!isImg && layer.type != "video") return null
-        val key = ai.cacheKey(layer.mediaId, layer.timeMs, isImg)
+        val key = ai.cacheKey(layer.mediaId, layer.timeMs, isImg, layer.aiSegModel)
         val cached = ai.getCachedMask(key)
         val entry = aiMaskTextures.getOrPut(layer.id) { AiMaskTexEntry() }
         if (cached != null && !cached.isRecycled) {
@@ -5739,7 +5751,7 @@ class NativeGpuPreviewView(
             }
             return if (entry.texId != 0) entry.texId else null
         } else {
-            ai.requestMaskAsync(key, layer.mediaId, layer.fileName, layer.timeMs, isImg) {
+            ai.requestMaskAsync(key, layer.mediaId, layer.fileName, layer.timeMs, isImg, layer.aiSegModel) {
                 lastRenderedSceneJson = null
                 sceneContentDirty.set(true)
                 requestRenderOnGlThread()
@@ -5822,6 +5834,7 @@ class NativeGpuPreviewView(
         GLES20.glUniform1f(u.uSuperRes, 0f)
         GLES20.glUniform1f(u.uLutOn, 0f)
         GLES20.glUniform1f(u.uAiMaskOn, 0f)
+        if (u.uAiMaskThreshold >= 0) GLES20.glUniform1f(u.uAiMaskThreshold, 0.48f)
         GLES20.glUniform1f(u.uBlur, 0f)
         GLES20.glUniform1f(u.uVignette, 0f)
         GLES20.glUniform1f(u.uGrain, 0f)
@@ -5938,10 +5951,12 @@ class NativeGpuPreviewView(
         if (aiMaskActive) {
             GLES20.glUniform1f(u.uAiMaskOn, 1f)
             GLES20.glUniform1f(u.uAiMaskFeather, layer.aiSegFeather)
+            if (u.uAiMaskThreshold >= 0) GLES20.glUniform1f(u.uAiMaskThreshold, layer.aiSegThreshold)
             GLES20.glUniform1f(u.uAiMaskInvert, if (layer.aiSegInvert) 1f else 0f)
         } else {
             GLES20.glUniform1f(u.uAiMaskOn, 0f)
             GLES20.glUniform1f(u.uAiMaskFeather, 0.08f)
+            if (u.uAiMaskThreshold >= 0) GLES20.glUniform1f(u.uAiMaskThreshold, 0.48f)
             GLES20.glUniform1f(u.uAiMaskInvert, 0f)
         }
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)

@@ -3243,7 +3243,7 @@ export class PanelsUI {
         lutKey: 'none', lutIntensity: 1.0, lutCubeText: '',
         hsl: Array.from({ length: 8 }, () => [0, 0, 0]),
         chromaEnabled: false, chromaColor: '#00FF00', chromaSimilarity: 0.35, chromaIntensity: 1.0, chromaSmoothness: 0.12, chromaSpill: 0.5,
-        removeBgMode: 'none', autoBgSensitivity: 0.48, autoBgFeather: 0.35, autoBgInvert: false
+        removeBgMode: 'none', autoBgModel: 'auto', autoBgSensitivity: 0.48, autoBgFeather: 0.35, autoBgInvert: false
       };
     }
     if (layer.fx.chromaIntensity === undefined) layer.fx.chromaIntensity = 1.0;
@@ -3255,6 +3255,7 @@ export class PanelsUI {
     if (layer.fx.outlineWidth === undefined) layer.fx.outlineWidth = 0;
     if (!layer.fx.outlineColor) layer.fx.outlineColor = '#FFFFFF';
     if (!layer.fx.removeBgMode) layer.fx.removeBgMode = layer.fx.chromaEnabled ? 'chroma' : 'none';
+    if (!layer.fx.autoBgModel) layer.fx.autoBgModel = 'auto';
     if (layer.fx.autoBgSensitivity === undefined) layer.fx.autoBgSensitivity = 0.48;
     if (layer.fx.autoBgFeather === undefined) layer.fx.autoBgFeather = 0.35;
     if (layer.fx.autoBgInvert === undefined) layer.fx.autoBgInvert = false;
@@ -6053,9 +6054,33 @@ export class PanelsUI {
           </div>
 
           ${removeBgMode === 'auto' ? `
-            <div class="d-flex justify-content-between align-items-center mb-2">
-              <span class="text-secondary" style="font-size:0.68rem;">Auto-isolates foreground subject from background</span>
-              <button id="btnAutoBgRefresh" type="button" class="btn btn-xs btn-outline-info py-0 px-2">Re-analyze</button>
+            <div class="d-flex justify-content-between align-items-center gap-2 mb-2">
+              <span class="text-secondary" style="font-size:0.68rem;">Segmentasi AI on-device (ONNX + Subject ML Kit + OpenCV)</span>
+              <div class="d-flex gap-1 flex-shrink-0">
+                ${layer.type === 'video' ? `<button id="btnAutoBgPrebake" type="button" class="btn btn-xs btn-outline-success py-0 px-2">Pre-bake Video</button>` : ''}
+                <button id="btnAutoBgRefresh" type="button" class="btn btn-xs btn-outline-info py-0 px-2">Re-analyze</button>
+              </div>
+            </div>
+            <div class="mb-2">
+              <label class="form-label mb-1" style="font-size:0.70rem;">Model AI Matting</label>
+              <select id="fxAutoBgModel" class="form-select form-select-sm">
+                <option value="auto" ${(fx.autoBgModel || 'auto') === 'auto' ? 'selected' : ''}>Auto Pintar (Rekomendasi)</option>
+                <option value="rvm_mobilenetv3" ${fx.autoBgModel === 'rvm_mobilenetv3' ? 'selected' : ''}>RVM Video (Anti-Flicker Manusia)</option>
+                <option value="u2netp" ${fx.autoBgModel === 'u2netp' ? 'selected' : ''}>U-2-Netp Lite (Cepat &amp; Objek)</option>
+                <option value="isnet_general" ${fx.autoBgModel === 'isnet_general' ? 'selected' : ''}>IS-Net HD (Rambut &amp; Objek Detail)</option>
+                <option value="mlkit_subject" ${fx.autoBgModel === 'mlkit_subject' ? 'selected' : ''}>Subject ML Kit (Bawaan)</option>
+                <option value="opencv_saliency" ${fx.autoBgModel === 'opencv_saliency' ? 'selected' : ''}>OpenCV Offline (Fallback)</option>
+              </select>
+            </div>
+            ${this._buildAiBgModelManagerHtml(fx.autoBgModel || 'auto')}
+            <div id="aiPrebakeStatusWrap" class="${this.app?.aiMaskPrebakeActive ? '' : 'd-none'} mb-2 p-1 rounded border border-success-subtle bg-black bg-opacity-25">
+              <div class="d-flex justify-content-between align-items-center" style="font-size:0.66rem;">
+                <span class="text-success-emphasis" id="aiPrebakeLabel">${this.app?.aiMaskPrebakeLabel || 'Pre-baking matte video...'}</span>
+                <span class="text-secondary" id="aiPrebakePct">${Math.round((this.app?.aiMaskPrebakePct || 0) * 100)}%</span>
+              </div>
+              <div class="progress mt-1" style="height:4px;">
+                <div id="aiPrebakeBar" class="progress-bar bg-success" style="width:${Math.round((this.app?.aiMaskPrebakePct || 0) * 100)}%"></div>
+              </div>
             </div>
             <div class="row g-2 mb-2">
               <div class="col-4">
@@ -6399,7 +6424,7 @@ export class PanelsUI {
           lutKey: 'none', lutIntensity: 1.0, lutCubeText: '',
           hsl: Array.from({ length: 8 }, () => [0, 0, 0]),
           chromaEnabled: false, chromaColor: '#00FF00', chromaSimilarity: 0.35, chromaIntensity: 1.0, chromaSmoothness: 0.12, chromaSpill: 0.5,
-          removeBgMode: 'none', autoBgSensitivity: 0.48, autoBgFeather: 0.35, autoBgInvert: false
+          removeBgMode: 'none', autoBgModel: 'auto', autoBgSensitivity: 0.48, autoBgFeather: 0.35, autoBgInvert: false
         });
         layer.blendMode = 'normal';
       });
@@ -6448,14 +6473,19 @@ export class PanelsUI {
             report(25, 'Menganalisis subjek & tepi...');
             this.app.mutateProject(() => {
               fx.removeBgMode = 'auto';
+              fx.autoBgModel = fx.autoBgModel || 'auto';
               fx.chromaEnabled = false;
               fx.autoBgSensitivity = fx.autoBgSensitivity ?? 0.48;
               fx.autoBgFeather = fx.autoBgFeather ?? 0.35;
               this.app.renderer?.autoBgCache?.delete(layer.id);
+              window.AndroidBridge?.clearAiMaskCache?.();
             });
             report(72, 'Merender alpha matte...');
             await new Promise((r) => setTimeout(r, 16));
             this.app.renderPreview();
+            if (layer.type === 'video') {
+              this._triggerVideoAiPrebake(layer, fx);
+            }
             report(100, 'Background dihapus');
           }, 'Menyiapkan segmentasi AI...');
         } else {
@@ -6467,18 +6497,69 @@ export class PanelsUI {
         this.renderAdjustPanel({ force: true });
       };
     });
+    body.querySelector('#fxAutoBgModel')?.addEventListener('change', (e) => {
+      const nextModel = e.target.value || 'auto';
+      this.app.mutateProject(() => {
+        fx.autoBgModel = nextModel;
+        this.app.renderer?.autoBgCache?.delete(layer.id);
+        window.AndroidBridge?.clearAiMaskCache?.();
+      });
+      const models = this._getNativeAiModelsStatus().onnxModels || [];
+      const found = models.find((m) => m.id === nextModel);
+      if (found && !found.downloaded) {
+        this.app.showToast(`Model ${found.title} belum diunduh — klik Unduh di bawah untuk mengaktifkannya.`);
+      }
+      this.renderAdjustPanel({ force: true });
+    });
+    body.querySelectorAll('[data-ai-dl-model]').forEach((btn) => {
+      btn.onclick = () => {
+        const modelId = btn.dataset.aiDlModel;
+        if (!modelId) return;
+        if (typeof window.AndroidBridge?.downloadAiBgModelAsync !== 'function') {
+          this.app.showToast('Unduhan model ONNX hanya tersedia pada perangkat Android.');
+          return;
+        }
+        if (!this.app.aiModelDownloadState) this.app.aiModelDownloadState = {};
+        this.app.aiModelDownloadState[modelId] = { modelId, status: 'downloading', progress: 0.02 };
+        window.AndroidBridge.downloadAiBgModelAsync(modelId);
+        this.renderAdjustPanel({ force: true });
+      };
+    });
+    body.querySelectorAll('[data-ai-del-model]').forEach((btn) => {
+      btn.onclick = () => {
+        const modelId = btn.dataset.aiDelModel;
+        if (!modelId) return;
+        const ok = window.AndroidBridge?.deleteAiBgModel?.(modelId);
+        if (ok) {
+          if (this.app.aiModelDownloadState) delete this.app.aiModelDownloadState[modelId];
+          this.app.renderer?.autoBgCache?.delete(layer.id);
+          window.AndroidBridge?.clearAiMaskCache?.();
+          this.app.renderPreview();
+          this.app.showToast('Model AI lokal dihapus');
+          this.renderAdjustPanel({ force: true });
+        }
+      };
+    });
+    body.querySelector('#btnAutoBgPrebake')?.addEventListener('click', () => {
+      this._triggerVideoAiPrebake(layer, fx);
+    });
     body.querySelector('#btnAutoBgRefresh')?.addEventListener('click', async () => {
       if (this.app.taskQueue) {
         await this.app.taskQueue.enqueue('Analisis Ulang Background', async (report) => {
           report(35, 'Membersihkan cache matte...');
           this.app.renderer?.autoBgCache?.delete(layer.id);
+          window.AndroidBridge?.clearAiMaskCache?.();
           await new Promise((r) => setTimeout(r, 16));
           report(80, 'Merender frame...');
           this.app.renderPreview();
+          if (layer.type === 'video') {
+            this._triggerVideoAiPrebake(layer, fx);
+          }
           report(100, 'Selesai');
         }, 'Memproses ulang...');
       } else {
         this.app.renderer?.autoBgCache?.delete(layer.id);
+        window.AndroidBridge?.clearAiMaskCache?.();
         this.app.renderPreview();
       }
       this.app.showToast('Re-analyzed subject & background');
@@ -6497,6 +6578,98 @@ export class PanelsUI {
       this.bindChromaKeyCardEvents(body, layer, fx, { onRefresh: () => this.renderAdjustPanel({ force: true }) });
     }
     this.bindLayerMotionBlurEvents(body, layer);
+  }
+
+  _getNativeAiModelsStatus() {
+    try {
+      const raw = window.AndroidBridge?.getAiBgModelsStatusJson?.();
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.onnxModels)) return parsed;
+      }
+    } catch (_e) {}
+    return {
+      onnxModels: [
+        { id: 'rvm_mobilenetv3', title: 'RVM Video', subtitle: 'Temporal anti-flicker video manusia (~14 MB)', approxMb: 14.3, downloaded: false, downloading: false },
+        { id: 'u2netp', title: 'U-2-Netp Lite', subtitle: 'Cepat untuk foto, produk & objek (~4.7 MB)', approxMb: 4.7, downloaded: false, downloading: false },
+        { id: 'isnet_general', title: 'IS-Net HD', subtitle: 'Presisi tinggi rambut, bulu & objek (~176 MB)', approxMb: 176.0, downloaded: false, downloading: false }
+      ],
+      hasOpenCvFallback: true,
+      hasMlKitSubject: true
+    };
+  }
+
+  _buildAiBgModelManagerHtml(selectedModel) {
+    const status = this._getNativeAiModelsStatus();
+    const dlState = this.app?.aiModelDownloadState || {};
+    const models = status.onnxModels || [];
+    if (!models.length) return '';
+    const rows = models.map((m) => {
+      const st = dlState[m.id];
+      const isDl = m.downloading || st?.status === 'downloading' || st?.status === 'verifying';
+      const pct = Math.max(2, Math.min(99, Math.round((st?.progress || 0) * 100)));
+      const isReady = Boolean(m.downloaded || st?.status === 'ready');
+      const highlight = selectedModel === m.id ? 'border-success' : 'border-secondary-subtle';
+      const badge = isDl
+        ? `<span class="badge bg-info text-dark" style="font-size:0.60rem;">${st?.status === 'verifying' ? 'Verifikasi' : `${pct}%`}</span>`
+        : isReady
+          ? `<span class="badge bg-success text-dark" style="font-size:0.60rem;">Siap</span>`
+          : `<span class="badge bg-secondary" style="font-size:0.60rem;">${Number(m.approxMb || 0).toFixed(1)} MB</span>`;
+      const actionBtn = isDl
+        ? `<button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" disabled>...</button>`
+        : isReady
+          ? `<button type="button" class="btn btn-xs btn-outline-danger py-0 px-2" data-ai-del-model="${m.id}" title="Hapus file model">Hapus</button>`
+          : `<button type="button" class="btn btn-xs btn-outline-success py-0 px-2" data-ai-dl-model="${m.id}">Unduh</button>`;
+      return `
+        <div class="p-1 rounded border ${highlight} bg-black bg-opacity-25">
+          <div class="d-flex justify-content-between align-items-center gap-1">
+            <div class="min-w-0">
+              <div class="d-flex align-items-center gap-1">
+                <span class="fw-semibold text-light" style="font-size:0.68rem;">${m.title}</span>
+                ${badge}
+              </div>
+              <div class="text-secondary text-truncate" style="font-size:0.61rem;">${m.subtitle || ''}</div>
+            </div>
+            ${actionBtn}
+          </div>
+          <div class="progress mt-1 ${isDl ? '' : 'd-none'}" data-ai-model-progress="${m.id}" style="height:3px;">
+            <div class="progress-bar bg-info" style="width:${pct}%"></div>
+          </div>
+        </div>`;
+    }).join('');
+    return `
+      <div class="mb-2 d-flex flex-column gap-1">
+        <div class="d-flex justify-content-between align-items-center">
+          <span class="text-secondary" style="font-size:0.65rem;">Model ONNX On-Device (sekali unduh, berjalan offline)</span>
+        </div>
+        ${rows}
+      </div>`;
+  }
+
+  _triggerVideoAiPrebake(layer, fx) {
+    if (!layer || layer.type !== 'video') return;
+    if (typeof window.AndroidBridge?.precomputeVideoAiMasksAsync !== 'function') return;
+    const media = this.app?.project?.media?.find((m) => m.id === layer.mediaId);
+    if (!media) return;
+    const fps = this.app?.project?.fps || 30;
+    const trimStartMs = Math.max(0, Math.round(((layer.trimStartFrames || 0) / fps) * 1000));
+    const durFrames = Math.max(1, (layer.endFrame || 30) - (layer.startFrame || 0));
+    const trimEndMs = trimStartMs + Math.round((durFrames / fps) * 1000);
+    const reqId = `prebake_${layer.id}_${Date.now()}`;
+    this.app.aiMaskPrebakeActive = true;
+    this.app.aiMaskPrebakeReqId = reqId;
+    this.app.aiMaskPrebakePct = 0.02;
+    this.app.aiMaskPrebakeLabel = 'Memproses matte video...';
+    const wrap = document.getElementById('aiPrebakeStatusWrap');
+    if (wrap) wrap.classList.remove('d-none');
+    window.AndroidBridge.precomputeVideoAiMasksAsync(reqId, JSON.stringify({
+      mediaId: media.id,
+      fileName: media.fileName || '',
+      proxyFileName: media.proxyReady ? (media.proxyFileName || '') : '',
+      trimStartMs,
+      trimEndMs,
+      modelId: fx?.autoBgModel || 'auto'
+    }));
   }
 
   renderMaskPanel(opts = {}) {

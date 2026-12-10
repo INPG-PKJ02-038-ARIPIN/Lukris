@@ -1913,7 +1913,72 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun clearAiMaskCache() {
             if (::nativeAiProcessor.isInitialized) {
-                nativeAiProcessor.clearMaskCache()
+                nativeAiProcessor.clearMaskCache(clearRecurrentState = true)
+            }
+        }
+
+        @JavascriptInterface
+        fun getAiBgModelsStatusJson(): String {
+            return try {
+                if (!::nativeAiProcessor.isInitialized) {
+                    "{\"onnxModels\":[],\"hasOpenCvFallback\":false,\"hasMlKitSubject\":true}"
+                } else {
+                    nativeAiProcessor.getModelsStatusJson()
+                }
+            } catch (_: Throwable) {
+                "{\"onnxModels\":[],\"hasOpenCvFallback\":false,\"hasMlKitSubject\":true}"
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadAiBgModelAsync(modelId: String) {
+            if (!::nativeAiProcessor.isInitialized) return
+            nativeAiProcessor.downloadModelAsync(modelId) { payload ->
+                val lit = JSONObject.quote(payload.toString())
+                evalJs("window.__mfNative && window.__mfNative.onAiModelDownloadProgress && window.__mfNative.onAiModelDownloadProgress(JSON.parse($lit));")
+            }
+        }
+
+        @JavascriptInterface
+        fun deleteAiBgModel(modelId: String): Boolean {
+            return try {
+                if (!::nativeAiProcessor.isInitialized) false
+                else nativeAiProcessor.deleteModel(modelId)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun precomputeVideoAiMasksAsync(reqId: String, paramsJson: String) {
+            if (!::nativeAiProcessor.isInitialized) return
+            try {
+                val obj = JSONObject(paramsJson)
+                val mediaId = obj.optString("mediaId", "")
+                val fileName = obj.optString("fileName", "")
+                val proxyFileName = obj.optString("proxyFileName", "")
+                val trimStartMs = obj.optLong("trimStartMs", 0L)
+                val trimEndMs = obj.optLong("trimEndMs", 0L)
+                val modelId = obj.optString("modelId", "auto")
+                nativeAiProcessor.precomputeVideoMasksAsync(
+                    requestId = reqId,
+                    mediaId = mediaId,
+                    fileName = fileName,
+                    proxyFileName = proxyFileName,
+                    trimStartMs = trimStartMs,
+                    trimEndMs = trimEndMs,
+                    modelId = modelId
+                ) { payload ->
+                    val lit = JSONObject.quote(payload.toString())
+                    evalJs("window.__mfNative && window.__mfNative.onAiMaskPrebakeProgress && window.__mfNative.onAiMaskPrebakeProgress(JSON.parse($lit));")
+                }
+            } catch (t: Throwable) {
+                val errPayload = JSONObject()
+                    .put("requestId", reqId)
+                    .put("status", "error")
+                    .put("message", t.message ?: "Parameter pre-bake tidak valid")
+                val lit = JSONObject.quote(errPayload.toString())
+                evalJs("window.__mfNative && window.__mfNative.onAiMaskPrebakeProgress && window.__mfNative.onAiMaskPrebakeProgress(JSON.parse($lit));")
             }
         }
 

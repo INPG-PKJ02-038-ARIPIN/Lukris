@@ -135,6 +135,8 @@ class DirectGlExportEngine(
         val aiSegOn: Boolean,
         val aiSegFeather: Float,
         val aiSegInvert: Boolean,
+        val aiSegThreshold: Float = 0.48f,
+        val aiSegModel: String = "auto",
         val particles: List<SubPass>? = null
     )
 
@@ -152,6 +154,7 @@ class DirectGlExportEngine(
         val uAiMaskTex = GLES20.glGetUniformLocation(prog, "uAiMaskTex")
         val uAiMaskOn = GLES20.glGetUniformLocation(prog, "uAiMaskOn")
         val uAiMaskFeather = GLES20.glGetUniformLocation(prog, "uAiMaskFeather")
+        val uAiMaskThreshold = GLES20.glGetUniformLocation(prog, "uAiMaskThreshold")
         val uAiMaskInvert = GLES20.glGetUniformLocation(prog, "uAiMaskInvert")
         val uAlpha = GLES20.glGetUniformLocation(prog, "uAlpha")
         val uPremul = GLES20.glGetUniformLocation(prog, "uPremul")
@@ -678,12 +681,12 @@ class DirectGlExportEngine(
         val ai = aiProcessor ?: return null
         val isImg = l.type == "image"
         if (!isImg && l.type != "video") return null
-        val key = ai.cacheKey(l.mediaId, l.timeMs, isImg)
+        val key = ai.cacheKey(l.mediaId, l.timeMs, isImg, l.aiSegModel)
         val existing = aiMaskTextures[l.id]
         if (existing != null && existing.first == key && existing.second != 0) {
             return existing.second
         }
-        val maskBmp = ai.getOrComputeMaskSync(key, l.mediaId, l.fileName, l.timeMs, isImg) ?: return existing?.second
+        val maskBmp = ai.getOrComputeMaskSync(key, l.mediaId, l.fileName, l.timeMs, isImg, l.aiSegModel) ?: return existing?.second
         val texId = existing?.second ?: genLinearTexture2D()
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, maskBmp, 0)
@@ -885,6 +888,7 @@ class DirectGlExportEngine(
         GLES20.glUniform1f(u.uColorAdjOn, 0f); GLES20.glUniform1f(u.uHslOn, 0f)
         GLES20.glUniform1f(u.uSharpen, 0f); GLES20.glUniform1f(u.uSuperRes, 0f)
         GLES20.glUniform1f(u.uLutOn, 0f); GLES20.glUniform1f(u.uAiMaskOn, 0f)
+        if (u.uAiMaskThreshold >= 0) GLES20.glUniform1f(u.uAiMaskThreshold, 0.48f)
         GLES20.glUniform1f(u.uBlur, 0f); GLES20.glUniform1f(u.uVignette, 0f); GLES20.glUniform1f(u.uGrain, 0f)
         GLES20.glUniform2f(u.uTexel, texelX, texelY)
         GLES20.glUniform1f(u.uChromaOn, 0f); GLES20.glUniform1f(u.uChromaInt, 1f); GLES20.glUniform1f(u.uOutlineW, 0f); GLES20.glUniform1f(u.uMaskType, 0f)
@@ -944,9 +948,11 @@ class DirectGlExportEngine(
             GLES20.glUniform1i(u.uAiMaskTex, 2)
             GLES20.glUniform1f(u.uAiMaskOn, 1f)
             GLES20.glUniform1f(u.uAiMaskFeather, l.aiSegFeather)
+            if (u.uAiMaskThreshold >= 0) GLES20.glUniform1f(u.uAiMaskThreshold, l.aiSegThreshold)
             GLES20.glUniform1f(u.uAiMaskInvert, if (l.aiSegInvert) 1f else 0f)
         } else {
             GLES20.glUniform1f(u.uAiMaskOn, 0f)
+            if (u.uAiMaskThreshold >= 0) GLES20.glUniform1f(u.uAiMaskThreshold, 0.48f)
         }
 
         GLES20.glUniform1f(u.uSharpen, l.sharpen)
@@ -1124,6 +1130,7 @@ class DirectGlExportEngine(
             tintR = tint?.optDouble(0, 1.0)?.toFloat() ?: 1f, tintG = tint?.optDouble(1, 1.0)?.toFloat() ?: 1f, tintB = tint?.optDouble(2, 1.0)?.toFloat() ?: 1f, tintA = tA,
             subPasses = subPasses, lutKey = lo.optString("lutKey", ""), lutIntensity = lo.optDouble("lutIntensity", 1.0).toFloat(),
             aiSegOn = lo.optBoolean("aiSegOn", false), aiSegFeather = lo.optDouble("aiSegFeather", 0.08).toFloat(), aiSegInvert = lo.optBoolean("aiSegInvert", false),
+            aiSegThreshold = lo.optDouble("aiSegThreshold", 0.48).toFloat(), aiSegModel = lo.optString("aiSegModel", "auto"),
             particles = particles
         )
     }
@@ -1155,6 +1162,7 @@ class DirectGlExportEngine(
             uniform sampler2D uAiMaskTex;
             uniform float uAiMaskOn;
             uniform float uAiMaskFeather;
+            uniform float uAiMaskThreshold;
             uniform float uAiMaskInvert;
             uniform float uAlpha;
             uniform float uPremul;
@@ -1423,8 +1431,16 @@ class DirectGlExportEngine(
                 if (uColorTint.a > 0.005) c.rgb = mix(c.rgb, clamp(c.rgb*uColorTint.rgb*1.15 + uColorTint.rgb*0.25, 0.0, 1.0), uColorTint.a);
                 c.rgb = clamp(c.rgb, 0.0, 1.0);
                 if (uAiMaskOn > 0.5) {
-                    float sa = smoothstep(0.5 - clamp(uAiMaskFeather, 0.005, 0.45), 0.5 + clamp(uAiMaskFeather, 0.005, 0.45), texture2D(uAiMaskTex, clamp(vLayerUv, 0.0, 1.0)).a);
+                    float rawSeg = texture2D(uAiMaskTex, clamp(vLayerUv, 0.0, 1.0)).a;
+                    float segSoft = clamp(uAiMaskFeather, 0.005, 0.45);
+                    float segThr = clamp(uAiMaskThreshold, 0.05, 0.95);
+                    float sa = smoothstep(max(0.0, segThr - segSoft), min(1.0, segThr + segSoft), rawSeg);
                     if (uAiMaskInvert > 0.5) sa = 1.0 - sa;
+                    if (uChromaSpill > 0.005 && sa > 0.005 && sa < 0.96) {
+                        float avgL = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+                        float edgeDeFringe = clamp(uChromaSpill * (1.0 - sa) * 0.85, 0.0, 0.92);
+                        c.rgb = mix(c.rgb, vec3(avgL), edgeDeFringe);
+                    }
                     c.a *= sa;
                 }
                 if (uMaskType > 0.5) {

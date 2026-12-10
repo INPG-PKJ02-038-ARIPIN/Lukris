@@ -11925,6 +11925,57 @@ class MotionFlowApp {
       onPixabayDownloadComplete: (reqId, payload) => {
         this.pixabayLibrary?.handleDownloadComplete?.(reqId, payload);
       },
+      onAiModelDownloadProgress: (payload) => {
+        if (!payload?.modelId) return;
+        if (!this.aiModelDownloadState) this.aiModelDownloadState = {};
+        this.aiModelDownloadState[payload.modelId] = payload;
+        const pct = Math.max(0, Math.min(100, Math.round((payload.progress || 0) * 100)));
+        const progEl = document.querySelector(`[data-ai-model-progress="${payload.modelId}"]`);
+        if (progEl && payload.status === 'downloading') {
+          progEl.classList.remove('d-none');
+          const bar = progEl.querySelector('.progress-bar');
+          if (bar) bar.style.width = `${pct}%`;
+        } else if (payload.status === 'ready' || payload.status === 'error' || payload.status === 'verifying') {
+          if (payload.status === 'ready') {
+            this.renderer?.autoBgCache?.clear?.();
+            window.AndroidBridge?.clearAiMaskCache?.();
+            this.renderPreview();
+            this.showToast(`Model AI ${payload.modelId} siap digunakan`);
+          } else if (payload.status === 'error') {
+            this.showToast(payload.message || 'Gagal mengunduh model AI');
+          }
+          if (this.panels?.isSheetOpen?.('sheetAdjust')) {
+            this.panels.renderAdjustPanel({ force: true });
+          }
+        }
+      },
+      onAiMaskPrebakeProgress: (payload) => {
+        if (!payload) return;
+        const wrap = document.getElementById('aiPrebakeStatusWrap');
+        const lbl = document.getElementById('aiPrebakeLabel');
+        const pctEl = document.getElementById('aiPrebakePct');
+        const bar = document.getElementById('aiPrebakeBar');
+        const pct = Math.max(0, Math.min(100, Math.round((payload.progress || 0) * 100)));
+        if (payload.status === 'running') {
+          this.aiMaskPrebakeActive = true;
+          this.aiMaskPrebakePct = payload.progress || 0;
+          this.aiMaskPrebakeLabel = `Pre-bake ${payload.processed || 0}/${payload.total || 0} frame...`;
+          if (wrap) wrap.classList.remove('d-none');
+          if (lbl) lbl.textContent = this.aiMaskPrebakeLabel;
+          if (pctEl) pctEl.textContent = `${pct}%`;
+          if (bar) bar.style.width = `${pct}%`;
+        } else if (payload.status === 'done') {
+          this.aiMaskPrebakeActive = false;
+          this.aiMaskPrebakePct = 1;
+          if (wrap) wrap.classList.add('d-none');
+          this.renderPreview();
+          this.showToast(`Pre-bake AI selesai (${payload.succeeded || 0} frame)`);
+        } else if (payload.status === 'error') {
+          this.aiMaskPrebakeActive = false;
+          if (wrap) wrap.classList.add('d-none');
+          this.showToast(payload.message || 'Pre-bake AI gagal');
+        }
+      },
       onViewportResized: () => {
         this._lastNativeViewportSig = '';
         this._clampPreviewSplitHeight?.();

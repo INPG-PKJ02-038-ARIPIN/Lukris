@@ -388,7 +388,7 @@ html.mf-theme-light .mf-save-dot.is-tooltip-open {
 }
 
 .mf-save-dot.is-warn-cyan {
-  --led-color: #38bdf8;
+  --led-color: var(--bs-info, #a3ff12);
   --led-glow: rgba(56, 189, 248, 0.88);
   --led-ring: rgba(56, 189, 248, 0.32);
   --led-anim: mfLedBlinkWarn 0.9s ease-in-out infinite;
@@ -408,7 +408,6 @@ html.mf-theme-light .mf-save-dot.is-tooltip-open {
   color: #e2e8f0;
   font-size: 0.74rem;
   line-height: 1.38;
-  backdrop-filter: blur(10px);
 }
 
 .mf-health-tooltip::before {
@@ -3065,7 +3064,7 @@ html.mf-theme-light .mf-audio-action-tile {
 .mf-anim-spin-360 { animation: mfSpin360 1.6s infinite linear; }
 
 @keyframes mfSparkBurstIn { 0% { transform: scale(0.18); opacity: 0.15; filter: brightness(1.8); } 50% { transform: scale(1.22); opacity: 1; filter: brightness(1.35); } 80%, 100% { transform: scale(1); opacity: 1; filter: brightness(1); } }
-@keyframes mfStardustRiseIn { 0% { transform: translateY(20px) scale(0.75); opacity: 0.15; filter: drop-shadow(0 0 6px #38bdf8); } 68%, 100% { transform: translateY(0) scale(1); opacity: 1; filter: none; } }
+@keyframes mfStardustRiseIn { 0% { transform: translateY(20px) scale(0.75); opacity: 0.15; filter: drop-shadow(0 0 6px var(--bs-info, #a3ff12)); } 68%, 100% { transform: translateY(0) scale(1); opacity: 1; filter: none; } }
 @keyframes mfFlipCardXIn { 0% { transform: perspective(120px) rotateX(-86deg) scale(0.84); opacity: 0.12; } 68%, 100% { transform: perspective(120px) rotateX(0deg) scale(1); opacity: 1; } }
 @keyframes mfDoorSwingIn { 0% { transform: perspective(140px) rotateY(-84deg) translateX(-10px); opacity: 0.15; } 70%, 100% { transform: perspective(140px) rotateY(0deg) translateX(0); opacity: 1; } }
 @keyframes mfVortexSpiralIn { 0% { transform: perspective(130px) rotate(-220deg) rotateY(65deg) scale(0.2); opacity: 0.15; } 72%, 100% { transform: perspective(130px) rotate(0deg) rotateY(0deg) scale(1); opacity: 1; } }
@@ -7838,7 +7837,6 @@ html.mf-theme-light .mf-copystyle-group-row.is-checked {
   padding: 2px 5px;
   border-radius: 5px;
   line-height: 1.15;
-  backdrop-filter: blur(4px);
   pointer-events: none;
 }
 
@@ -7873,7 +7871,7 @@ html.mf-theme-light .mf-copystyle-group-row.is-checked {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  color: #38bdf8;
+  color: var(--bs-info, #a3ff12);
   font-size: 0.68rem;
   font-weight: 700;
   z-index: 3;
@@ -7989,3 +7987,58 @@ html.mf-theme-light .mf-px-preview-body {
 
 
 
+
+/* Entire GIF and upper-left play glyph share a single accessible hit target. */
+.lk-motion {
+  display: block;
+  position: relative;
+  overflow: hidden;
+  min-width: 0;
+  padding: 0;
+  aspect-ratio: 144 / 92;
+  background: #131925;
+  border: 1px solid #ffffff24;
+  border-radius: 8px;
+  touch-action: manipulation;
+}
+.lk-motion img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.lk-motion:is(:focus-visible, .active, .is-previewing) {
+  outline: 2px solid var(--bs-primary, #a3ff12);
+  outline-offset: -2px;
+}
+.lk-play {
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-size: 0;
+  color: white;
+  background: #070a10cc;
+  border: 1px solid #ffffff42;
+}
+.lk-motion[aria-busy=true] .lk-play {
+  color: transparent;
+  border-top-color: white;
+  animation: lk-fetch .7s linear infinite;
+}
+@keyframes lk-fetch { to { transform: rotate(360deg); } }
+
+.lk-play::after {
+  content: "";
+  margin-left: 2px;
+  border-left: 6px solid currentColor;
+  border-block: 4px solid transparent;
+}
+.lk-motion-hint {
+  color: var(--mf-accent);
+  font-size: .7rem;
+  font-weight: 600;
+  margin-bottom: 6px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}

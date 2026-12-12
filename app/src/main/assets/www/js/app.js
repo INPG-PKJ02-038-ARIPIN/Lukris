@@ -1983,7 +1983,7 @@ class MotionFlowApp {
       case 'amber': return '#facc15';
       case 'orange': return '#fb923c';
       case 'magenta': return '#d946ef';
-      case 'cyan': return '#38bdf8';
+      case 'cyan': return getActiveDocumentAccentColors().accent;
       case 'saving': return '#4ade80';
       default: return '#22c55e';
     }

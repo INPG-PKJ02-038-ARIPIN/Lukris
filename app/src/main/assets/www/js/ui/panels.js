@@ -1,3 +1,4 @@
+import { assetPreset, downloadMotion, motionCards, motionCard, syncMotions } from '../engine/lukrisAssets.js';
 import { ANIMATABLE_PROPS, ANIMATION_PRESETS, CUBIC_BEZIER_PRESETS, EASING_TYPES, KeyframeEngine } from '../engine/keyframeEngine.js';
 import { GsapMotionEngine } from '../engine/gsapEngine.js';
 import {
@@ -92,6 +93,10 @@ const SAMPLE_PREVIEW_SVG = 'data:image/svg+xml;utf8,' + encodeURIComponent(
   '<path d="M0 74 L38 42 L72 68 L96 50 L120 72 L120 90 L0 90 Z" fill="#101826" opacity="0.88"/>' +
   '</svg>'
 );
+
+function getPresetLabel(id) {
+  return assetPreset(id)?.label || ANIMATION_CATALOG.find(item => item.id === id)?.label || id || 'Kosong';
+}
 
 export class PanelsUI {
   constructor(app) {
@@ -1613,6 +1618,15 @@ export class PanelsUI {
       targetBez.length >= 4 &&
       targetBez.every((v, idx) => Math.abs(Number(v) - Number(bez[idx])) < 0.02)
     );
+    const assets = motionCards(layer?.type, this.activeAnimTab);
+    if (canApplyToLayer) {
+      const tab = this.activeAnimTab;
+      void syncMotions()?.then(changed => {
+        if (!changed || this.activeAnimTab !== tab || layer !== this.app.getSelectedLayer()) return;
+        if (motionCards(layer.type, tab).length !== assets.length) this.renderKeyframesPanel();
+      });
+    }
+    const countCards = cat => getAnimationCatalogForLayerType(layer?.type, cat).length + motionCards(layer?.type, cat).length;
     const animItems = getAnimationCatalogForLayerType(layer?.type, this.activeAnimTab);
     const fps = Math.max(1, Number(this.app.project?.fps) || 30);
     const clipLenFrames = layer ? Math.max(2, (layer.endFrame ?? 90) - (layer.startFrame ?? 0)) : 180;
@@ -1634,7 +1648,7 @@ export class PanelsUI {
       : 180;
     const minTabDur = Math.min(3, maxTabDur);
     const curSecText = (effectiveDur / fps).toFixed(2);
-    const getPresetLabel = (id) => (id ? (ANIMATION_CATALOG.find((x) => x.id === id)?.label || id) : 'Kosong');
+
     const matchingBatchLayers = canApplyToLayer && (isTextLayer || isMediaLayer)
       ? (this.app.project?.layers || []).filter((l) => !l.locked && (isTextLayer ? l.type === 'text' : (l.type === 'video' || l.type === 'image')))
       : [];
@@ -1645,9 +1659,9 @@ export class PanelsUI {
       layer.presetInId === id || layer.presetOutId === id || layer.presetComboId === id || layer.activePresetId === id
     ));
     const activePresetChips = layer ? [
-      layer.presetInId ? { cat: 'in', label: `In: ${ANIMATION_CATALOG.find((x) => x.id === layer.presetInId)?.label || layer.presetInId}` } : null,
-      layer.presetComboId ? { cat: 'combo', label: `Loop: ${ANIMATION_CATALOG.find((x) => x.id === layer.presetComboId)?.label || layer.presetComboId}` } : null,
-      layer.presetOutId ? { cat: 'out', label: `Out: ${ANIMATION_CATALOG.find((x) => x.id === layer.presetOutId)?.label || layer.presetOutId}` } : null
+      layer.presetInId ? { cat: 'in', label: `In: ${getPresetLabel(layer.presetInId)}` } : null,
+      layer.presetComboId ? { cat: 'combo', label: `Loop: ${getPresetLabel(layer.presetComboId)}` } : null,
+      layer.presetOutId ? { cat: 'out', label: `Out: ${getPresetLabel(layer.presetOutId)}` } : null
     ].filter(Boolean) : [];
     const copiedGroup = this.app.timelineView?.copiedKfGroup;
     const TEXT_UNIT_OPTIONS = [
@@ -1666,7 +1680,7 @@ export class PanelsUI {
         return `<div class="mf-anim-text-chip is-char-mode" style="color:#ffffff;">${['T', 'e', 'k', 's'].map((ch, idx) => `<span class="mf-anim-char ${animItem.animClass}" style="animation-delay:${(idx * 0.09).toFixed(2)}s;">${ch}</span>`).join('')}</div>`;
       }
       if (unit === 'wave') {
-        return `<div class="mf-anim-text-chip is-char-mode" style="color:#38bdf8;">${['G', 'e', 'l', 'o', 'm'].map((ch, idx) => `<span class="mf-anim-char mf-anim-float-bob" style="animation-delay:${(idx * 0.11).toFixed(2)}s;">${ch}</span>`).join('')}</div>`;
+        return `<div class="mf-anim-text-chip is-char-mode" style="color:var(--mf-accent);">${['G', 'e', 'l', 'o', 'm'].map((ch, idx) => `<span class="mf-anim-char mf-anim-float-bob" style="animation-delay:${(idx * 0.11).toFixed(2)}s;">${ch}</span>`).join('')}</div>`;
       }
       if (unit === 'word') {
         return `<div class="mf-anim-text-chip is-char-mode" style="color:#ffffff;gap:4px;font-size:0.78rem;">${['Kata', 'Satu'].map((w, idx) => `<span class="mf-anim-char ${animItem.animClass}" style="animation-delay:${(idx * 0.16).toFixed(2)}s;">${w}</span>`).join('')}</div>`;
@@ -1693,9 +1707,9 @@ export class PanelsUI {
         <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
           <div class="d-flex align-items-center gap-1 flex-wrap">
             <div class="btn-group btn-group-sm mf-hscroll-tabs" role="group" data-scroll-key="kf_anim_tabs">
-              <button type="button" class="btn ${this.activeAnimTab === 'in' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="in">In (${getAnimationCatalogForLayerType(layer?.type, 'in').length})</button>
-              <button type="button" class="btn ${this.activeAnimTab === 'combo' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="combo">Loop (${getAnimationCatalogForLayerType(layer?.type, 'combo').length})</button>
-              <button type="button" class="btn ${this.activeAnimTab === 'out' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="out">Out (${getAnimationCatalogForLayerType(layer?.type, 'out').length})</button>
+              <button type="button" class="btn ${this.activeAnimTab === 'in' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="in">In (${countCards('in')})</button>
+              <button type="button" class="btn ${this.activeAnimTab === 'combo' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="combo">Loop (${countCards('combo')})</button>
+              <button type="button" class="btn ${this.activeAnimTab === 'out' ? 'btn-info text-dark fw-semibold' : 'btn-dark border-secondary-subtle'}" data-anim-tab="out">Out (${countCards('out')})</button>
             </div>
             ${isTextLayer ? `
               <select id="selTextAnimUnit" class="form-select form-select-sm bg-dark text-light border-secondary-subtle" style="width:auto;min-width:96px;font-size:0.72rem;padding-top:0.2rem;padding-bottom:0.2rem;" aria-label="Unit Teks" title="Unit Teks">
@@ -1729,6 +1743,7 @@ export class PanelsUI {
           }
         </div>
 
+        ${assets.length ? `<div class="lk-motion-hint" role="status" aria-live="polite">Lukris Assets · ${assets.length} GIF · Ketuk untuk menerapkan</div>` : ''}
         <div class="mf-tile-grid mf-anim-tile-grid mb-2">
           ${canApplyToLayer ? `
             <div role="button" tabindex="0" class="mf-preview-tile ${!activeTabPresetId ? 'active' : ''}" data-clear-tile="${this.activeAnimTab}" aria-label="None (${this.activeAnimTab === 'combo' ? 'loop' : this.activeAnimTab})">
@@ -1738,6 +1753,7 @@ export class PanelsUI {
               ${this._renderCardMetaHtml('Reset', 'None')}
             </div>
           ` : ''}
+          ${assets.map(p => motionCard(p, activeTabPresetId, label => this.esc(label))).join('')}
           ${animItems.map((a) => {
             const tileUnit = getTileTextUnit();
             const animCatLabel = a.multiStage ? 'Multi' : (a.target === 'text' ? (a.cat === 'combo' ? 'Loop' : 'Teks') : (a.cat === 'in' ? 'In' : a.cat === 'out' ? 'Out' : 'Loop'));
@@ -1837,7 +1853,7 @@ export class PanelsUI {
             <span class="small text-secondary" style="font-size:0.68rem;"><i class="bi bi-diamond-fill text-info me-1"></i>${isTextLayer ? 'Animation Text aktif' : 'Preset = Keyframe siap pakai'}</span>
             ${activePresetChips.map((c) => `
               <span class="badge text-bg-dark border border-info-subtle d-inline-flex align-items-center gap-1">
-                <span>${c.label}</span>
+                <span>${this.esc(c.label)}</span>
                 <button type="button" class="btn-close btn-close-white" style="font-size:0.45rem;" data-clear-preset-cat="${c.cat}" aria-label="Hapus preset ${c.cat}"></button>
               </span>
             `).join('')}
@@ -1983,6 +1999,7 @@ export class PanelsUI {
     });
 
     const switchAnimTab = (nextTab) => {
+      this._motionIntent = null;
       this.app.stopTemplateLivePreview({ skipRender: true });
       this.activeAnimTab = nextTab;
       this.app.renderPreview();
@@ -2374,6 +2391,7 @@ export class PanelsUI {
         const unitMeta = getUnitMeta(nextUnit);
         this.app.mutateProject(() => {
           layer.textAnimUnit = nextUnit;
+          layer.motionUnitOverride = nextUnit;
           this.app.renderer?.invalidateTextLayerCaches?.(layer.id);
         }, { preserveTemplatePreview: true });
         const curCat = KeyframeEngine.hasAnyPresetKeyframes(layer)
@@ -2475,10 +2493,25 @@ export class PanelsUI {
     }
 
     body.querySelectorAll('[data-anim-preview]').forEach((tile) => {
-      tile.onclick = (e) => {
+      tile.onclick = async (e) => {
         if (e.target.closest('.mf-tile-fav-btn')) return;
         const pid = tile.dataset.animPreview;
         if (!pid) return;
+        if (tile.getAttribute('aria-busy') === 'true') return;
+        const intent = this._motionIntent = Symbol();
+        let motion = assetPreset(pid);
+        let offline = false;
+        if (motion) {
+          if (layer.locked) return this.app.showToast('Buka kunci layer terlebih dahulu');
+          tile.setAttribute('aria-busy', 'true');
+          body.querySelector('.lk-motion-hint').textContent = 'Mengunduh ' + motion.label + '…';
+          const result = await downloadMotion(pid);
+          tile.removeAttribute('aria-busy');
+          if (intent !== this._motionIntent || !tile.isConnected ||
+              layer !== this.app.getSelectedLayer() || layer.locked || this.activeAnimTab !== result.item.cat) return;
+          motion = result.item;
+          offline = result.offline;
+        }
         const pCat = KeyframeEngine.getPresetCategory(pid);
         const tabKey = pCat !== 'none' ? pCat : this.activeAnimTab;
         const rawDur = this.presetDurUserSet?.[tabKey]
@@ -2506,9 +2539,9 @@ export class PanelsUI {
         if (pCat === 'in' || pCat === 'out') {
           delete layer._userClearedOut;
         }
-        const selectedUnit = isTextLayer ? getTileTextUnit(pid) : null;
+        const selectedUnit = isTextLayer ? (layer.motionUnitOverride || motion?.textAnimUnit || getTileTextUnit(pid)) : null;
         this._flashAnimDurCard = true;
-        const tileLabel = tile.querySelector('.mf-tile-label')?.textContent || pid;
+        const tileLabel = motion?.label || tile.querySelector('.mf-tile-label')?.textContent || pid;
         if (isTextLayer && layer.textProps?.fontFamily) {
           this.app.ensureCanvasFontLoaded?.(layer.textProps.fontFamily, layer.textProps.fontWeight, layer.textProps.italic, false);
         }
@@ -2550,7 +2583,9 @@ export class PanelsUI {
           displayPresetId: pid
         });
         this.syncAnimPreviewTileState(pid, { replayCss: true });
-        this.app.showToast(`Animation "${tileLabel}" (${(durF / fps).toFixed(2)}s) diterapkan`);
+        const hint = body.querySelector('.lk-motion-hint');
+        if (hint && motion) hint.textContent = tileLabel + (offline ? ' · Salinan offline' : ' · Diterapkan');
+        this.app.showToast(`Animation "${tileLabel}" (${(durF / fps).toFixed(2)}s) diterapkan${offline ? " • salinan offline" : ""}`);
       };
       tile.onkeydown = (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
@@ -2833,7 +2868,8 @@ export class PanelsUI {
 
   getDefaultAnimDurationFrames(layer, tab = 'in', presetId = null) {
     const fps = Math.max(1, Number(this.app.project?.fps) || 30);
-    const sec = this.getDefaultAnimDurationSec(layer?.type, tab, presetId);
+    const motion = assetPreset(presetId);
+    const sec = motion ? motion.durationFrames / motion.fps : this.getDefaultAnimDurationSec(layer?.type, tab, presetId);
     const rawFrames = Math.max(1, Math.round(sec * fps));
     return layer ? KeyframeEngine.getClampedPresetDuration(layer, tab, rawFrames) : rawFrames;
   }
@@ -11209,9 +11245,9 @@ export class PanelsUI {
     const outlineActive = Boolean(ts.outlineEnabled ?? ((ts.strokeWidth || 0) > 0.05));
     const needsOutlineHint = showScopeBar && specsBundle.scope === 'outline' && !outlineActive;
     const activeTextAnimLabels = [
-      layer.presetInId ? (ANIMATION_CATALOG.find((x) => x.id === layer.presetInId)?.label || layer.presetInId) : null,
-      layer.presetOutId ? (ANIMATION_CATALOG.find((x) => x.id === layer.presetOutId)?.label || layer.presetOutId) : null,
-      layer.presetComboId ? (ANIMATION_CATALOG.find((x) => x.id === layer.presetComboId)?.label || layer.presetComboId) : null
+      layer.presetInId ? (getPresetLabel(layer.presetInId)) : null,
+      layer.presetOutId ? (getPresetLabel(layer.presetOutId)) : null,
+      layer.presetComboId ? (getPresetLabel(layer.presetComboId)) : null
     ].filter(Boolean);
     const activeAnimSummary = activeTextAnimLabels.join(' · ');
 

@@ -425,6 +425,12 @@ export function computeVisibleLayerPlan(project, frame, opts = {}) {
   };
 }
 
+function motionShear(layer, frame) {
+  if (!layer.keyframes?.skewX?.length) return 0;
+  const angle = KeyframeEngine.getValueAtFrame(layer, 'skewX', frame, 0);
+  return Math.tan(Math.max(-75, Math.min(75, angle)) * Math.PI / 180);
+}
+
 export class RendererEngine {
   constructor(previewCanvas, overlayCanvas) {
     this.canvas = previewCanvas;
@@ -1893,7 +1899,7 @@ export class RendererEngine {
         stabDx: stab.dx / Math.max(1, texW),
         stabDy: stab.dy / Math.max(1, texH),
         stabRot: stab.rot || 0,
-        stabShearX: stab.shearX || 0,
+        stabShearX: (stab.shearX || 0) + motionShear(layer, subFrame),
         ...(Array.isArray(stab.meshRows) && stab.meshRows.length === 8 ? { stabMesh: stab.meshRows } : {}),
         stabScale: stab.cropScale || 1,
         wipeType: mainPose.trState.wipeType || 0,
@@ -7624,7 +7630,8 @@ export class RendererEngine {
       scaleMul: 1,
       rotDelta: 0,
       brightDelta: 0,
-      blurDelta: 0,
+      blurDelta: layer.type !== 'text' && layer.keyframes?.blur?.length
+        ? KeyframeEngine.getValueAtFrame(layer, 'blur', frame, 0) - (layer.fx?.blur || 0) : 0,
       wipeType: 0,
       wipeProgress: 1,
       inJunctionTransition: false,
@@ -8585,7 +8592,7 @@ export class RendererEngine {
               stab.rot,
               stab.cropScale
             );
-            if (uStabWarp) gl.uniform2f(uStabWarp, stab.shearX || 0, 0);
+            if (uStabWarp) gl.uniform2f(uStabWarp, (stab.shearX || 0) + motionShear(layer, subFrame), 0);
           }
         }
         gl.uniform3f(uVfx, vfxShaderId, ((lastVfx?.intensity) ?? 0.65) * adjScale, vfxTime);
@@ -9088,7 +9095,8 @@ export class RendererEngine {
         const fx = layer.fx || {};
         const crop = layer.crop;
         const hasCrop2d = Boolean(crop && ((crop.left || 0) > 0 || (crop.right || 0) > 0 || (crop.top || 0) > 0 || (crop.bottom || 0) > 0));
-        const stab = getStabilizerAtFrame(layer, effFrame, project.fps || 30);
+        const stab = { ...getStabilizerAtFrame(layer, effFrame, project.fps || 30) };
+        stab.shearX = (stab.shearX || 0) + motionShear(layer, effFrame);
         const hasStab2d = stab.cropScale > 1.0005 || Math.abs(stab.dx) > 0.05 || Math.abs(stab.dy) > 0.05 || Math.abs(stab.rot) > 0.0001 || Math.abs(stab.shearX || 0) > 0.0001;
         const chroma2dOn = fx.removeBgMode !== 'auto' && fx.removeBgMode !== 'none' &&
           (fx.removeBgMode === 'chroma' || Boolean(fx.chromaEnabled));
@@ -10273,7 +10281,7 @@ export class RendererEngine {
       const tf = this.resolveEffectiveTransform(l, frame, true);
       let cachedRaster = this.rasterCache.get(l.id) || this.rasterCache.get(`${l.id}__charfb`);
       const mCached = l.type === 'text' ? this._charMeasureCache?.get(l.id) : null;
-      if (l.type === 'text' && l.textProps && !cachedRaster && !mCached) {
+      if (l.type === 'text' && l.textProps && !cachedRaster && !mCached && globalThis.document?.createElement) {
         this.getOrRasterizeVectorLayer(l, frame, false);
         cachedRaster = this.rasterCache.get(l.id) || this.rasterCache.get(`${l.id}__charfb`);
       }
@@ -10855,7 +10863,7 @@ export class RendererEngine {
         }
 
         // Quad border
-        octx.strokeStyle = trackedCorners ? '#00E5FF' : '#FFAB40';
+        octx.strokeStyle = trackedCorners ? '#a3ff12' : '#FFAB40';
         octx.lineWidth = 2.4;
         octx.beginPath();
         octx.moveTo(pts[0].rx, pts[0].ry);
@@ -10869,7 +10877,7 @@ export class RendererEngine {
         const labels = ['TL', 'TR', 'BR', 'BL'];
         pts.forEach((p, idx) => {
           const isActive = tr.activePlanarCorner === idx;
-          octx.fillStyle = isActive ? '#FFFFFF' : (trackedCorners ? '#00E5FF' : '#FFAB40');
+          octx.fillStyle = isActive ? '#FFFFFF' : (trackedCorners ? '#a3ff12' : '#FFAB40');
           octx.strokeStyle = '#0B0F17';
           octx.lineWidth = 2;
           octx.beginPath();

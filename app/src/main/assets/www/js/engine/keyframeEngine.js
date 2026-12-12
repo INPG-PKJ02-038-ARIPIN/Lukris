@@ -1,3 +1,4 @@
+import { assetPreset, writeMotion } from './lukrisAssets.js';
 import { applyEasing, lerp, lerpColorHex, normalizeHexColor, parseColorHexAndAlpha, hexToRgbaCss, uid } from '../utils/math.js';
 import { GsapMotionEngine } from './gsapEngine.js';
 
@@ -214,7 +215,7 @@ export const LIGHT_LANE_GROUPS = [
     key: 'lightTarget',
     label: 'Arah Sorot 3D',
     icon: 'bi-bullseye',
-    color: '#38bdf8',
+    color: '#4f8bff',
     props: ['targetX', 'targetY', 'targetZ'],
     defaultProps: ['targetX', 'targetY', 'targetZ'],
     primaryProp: 'targetX'
@@ -379,6 +380,10 @@ export const PARTICLE_ANIMATION_SPECS = {
   neonStrobeLoop: { cat: 'combo', mode: 'strobeBurst', shape: 'spark', count: 20, palette: ['#00f5d4', '#a3ff12', '#f43f5e', '#ffffff'], glow: 0.95 },
   fireflySwarmLoop: { cat: 'combo', mode: 'firefly', shape: 'ember', count: 20, palette: ['#fbbf24', '#a3ff12', '#fef08a', '#34d399'], glow: 0.95 }
 };
+
+function particleSpec(id) {
+  return assetPreset(id)?.particleSpec || PARTICLE_ANIMATION_SPECS[id];
+}
 
 export const KeyframeEngine = {
   ensurePropTrack(target, prop) {
@@ -1199,7 +1204,7 @@ export const KeyframeEngine = {
 
   getPresetCategory(presetId) {
     if (!presetId || presetId === 'none') return 'none';
-    const spec = ANIMATION_PRESETS.find((p) => p.id === presetId);
+    const spec = assetPreset(presetId) || ANIMATION_PRESETS.find((p) => p.id === presetId);
     return spec?.cat || 'combo';
   },
 
@@ -1472,7 +1477,11 @@ export const KeyframeEngine = {
     const inFadeEnd = Math.min(end, start + Math.max(3, Math.round((end - start) * 0.55)));
     const outFadeStart = Math.max(outStart, outEnd - Math.max(3, Math.round((outEnd - outStart) * 0.55)));
 
-    switch (presetId) {
+    const motion = assetPreset(presetId);
+    if (motion) {
+      writeMotion(this, layer, motion, cat === 'out' ? outStart : start,
+        cat === 'out' ? outEnd : end, resolveManualBase);
+    } else switch (presetId) {
       case 'fadeIn':
         sk('opacity', start, 0, 'sineInOut');
         sk('opacity', end, baseOp, 'linear');
@@ -2695,7 +2704,7 @@ export const KeyframeEngine = {
       }
     }
 
-    GsapMotionEngine.enhancePresetKeyframesWithGsap(layer, cat, presetId);
+    if (!motion) GsapMotionEngine.enhancePresetKeyframesWithGsap(layer, cat, presetId);
 
     // If In or Out changed while a Loop animation exists, re-seat Loop strictly in the middle window
     if ((cat === 'in' || cat === 'out') && layer.presetComboId && !_internalOpts?.skipLoopReseat) {
@@ -2968,9 +2977,9 @@ export const KeyframeEngine = {
   hasParticleAnimation(layer) {
     if (!layer) return false;
     return Boolean(
-      (layer.presetInId && PARTICLE_ANIMATION_SPECS[layer.presetInId]) ||
-      (layer.presetOutId && PARTICLE_ANIMATION_SPECS[layer.presetOutId]) ||
-      (layer.presetComboId && PARTICLE_ANIMATION_SPECS[layer.presetComboId])
+      (layer.presetInId && particleSpec(layer.presetInId)) ||
+      (layer.presetOutId && particleSpec(layer.presetOutId)) ||
+      (layer.presetComboId && particleSpec(layer.presetComboId))
     );
   },
 
@@ -3005,11 +3014,17 @@ export const KeyframeEngine = {
     };
 
     const emitForPreset = (presetId, cat, u, elapsedSec, outList) => {
-      const spec = PARTICLE_ANIMATION_SPECS[presetId];
+      const spec = particleSpec(presetId);
       if (!spec) return;
-      const count = spec.count || 24;
+      const count = Math.min(160, spec.count || 24);
       const pal = spec.palette || ['#ffffff'];
-      const mode = spec.mode;
+      const aliases = {
+        sandAssemble: 'spiralIn', atomAssemble: 'spiralIn', emberAssemble: 'implodeDark',
+        sandDissolve: 'shatter', atomScatter: 'burstOut', emberDissolve: 'emberRise',
+        atomOrbitForm: 'orbit3d', orbitTwinkle: 'orbit3d', sandWindLoop: 'firefly',
+        shatterOut: 'shatter', riseDrift: 'riseUp', fountain: 'riseUp',
+      };
+      const mode = aliases[spec.mode] || spec.mode;
       const shape = spec.shape || 'spark';
       const glow = spec.glow ?? 0.85;
       const seedBase = String(layer.id || 'l').split('').reduce((acc, ch) => ((acc * 31 + ch.charCodeAt(0)) | 0), 17);
@@ -3168,7 +3183,7 @@ export const KeyframeEngine = {
     };
 
     const out = [];
-    if (layer.presetInId && PARTICLE_ANIMATION_SPECS[layer.presetInId]) {
+    if (layer.presetInId && particleSpec(layer.presetInId)) {
       const inDur = Math.max(3, Math.round(Number(layer.presetInDurFrames) || 24));
       const inEnd = Math.min(clipEnd, clipStart + inDur);
       if (f >= clipStart && f <= inEnd) {
@@ -3176,7 +3191,7 @@ export const KeyframeEngine = {
         emitForPreset(layer.presetInId, 'in', u, (f - clipStart) / safeFps, out);
       }
     }
-    if (layer.presetOutId && PARTICLE_ANIMATION_SPECS[layer.presetOutId]) {
+    if (layer.presetOutId && particleSpec(layer.presetOutId)) {
       const outDur = Math.max(3, Math.round(Number(layer.presetOutDurFrames) || 24));
       const outStart = Math.max(clipStart, clipEnd - outDur);
       if (f >= outStart && f <= clipEnd) {
@@ -3184,7 +3199,7 @@ export const KeyframeEngine = {
         emitForPreset(layer.presetOutId, 'out', u, (f - outStart) / safeFps, out);
       }
     }
-    if (layer.presetComboId && PARTICLE_ANIMATION_SPECS[layer.presetComboId]) {
+    if (layer.presetComboId && particleSpec(layer.presetComboId)) {
       const win = this.getLoopWindow(layer);
       if (f >= win.start && f <= win.end) {
         const cycleF = Math.max(6, Math.round(Number(layer.presetComboDurFrames) || 24));

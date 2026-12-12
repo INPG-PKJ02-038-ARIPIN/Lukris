@@ -1048,13 +1048,13 @@ test('Timeline snapping (move & trim) attaches to clip edges, playhead, markers 
   // 1. Move clip start snaps to another clip's endEdge (120)
   const snapClipEnd = TimelineEngine.moveClip(rehydrated, movClip.id, 118, true, 15, 4);
   assert.equal(snapClipEnd.startFrame, 120);
-  assert.equal(snapClipEnd.snapInfo.kind, 'clip');
+  assert.equal(snapClipEnd.snapInfo.kind, 'row-sibling');
 
   // 2. Move clip tail snaps to another clip's startEdge (60 -> movClip becomes [30..60])
   const snapClipStartViaTail = TimelineEngine.moveClip(rehydrated, movClip.id, 32, true, 15, 4);
   assert.equal(snapClipStartViaTail.startFrame, 30);
   assert.equal(snapClipStartViaTail.endFrame, 60);
-  assert.equal(snapClipStartViaTail.snapInfo.kind, 'clip');
+  assert.equal(snapClipStartViaTail.snapInfo.kind, 'row-sibling');
 
   // 3. Move clip snaps to Playhead (F150)
   const snapPlayhead = TimelineEngine.moveClip(rehydrated, movClip.id, 148, true, 150, 4);
@@ -1084,7 +1084,7 @@ test('Timeline snapping (move & trim) attaches to clip edges, playhead, markers 
 
   const trimLeftToClipEdge = TimelineEngine.trimMainOrClip(rehydrated, mov.id, 'left', 122, true, 0, 4);
   assert.equal(mov.startFrame, 120);
-  assert.equal(trimLeftToClipEdge.snapInfo.kind, 'clip');
+  assert.equal(trimLeftToClipEdge.snapInfo.kind, 'row-sibling');
 
   const trimLeftToPlayhead = TimelineEngine.trimMainOrClip(rehydrated, mov.id, 'left', 148, true, 150, 4);
   assert.equal(mov.startFrame, 150);
@@ -1174,7 +1174,7 @@ test('Per-property keyframe lanes (position, scale, rotation, opacity, volume, c
   KeyframeEngine.applyPreset(textLayer, 'slideOutRight', proj.width, proj.height, 20);
   assert.equal(textLayer.presetInId, 'fadeIn');
   assert.equal(textLayer.presetOutId, 'slideOutRight');
-  assert.equal(textLayer.keyframes.opacity.length, 2); // F0=0, F20=1
+  assert.deepEqual(textLayer.keyframes.opacity.map(k => k.presetTag), ['in','in','out','out','out']);
   assert.equal(textLayer.keyframes.x.length, 2); // F70=base, F90=+width*0.65
   assert.equal(textLayer.keyframes.opacity[0].presetTag, 'in');
   assert.equal(textLayer.keyframes.x[0].presetTag, 'out');
@@ -1183,12 +1183,13 @@ test('Per-property keyframe lanes (position, scale, rotation, opacity, volume, c
   assert.equal(KeyframeEngine.movePropGroupKeyframe(textLayer, ['x', 'y', 'z'], 70, 65), true);
   assert.equal(textLayer.keyframes.x[0].frame, 65);
   assert.equal(KeyframeEngine.removePropGroupKeyframe(textLayer, ['opacity'], 0), true);
-  assert.equal(textLayer.keyframes.opacity.length, 1);
+  assert.equal(textLayer.keyframes.opacity.length, 4);
 
   // Clearing In preset removes only remaining 'in' keyframes, preserving Out preset ('slideOutRight')
   KeyframeEngine.clearPresetCategory(textLayer, 'in');
   assert.equal(textLayer.presetInId, null);
-  assert.equal(textLayer.keyframes.opacity.length, 0);
+  assert.deepEqual(textLayer.keyframes.opacity.map(k => k.presetTag), ['out','out','out']);
+  assert.equal(textLayer.keyframes.opacity.at(-1).value, 0);
   assert.equal(textLayer.presetOutId, 'slideOutRight');
   assert.equal(textLayer.keyframes.x.length, 2);
 });
@@ -2739,6 +2740,8 @@ test('Adjustment effect layers preserve Main Track Z-order, playhead bounds, and
     stroke: () => {},
     clearRect: () => {},
     fillRect: () => {},
+    strokeRect: () => {},
+    fillText: () => {},
     drawImage: () => {},
     createLinearGradient: () => ({ addColorStop: () => {} }),
     createRadialGradient: () => ({ addColorStop: () => {} })
@@ -3118,7 +3121,7 @@ test('70 distinct bundled TTF fonts match css/fonts.css and assets/fonts/*.ttf, 
   assert.equal(CUBIC_BEZIER_PRESETS.length, 12, `Expected 12 unique curve presets, got ${CUBIC_BEZIER_PRESETS.length}`);
   const uniqueBezierSigs = new Set(CUBIC_BEZIER_PRESETS.map((p) => p.bezier.join(',')));
   assert.equal(uniqueBezierSigs.size, 12, 'Every CUBIC_BEZIER_PRESETS entry must have a distinct bezier curve');
-  for (const expectedId of ['smooth', 'snappy', 'fastCut', 'overshoot', 'anticipate', 'expoInOut', 'slowMoDrift', 'elasticSnap', 'backDip', 'softGlide', 'sharpLate', 'softBounce']) {
+  for (const expectedId of ['linear','easeOutExpo','easeInExpo','easeInOutSine','easeInOutExpo','slowMid','backOut','backIn','backInOut','rubberPeak','earlyKick','lateSnap']) {
     assert.ok(
       CUBIC_BEZIER_PRESETS.some((p) => p.id === expectedId),
       `Missing curve preset "${expectedId}"`
@@ -3274,7 +3277,7 @@ test('Font list renders every font name in its own typeface with lazy loading sp
   assert.ok(panelsSrc.includes('Analisis Ulang Background'));
 });
 
-test('Text Animation: transparent preview chips, 1 Kalimat/1 Huruf toggle, Out auto-apply, and Animation naming', () => {
+test('Text Animation: transparent preview chips, 1 Kalimat/text unit selection, explicit Out, and Animation naming', () => {
   const proj = createEmptyProject('TextAnimTest', { width: 1280, height: 720, fps: 30, durationSec: 4 });
   const textLayer = TimelineEngine.createTextLayer(proj, 0);
   textLayer.endFrame = 120;
@@ -3322,9 +3325,9 @@ test('Text Animation: transparent preview chips, 1 Kalimat/1 Huruf toggle, Out a
 
   assert.ok(!appSrc.includes("'Anim Teks'") && !appSrc.includes("'Anim Item'") && !appSrc.includes("'Animasi'"));
   assert.ok(appSrc.includes("'Animation'"));
-  assert.ok(editorHtml.includes('Animation Text'));
-  assert.ok(panelsSrc.includes('data-anim-unit-toggle'));
-  assert.ok(panelsSrc.includes('getComplementaryOutPreset'));
+  assert.ok(editorHtml.includes('>Animation</h6>'));
+  assert.ok(panelsSrc.includes('selTextAnimUnit') && panelsSrc.includes('layer.textAnimUnit = nextUnit'));
+  assert.ok(panelsSrc.includes('data-anim-tab="out"') && panelsSrc.includes('KeyframeEngine.applyPreset(layer, pid'));
   assert.ok(!panelsSrc.includes('mf-anim-chip mf-anim-text-chip'));
   assert.ok(studioCss.includes('.mf-anim-text-chip') && studioCss.includes('background: transparent !important'));
   assert.ok(studioCss.includes('color: #ffffff !important'));
@@ -3862,7 +3865,7 @@ test('computePreviewCenterSnap & computePrecisionScrubStepDelta provide exact sn
   assert.equal(microRes.gearLabel, 'Micro 0.15x');
 });
 
-test('Sett button placement, revised 5-tab Inspector (0+ KF), HSV sliders, chip settings tabs, and preview border wiring', () => {
+test('Sett button placement, revised 5-tab Inspector (0+ KF), palette drawer, chip settings tabs, and preview border wiring', () => {
   const html = fs.readFileSync('app/src/main/assets/www/editor.html', 'utf8');
   const css = fs.readFileSync('app/src/main/assets/www/css/studio.css', 'utf8');
   const appSrc = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
@@ -3889,12 +3892,12 @@ test('Sett button placement, revised 5-tab Inspector (0+ KF), HSV sliders, chip 
     'Typography', 'Appearance', 'Template', 'Transform', 'Effect',
     'tkfTextInput', 'tkfBtnBold', 'tkfBtnItalic', 'tkfBtnUnderline',
     'tkfAlignGroup', 'data-tkf-align="justify"', 'tkfOutlineToggle', 'fontPickerGrid',
-    'Pilih Warna (Hue)', 'Saturasi Warna', 'Transparansi', 'Gradient Color',
-    'Position X', 'Anchor Y', 'Glow Intensity', 'Word Spacing', 'Baseline Shift', 'Wave Distortion'
+    'Pilih Warna (50 Warna)', 'data-grad-target', 'textFillOpacity', 'Gradient 2',
+    'Position X', 'Anchor Y', 'glowIntensity', 'Word Spacing', 'Baseline Shift', 'Wave Distortion'
   ]) {
     assert.ok(panelsSrc.includes(label), `panels.js must include ${label}`);
   }
-  assert.ok(!panelsSrc.includes('data-tkf-color='), 'Sett Appearance must use HSV sliders, not color input palette');
+  assert.ok(!panelsSrc.includes('data-tkf-color='), 'Sett Appearance must use the palette drawer instead of legacy inputs');
   assert.ok(panelsSrc.includes('data-text-kf-scope="text"') && panelsSrc.includes('data-text-kf-scope="outline"') && panelsSrc.includes('data-text-kf-scope="both"'));
 
   // Preview Quality tabs (Asli / Bagus / Rendah) + chip icon + readable tab styling + video border
@@ -3951,7 +3954,7 @@ test('Preview quality presets, HSV conversion round-trip, and outline/gradient r
   assert.equal(styleOn.strokeGradientColor2, '#a3ff12');
 });
 
-test('Bug-fix regressions: GOP catch-up seek, exporter cleanup, A/V floor stepping, layout relayout, curved gradient/underline, HSV composite swatch, and outline keyframe toggle', () => {
+test('Bug-fix regressions: GOP catch-up seek, exporter cleanup, A/V floor stepping, layout relayout, curved gradient/underline, gradient composite swatch, and outline keyframe toggle', () => {
   const nativeGpuKt = fs.readFileSync('app/src/main/java/com/example/NativeGpuPreviewView.kt', 'utf8');
   const exporterKt = fs.readFileSync('app/src/main/java/com/example/NativeMp4Exporter.kt', 'utf8');
   const exportJs = fs.readFileSync('app/src/main/assets/www/js/export/exportEngine.js', 'utf8');
@@ -3997,8 +4000,8 @@ test('Bug-fix regressions: GOP catch-up seek, exporter cleanup, A/V floor steppi
   assert.equal(r._previewLayoutDirty, false, 'Layout clears dirty flag once stage measures valid size');
   assert.ok(rendererSrc.includes('createGlyphLocalGradient('));
 
-  // 6. Panels HSV composite swatch updater & Dialogs cover scrubber cleanup
-  assert.ok(panelsSrc.includes('refreshCardComposite(cardEl)'));
+  // 6. Panels gradient composite swatch updater & Dialogs cover scrubber cleanup
+  assert.ok(panelsSrc.includes('const swatchBg = gradEnabled') && panelsSrc.includes('background:${swatchBg}'));
   assert.ok(dialogsSrc.includes("modalLkCoverPicker')?.addEventListener('hidden.bs.modal'"));
 });
 
@@ -4892,7 +4895,7 @@ test('Anti-hang guards, unified native Import, independent panels, 3D Sett thumb
   assert.equal(KeyframeEngine.getDefaultPropValue(textLayer, 'scaleZ'), 1);
   assert.equal(KeyframeEngine.getTransformAtFrame(textLayer, 0).scaleZ, 1);
   assert.ok(panelsSrc.includes("id: 'scaleZ'") && panelsSrc.includes("label: 'Tilt X'") && panelsSrc.includes("label: 'Tilt Y'") && panelsSrc.includes("label: 'Tilt Z'"));
-  assert.ok(panelsSrc.includes('mf-sett-range') && panelsSrc.includes('data-tkf-range') && panelsSrc.includes('mf-hsv-form-range'));
+  assert.ok(panelsSrc.includes('mf-sett-range') && panelsSrc.includes('data-tkf-range') && panelsSrc.includes('data-color-drawer-tab'));
   assert.ok(!panelsSrc.includes('enforceThumbOnlyRange') && panelsSrc.includes('mf-slider-info-btn'));
   assert.ok(css.includes('touch-action: pan-x') && css.includes('.mf-slider-tooltip-popover') && css.includes('.mf-sett-range.form-range'));
   assert.ok(css.includes('overflow-x: hidden') && css.includes('.mf-temp-sensors-grid') && css.includes('.mf-all-logs-list'));
@@ -4958,7 +4961,7 @@ test('Import 22% hang root-cause fixes: Long.MAX_VALUE overflow guard, async non
   assert.ok(homeSrc.includes('onMediaImportCancelled') && homeSrc.includes('onMediaImportError'));
 });
 
-test('Chunked import, strict 100% export, 4-mode preview engine, 3D 2-finger pan lock, unified sliders & trim press-and-hold', () => {
+test('Chunked import, strict 100% export, native preview and browser fallback, 3D 2-finger pan lock, unified sliders & trim press-and-hold', () => {
   const mediaHelperKt = fs.readFileSync('app/src/main/java/com/example/MediaStorageHelper.kt', 'utf8');
   const directGlKt = fs.readFileSync('app/src/main/java/com/example/DirectGlExportEngine.kt', 'utf8');
   const mp4ExporterKt = fs.readFileSync('app/src/main/java/com/example/NativeMp4Exporter.kt', 'utf8');
@@ -4987,9 +4990,9 @@ test('Chunked import, strict 100% export, 4-mode preview engine, 3D 2-finger pan
   assert.ok(directGlKt.includes('renderSceneAndSwap'));
 
   // 3. 4 preview engine modes (native_gpu, webview, dynamic, alternating) + GPU utilization boost
-  assert.ok(editorHtml.includes('value="dynamic"') && editorHtml.includes('value="alternating"'));
-  assert.ok(appJs.includes('_resolveEffectiveEngineState') && appJs.includes("cfg.playerEngine === 'alternating'") && appJs.includes("mode: 'dynamic'"));
-  assert.ok(telemetryJs.includes('Dinamis') || telemetryJs.includes('dynamic'));
+  assert.ok(editorHtml.includes('value="native_gpu" selected') && editorHtml.includes('chkSettingGpuAccel'));
+  assert.ok(appJs.includes('_resolveEffectiveEngineState') && appJs.includes('useNative: false, bridgeAvailable: false') && appJs.includes('useNative: true, bridgeAvailable: true'));
+  assert.ok(telemetryJs.includes('usingNativeGpu'));
   assert.ok(nativePreviewKt.includes('GLES') && nativePreviewKt.includes('NativeGpuPreviewView'));
 
   // 4. 3D 2-finger pan keeps orbit locked out until all fingers lift
@@ -5025,7 +5028,7 @@ test('Library-first import & canvas preview, Performance Mode cards, unlimited 3
   assert.ok(panelsJs.includes("{ id: 'hold', lbl: 'Hold' }"));
 
   // 3. Performance Mode cards & optimized Native GPU decoder/GL pipeline
-  assert.ok(editorHtml.includes('id="btnPerfNativeGpu"') && editorHtml.includes('id="btnPerfWebview"'));
+  assert.ok(editorHtml.includes('id="btnPerfNativeGpu"') && !editorHtml.includes('id="btnPerfWebview"'));
   assert.ok(appJs.includes('_syncPerfModeCardsUI') && appJs.includes('data-perf-mode-opt'));
   assert.ok(nativePreviewKt.includes('fwdSeekThresholdUs = if (playing && !rev) 3_000_000L else 450_000L'));
   assert.ok(nativePreviewKt.includes('NativePlaybackHelpers.evaluateVideoFrameAction('));
@@ -5261,7 +5264,7 @@ test('Environment 3D Bug Fixes: split/trim mediaOffset, camera zoom & round orbi
   assert.ok(rendererJs.includes("texKey.endsWith('__env')"), 'Renderer pruneUnusedCaches preserves __env textures');
   assert.ok(rendererJs.includes("const envBlendMap = { add: 'lighter', screen: 'screen', multiply: 'multiply' }"));
   assert.ok(appJs.includes('`${l.id}__env`'), 'App pruneAllUnusedCaches preserves __env native textures');
-  assert.ok(appJs.includes('l.visible === false || l.hidden') && appJs.includes("l.type === 'environment'"));
+  assert.ok(rendererJs.includes('l.visible === false') && appJs.includes("l.type === 'environment'"));
   const ctxMatch = appJs.match(/openClipContextMenu\(layerId[\s\S]*?const isEnv = layer\.type === 'environment';[\s\S]*?\n\s*for \(const item of items\)/);
   assert.ok(ctxMatch && ctxMatch[0].includes("label: 'Atur Environment'"), 'Context menu shows Atur Environment for environment layers');
 });
@@ -5629,7 +5632,7 @@ test('Restored hero gradient, borderless Edit Text panel with Animation Text sho
   const kfStart = html.indexOf('id="sheetKeyframes"');
   const kfBody = html.indexOf('id="keyframesBody"', kfStart);
   const kfHeader = html.slice(kfStart, kfBody);
-  assert.ok(kfHeader.includes('>Animation Text</h6>') && !kfHeader.includes('Animation &amp; Keyframes'));
+  assert.ok(kfHeader.includes('>Animation</h6>') && !kfHeader.includes('Animation &amp; Keyframes'));
   assert.ok(!panelsSrc.includes('Animation &amp; Keyframes'));
 
   // 4. Text animation preset keyframes are hidden on timeline & badge queries, while manual keyframes stay visible
@@ -5738,11 +5741,11 @@ test('Export timing & premium UI, high-RAM hardware pools, and resilient video t
   assert.ok(manifestXml.includes('android:largeHeap="true"'));
   assert.ok(previewKt.includes('deviceRamMbAndLowMem'));
   assert.ok(previewKt.includes('fun isAlive(): Boolean'));
-  assert.ok(previewKt.includes('videoSlots.remove(mediaId, this)'));
+  assert.ok(previewKt.includes('videoSlots.remove(slotKey, this)'));
   assert.ok(analyzerKt.includes('buildOffsetLut'));
   assert.ok(analyzerKt.includes('wantHardware = false'));
   assert.ok(analyzerKt.includes('emptyPolls > 400'));
-  assert.ok(trackerSrc.includes('span <= 45 ? 1 : span <= 240 ? 2 : 3'));
+  assert.ok(trackerSrc.includes('span <= 450 ? 1 : span <= 900 ? 2 : 3'));
   assert.ok(appSrc.includes('restoreVideoAfterTrack'));
 });
 
@@ -6084,21 +6087,24 @@ test('Unbounded 3D zoom, worldSx/worldSy layer drag scaling, spherical XYZ gimba
   assert.ok(appSrc.includes('box?.worldSx ?? box?.sx'));
   assert.ok(!rendererSrc.includes('Math.max(0.002, cam.zoom'));
 
-  // Default Saat Ini (Neon Lime) + 8-palette CSS tokens enforcement across UI/engine files (Z-axis stays royal blue #4F8BFF)
+  // Default Saat Ini (Neon Lime) + 9-palette CSS tokens enforcement across UI/engine files (Z-axis stays royal blue #4F8BFF)
   assert.ok(tokensCss.includes('--lk-accent: #a3ff12;') && tokensCss.includes('--bs-info: var(--lk-accent);'));
   assert.ok(tokensCss.includes('html[data-lk-accent="cyan_classic"]') && tokensCss.includes('--lk-accent: #00e5ff;'));
   assert.ok(studioCss.includes('var(--mf-accent') && studioCss.includes('var(--mf-accent-rgb'));
   assert.ok(studioCss.includes('#btn3DAxisLock[data-axis-lock="z"]') && studioCss.includes('#4F8BFF'));
+  // User-selectable paint and particle colors belong to the artwork, not editor chrome.
+  const panelChrome = panelsSrc.replace(/const TEXT_COLOR_PALETTE_50 = \[[\s\S]*?\];/, '');
+  const keyframeChrome = keyframeSrc.replace(/palette: \[[^\]]*\]/g, '');
   for (const [name, src] of [
     ['studio.css', studioCss],
     ['app.js', appSrc],
-    ['panels.js', panelsSrc],
+    ['panels.js', panelChrome],
     ['rendererEngine.js', rendererSrc],
-    ['keyframeEngine.js', keyframeSrc],
+    ['keyframeEngine.js', keyframeChrome],
     ['timelineEngine.js', timelineSrc],
     ['trackerEngine.js', trackerSrc],
     ['colorMatchEngine.js', colorMatchSrc],
-    ['capcutCatalog.js', catalogSrc]
+    ['capcutCatalog.js', catalogSrc.replace(/(?:color|accent|bg|fg): '[^']*'/gi, '')]
   ]) {
     assert.ok(
       !/(#00e5ff|#00f0ff|#00d4ff|#22d3ee|#06b6d4|#38bdf8|#67e8f9|#0891b2|#5eead4|#14b8a6|#2dd4bf|#64d2ff)/i.test(src),
@@ -6168,10 +6174,10 @@ test('Play-right dropdown supports Pilih Beberapa + Selesai, Copy Style (Text/Ga
   const menuSnippet = rightHtml.slice(menuIdx, selLeftIdx);
   assert.ok(menuSnippet.includes('id="btnPlayMultiSelect"') && menuSnippet.includes('Pilih Beberapa'));
   assert.ok(menuSnippet.includes('id="btnPlayMultiDone"') && menuSnippet.includes('Selesai'));
-  for (const t of ['text', 'image', 'video', 'shape']) {
-    assert.ok(menuSnippet.includes(`data-copy-style-type="${t}"`), `Copy style option for ${t} must exist`);
-  }
-  assert.ok(menuSnippet.includes('id="btnPlayPasteStyle"'));
+  assert.ok(menuSnippet.includes('id="btnPlayCopyStyle"'));
+  assert.ok(appSrc.includes('startCopyStylePickMode()') && appSrc.includes('handlePickCopyStyleTarget(targetLayerId)'));
+  assert.ok(appSrc.includes('copyStyleGroupsList'));
+  assert.ok(appSrc.includes('this.pasteStyleToSelected()'));
   assert.ok(menuSnippet.includes('id="btnPlayDuplicateClip"') && menuSnippet.includes('Duplikat'));
   assert.ok(menuSnippet.includes('id="btnPlayDeleteClip"') && menuSnippet.includes('Hapus'));
   assert.ok(htmlSrc.includes('id="multiSelectFloatingBar"') && htmlSrc.includes('id="btnMultiSelectBarDone"'));
@@ -6225,7 +6231,7 @@ test('Play-right dropdown supports Pilih Beberapa + Selesai, Copy Style (Text/Ga
   assert.equal(s2.shapeProps.strokeWidth, 9);
 });
 
-test('Editor Settings supports all 8 studio theme palettes with persistence and CSS token sync', async () => {
+test('Editor Settings supports all 9 studio theme palettes with persistence and CSS token sync', async () => {
   const { THEME_PALETTES, getThemePaletteColors, serializeProject, deserializeProject } = await (async () => {
     const tp = await import('../src/main/assets/www/js/utils/themePalettes.js');
     const ps = await import('../src/main/assets/www/js/storage/projectStorage.js');
@@ -6240,7 +6246,8 @@ test('Editor Settings supports all 8 studio theme palettes with persistence and 
     'magenta_dream',
     'royal_shadow',
     'cyan_classic',
-    'emerald_black'
+    'emerald_black',
+    'sunlit_iron'
   ];
   assert.deepEqual(THEME_PALETTES.map((p) => p.id), expectedPalettes);
   assert.equal(getThemePaletteColors('cyan_classic', 'dark').accent, '#00e5ff');
@@ -6441,7 +6448,7 @@ test('Scene Orbit starts behind Render Cam, draws 3D box+prism & crisp Red/Blue 
   assert.ok(renderer.lastOverlayBox && renderer.lastOverlayBox.corners.length >= 3, 'Partially clipped pass-through layer retains overlay & gizmo');
 });
 
-test('3D Extrude (extrudeDepth) keyframes, WebGL depth shaders, UI controls, and Native GPU bypass are wired cleanly', () => {
+test('3D Extrude (extrudeDepth) keyframes, WebGL depth shaders, UI controls, and Native GPU bridge are wired cleanly', () => {
   const proj = createEmptyProject('Extrude3DProj', { width: 1080, height: 1920, fps: 30 });
   const rect = TimelineEngine.createShapeLayer(proj, 'rectangle', 0);
   rect.extrudeColor = '#1E293B';
@@ -6472,7 +6479,7 @@ test('3D Extrude (extrudeDepth) keyframes, WebGL depth shaders, UI controls, and
   assert.ok(rendererSrc.includes('depth: true') && rendererSrc.includes('DEPTH_BUFFER_BIT'), 'WebGL context enables hardware depth buffer');
   assert.ok(rendererSrc.includes('_buildUnitCuboidVertexArray') && rendererSrc.includes('_getExtrudedShapeMesh'), 'True 3D cuboid & prism mesh builders present');
   assert.ok(rendererSrc.includes('uExtrudeMode') && rendererSrc.includes('discard;'), 'Extrude shader discards transparent border texels to keep depth occlusion crisp');
-  assert.ok(appSrc.includes('if (hasExtrude3D)') && !appSrc.includes('isSceneOrbitActive || hasExtrude3D') && appSrc.includes("axis === 'behind'"), 'App keeps Native GPU active in Scene View, bypasses only for extruded 3D, and supports Behind Cam view');
+  assert.ok(appSrc.includes('useNative: true, bridgeAvailable: true') && appSrc.includes("axis === 'behind'"), 'Native preview uses bridge capabilities and supports Behind Cam');
   assert.ok(!appSrc.includes('Math.max(1e-4, Math.abs(camDist'), 'Z-wall 1e-4 singularity removed from 3D dolly/pan');
   assert.ok(panelsSrc.includes('renderLayer3DExtrudeCardHtml') && panelsSrc.includes('btnCamBehindView'), 'Panels expose 3D Extrude card and Behind Cam button');
 });
@@ -6848,7 +6855,7 @@ test('Native Baked Playback: buildNativeBakedChunk matches buildNativeGpuScene f
   assert.equal(realRenderer.canStepNativeBakedFrame(proj, 2, false), false);
 });
 
-test('TimelineEngine auto-matches timeline FPS to first imported video, rescales layers/keyframes, and respects user FPS lock', () => {
+test('TimelineEngine preserves timeline FPS on import and supports explicit retiming, rescales layers/keyframes, and respects user FPS lock', () => {
   // 1. normalizeVideoFps snaps broadcast fractional rates accurately
   assert.equal(TimelineEngine.normalizeVideoFps(23.976), 24);
   assert.equal(TimelineEngine.normalizeVideoFps(29.97), 30);
@@ -6866,14 +6873,16 @@ test('TimelineEngine auto-matches timeline FPS to first imported video, rescales
   TimelineEngine.addLayer(proj, textLayer);
   proj.markers.push({ id: 'm1', frame: 60, label: 'M1' });
 
-  assert.equal(TimelineEngine.shouldAutoMatchFirstVideoFps(proj), true);
-  const fpsRes = TimelineEngine.applyAutoFpsFromVideo(proj, 119.88);
+  assert.equal(TimelineEngine.shouldAutoMatchFirstVideoFps(proj), false);
+  assert.equal(TimelineEngine.applyAutoFpsFromVideo(proj, 119.88).changed, false);
+  assert.equal(textLayer.startFrame, 30);
+  const fpsRes = TimelineEngine.applyAutoFpsFromVideo(proj, 119.88, true);
   assert.equal(fpsRes.changed, true);
   assert.equal(fpsRes.prevFps, 60);
   assert.equal(fpsRes.fps, 120);
   assert.equal(proj.fps, 120);
-  assert.equal(proj.exportPrefs.fps, 120);
-  assert.equal(proj.settings.autoMatchedFps, 120);
+  assert.equal(proj.exportPrefs.fps, 60, 'Export FPS is independent of timeline FPS');
+  assert.equal(proj.settings.autoMatchedFps, undefined);
   assert.equal(textLayer.startFrame, 60);  // 0.5s at 120fps
   assert.equal(textLayer.endFrame, 300);   // 2.5s at 120fps
   assert.equal(textLayer.keyframes.x[0].frame, 120);
@@ -6892,7 +6901,7 @@ test('TimelineEngine auto-matches timeline FPS to first imported video, rescales
   const proj30 = createEmptyProject('AutoFps30Test', { width: 1920, height: 1080, fps: 60, durationSec: 10 });
   proj30.settings.exportFpsLockedByUser = true;
   proj30.exportPrefs.fps = 60;
-  const res30 = TimelineEngine.applyAutoFpsFromVideo(proj30, 29.97);
+  const res30 = TimelineEngine.applyAutoFpsFromVideo(proj30, 29.97, true);
   assert.equal(res30.changed, true);
   assert.equal(proj30.fps, 30);
   assert.equal(proj30.exportPrefs.fps, 60, 'User-locked export FPS must not be overwritten');
@@ -7039,7 +7048,7 @@ test('Fullview icon-only exit, 2s auto-hide, seek slider, landscape resize sync,
   assert.ok(timelineSrc.includes('Math.hypot(e.clientX - bgDownX, e.clientY - bgDownY) <= 8') && timelineSrc.includes('seekFromPointer(e.clientX, false)'), 'Empty timeline tap seeks playhead');
 
   // 3) 3D optical zoom & hardware depth opaque occlusion (Native GL + WebGL)
-  assert.ok(kfSrc.includes('const LUT_STEPS = 96;') && kfSrc.includes('new Float32Array(LUT_STEPS + 1)') && rendererSrc.includes('_buildCharTextNativeAtlas'), 'Per-char text LUT & native particle atlas optimizations wired');
+  assert.ok(kfSrc.includes('GsapMotionEngine.evaluateTextCharState(') && rendererSrc.includes('_buildCharTextNativeAtlas'), 'GSAP text timing and native glyph atlas are wired');
   assert.ok(rendererSrc.includes('projMat[0] *= effZoom;') && rendererSrc.includes('uDepthDiscard'), '3D camera uses optical FOV zoom without distorting Render Cam and keeps uDepthDiscard');
   assert.ok(nativeGpuKt.includes('useDepth') && nativeGpuKt.includes('GLES20.glEnable(GLES20.GL_DEPTH_TEST)'), 'Native GL renderer enables depth testing in 3D scenes');
 
@@ -7595,15 +7604,15 @@ test('GSAP Motion Engine & Three.js 3D World offline bundles, deterministic laye
     'app/src/main/assets/www/vendor/gsap/gsap-core.js',
     'app/src/main/assets/www/vendor/gsap/CustomEase.js',
     'app/src/main/assets/www/vendor/gsap/utils/paths.js',
-    'app/src/main/assets/www/vendor/gsap/gsap.min.js',
+    'app/src/main/assets/www/js/engine/gsapEngine.js',
     'app/src/main/assets/www/vendor/three/three.core.js',
     'app/src/main/assets/www/vendor/three/three.module.js'
   ]) {
     assert.ok(fs.existsSync(relPath), `Missing bundled offline library file: ${relPath}`);
   }
   const editorHtml = fs.readFileSync('app/src/main/assets/www/editor.html', 'utf8');
-  assert.ok(editorHtml.includes('./js/engine/gsapEngine.js') && editorHtml.includes('./js/engine/threeWorldEngine.js'));
-  assert.ok(editorHtml.includes('./vendor/gsap/gsap.min.js'));
+  assert.ok(editorHtml.includes('./js/engine/gsapEngine.js'));
+  assert.ok(fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8').includes("from './engine/threeWorldEngine.js'"));
 
   // 2) GSAP curves & CustomEase deterministic scrubbing across Text, Image, Video, Shape, and Sticker layers
   assert.equal(typeof GsapMotionEngine.gsap?.timeline, 'function');
@@ -7786,13 +7795,13 @@ test('GSAP Beat Sync, Multi-Unit Text (word/line/wave), Multi-Stage Sequences, a
   const panelsJs = fs.readFileSync('app/src/main/assets/www/js/ui/panels.js', 'utf8');
   const appJs = fs.readFileSync('app/src/main/assets/www/js/app.js', 'utf8');
   assert.ok(
-    panelsJs.includes('data-set-text-unit') &&
+    panelsJs.includes('selTextAnimUnit') &&
     panelsJs.includes("id: 'word'") &&
     panelsJs.includes("id: 'line'") &&
     panelsJs.includes("id: 'wave'")
   );
-  assert.ok(panelsJs.includes('chkBeatSyncEnabled') && panelsJs.includes('data-beatsync-every') && panelsJs.includes('GSAP Multi'));
-  assert.ok(appJs.includes('animateUiSheetOpen') && appJs.includes('animateUiToolbarSwap') && appJs.includes('animateUiModalShow') && appJs.includes('animateUiToast'));
+  assert.ok(panelsJs.includes('chkBeatSyncEnabled') && panelsJs.includes('data-beatsync-every') && panelsJs.includes('beatSyncModes'));
+  assert.ok(appJs.includes('animateUiSheetOpen') && appJs.includes('animateUiToolbarSwap') && appJs.includes('animateUiModalShow') && appJs.includes('pushMfRuntimeLog('));
 });
 
 test('GPU Native GLES Chroma Key supports Tolerance, Intensity, Edge Softness, Spill Suppression, un-keyed Eyedropper, and realtime uniform bridge', () => {

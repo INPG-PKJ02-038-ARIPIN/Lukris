@@ -328,7 +328,7 @@ test('App launches to Home menu first and Editor requires an explicitly selected
   const cardSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/home/components/projects/ProjectCard.js'), 'utf8');
 
   assert.ok(storageHelper.includes('const val BASE_URL = "https://$APP_HOST/index.html"'));
-  assert.ok(mainAct.includes('loadUrl(MediaStorageHelper.BASE_URL)'));
+  assert.ok(mainAct.includes('MediaStorageHelper.BASE_URL}?v=$launchStamp'));
 
   // Editor entry guards (both early HTML script & app.js init)
   assert.ok(editorHtml.includes("if (!params.get('projectId') && !params.get('new'))"));
@@ -346,16 +346,16 @@ test('App launches to Home menu first and Editor requires an explicitly selected
   assert.ok(homePageSrc.indexOf('lkRecentProjectsContainer') < homePageSrc.indexOf('renderQuickCreate()'));
   assert.ok(cardSrc.includes('class="lk-open-proj-btn"'));
 
-  // Search box is moved out of TopHeader and placed above Pilih Project
+  // Search opens in the projects overlay, separate from the header.
   const topHeaderSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/home/components/header/TopHeader.js'), 'utf8');
   const controlsSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/home/components/projects/ProjectControls.js'), 'utf8');
   assert.equal(topHeaderSrc.includes('lk-search-wrap'), false);
   assert.equal(topHeaderSrc.includes('inpHeaderSearch'), false);
-  assert.ok(controlsSrc.includes('renderProjectSearchBar'));
-  assert.ok(homePageSrc.indexOf('renderProjectSearchBar') < homePageSrc.indexOf('renderProjectControls'));
+  assert.ok(controlsSrc.includes('renderProjectSearchOverlay'));
+  assert.ok(homePageSrc.includes('renderProjectSearchOverlay(searchQuery)'));
 });
 
-test('Home Settings & CoreEngine support switching playerEngine between native_gpu and webview with GPU toggle', () => {
+test('Home Settings & CoreEngine migrate legacy playerEngine while preserving the hardware toggle', () => {
   memStore.clear();
   const core = new CoreEngine();
   assert.equal(core.settings.performance.playerEngine, 'native_gpu');
@@ -363,22 +363,16 @@ test('Home Settings & CoreEngine support switching playerEngine between native_g
 
   core.updateSettings({ performance: { playerEngine: 'webview', hardwareAccel: false } });
   const reloaded = new CoreEngine();
-  assert.equal(reloaded.settings.performance.playerEngine, 'webview');
+  assert.equal(reloaded.settings.performance.playerEngine, 'native_gpu', 'Migrate legacy engine setting');
   assert.equal(reloaded.settings.performance.hardwareAccel, false);
 
   const dialogsSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/home/components/dialogs/Dialogs.js'), 'utf8');
-  assert.ok(dialogsSrc.includes('Performance Mode'));
+  assert.ok(dialogsSrc.includes('Native GPU Performance Engine'));
   assert.ok(dialogsSrc.includes('Native GPU'));
-  assert.ok(dialogsSrc.includes('Webview Rendering'));
-  assert.ok(dialogsSrc.includes('data-perf-toggle="native_gpu"'));
-  assert.ok(dialogsSrc.includes('data-perf-toggle="webview"'));
-  assert.ok(dialogsSrc.includes('id="selHomePlayerEngine"'));
-  assert.ok(dialogsSrc.includes('data-setting="performance.playerEngine"'));
-  assert.ok(dialogsSrc.includes('value="native_gpu"'));
-  assert.ok(dialogsSrc.includes('value="webview"'));
+  assert.ok(dialogsSrc.includes('data-setting="performance.hardwareAccel"'));
   assert.ok(dialogsSrc.includes('getNativePlayerCapabilities'));
-  assert.ok(dialogsSrc.includes('Native GPU Recommended'));
-  assert.ok(dialogsSrc.includes('Webview Recommended'));
+  assert.ok(dialogsSrc.includes('Native GPU GLES Active') && dialogsSrc.includes('Native GLES SW Fallback'));
+  assert.ok(!dialogsSrc.includes('data-setting="performance.playerEngine"'));
 });
 
 test('Home project grid displays 2 compact cards per row with 3-dot CRUD and rename menu', async () => {
@@ -495,7 +489,7 @@ test('Default home empty state displays Belum ada proyek without the removed Eng
   assert.ok(html.includes('Silakan klik <strong>Buat Project Baru</strong>'));
 });
 
-test('Home Appearance settings & CoreEngine support all 8 studio theme color palettes', async () => {
+test('Home Appearance settings & CoreEngine support all 9 studio theme color palettes', async () => {
   memStore.clear();
   const { THEME_PALETTES, THEME_PALETTE_IDS, normalizeThemePalette } = await import('../src/main/assets/www/js/utils/themePalettes.js');
   const expectedIds = [
@@ -506,10 +500,11 @@ test('Home Appearance settings & CoreEngine support all 8 studio theme color pal
     'magenta_dream',
     'royal_shadow',
     'cyan_classic',
-    'emerald_black'
+    'emerald_black',
+    'sunlit_iron'
   ];
   assert.deepEqual(THEME_PALETTE_IDS, expectedIds);
-  assert.equal(THEME_PALETTES.length, 8);
+  assert.equal(THEME_PALETTES.length, 9);
   assert.equal(normalizeThemePalette('indigo'), 'indigo_shadow');
   assert.equal(normalizeThemePalette('cyan'), 'cyan_classic');
   assert.equal(normalizeThemePalette('emerald'), 'emerald_black');
@@ -718,7 +713,7 @@ test('Auto Documents/Lukris folder sync restores projects, removes manual folder
   assert.ok(syncHelper.includes('ensureLukrisFolderExists'));
   assert.ok(syncHelper.includes('Documents/Lukris'));
   assert.ok(syncHelper.includes('scanAndRestoreExternalProjects'));
-  assert.equal(mainAct.includes('OpenDocumentTree()'), false);
+  assert.ok(mainAct.includes('OpenDocumentTree()') && mainAct.includes('projectFolderSync.persistSafTreeUri(uri)'));
   assert.equal(mainAct.includes('fun pickProjectStorageFolder('), false);
   assert.ok(mainAct.includes('OpenMultipleDocuments()'));
   assert.ok(mainAct.includes('fun relocateMissingMedia('));
@@ -733,13 +728,13 @@ test('Auto Documents/Lukris folder sync restores projects, removes manual folder
   assert.ok(appSrc.includes('_syncMediaAvailability('));
 });
 
-test('Auto-FPS matching preserves defaultFps 60 fallback in homeModule and wires applyAutoFpsFromVideo before clip creation in app.js', () => {
+test('Home defaults to 60 fps and imports preserve timeline FPS', () => {
   const homeModSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/home/homeModule.js'), 'utf8');
   const appSrc = fs.readFileSync(path.resolve('app/src/main/assets/www/js/app.js'), 'utf8');
 
   assert.ok(homeModSrc.includes('matchedHomeFps > 0 ? matchedHomeFps : (this.core.settings.general.defaultFps || 60)'));
-  assert.ok(appSrc.includes('TimelineEngine.shouldAutoMatchFirstVideoFps('));
-  assert.ok(appSrc.includes('TimelineEngine.applyAutoFpsFromVideo('));
+  assert.ok(!appSrc.includes('TimelineEngine.shouldAutoMatchFirstVideoFps('));
+  assert.ok(!appSrc.includes('TimelineEngine.applyAutoFpsFromVideo('));
   assert.ok(appSrc.includes('this.project.settings.fpsLockedByUser = true'));
 });
 
@@ -845,7 +840,7 @@ test('Video import and proxy progress report real stages and retain clear error 
   assert.ok(appSrc.includes('25 + Math.round(rawProxyPct * 0.74)'));
   assert.ok(appSrc.includes('existing.importError = reason;'));
   assert.ok(appSrc.includes('item.proxyError = reason;'));
-  assert.ok(appSrc.includes('staleProxy'));
+  assert.ok(appSrc.includes('alreadyFinishedProxy') && appSrc.includes("existing.proxyStatus === 'ready'"));
 
   // UI must display clear Importing / Membuat proxy / error text and allow deleting errored items
   assert.ok(panelsSrc.includes("stageLabel = 'Importing...';"));
